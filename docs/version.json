@@ -1,13 +1,20 @@
 {
-  "version": "0.5.11",
-  "android": "0.6.4",
-  "date": "2026-10-29",
+  "version": "1.0.0",
+  "android": "1.0.0",
+  "car": "1.0.0",
+  "date": "2026-11-29",
   "notes": [
-    "音乐桌面：修掉「盖住桌面图标」——挂载后被 show() 刷回弹窗样式，窗口浮到了图标层上面",
-    "新增启动检查更新：发现新版本在应用内弹窗提示",
-    "设置页「关于」可以直接检查更新"
+    "1.0.0 正式版：Windows / Android / iPhone / macOS 版本号统一",
+    "后台连续播放：曲终自动接歌不再中途停（取链预算按脚本各自计、失败自动重试）",
+    "桌面端曲终接歌：播完一首不再自己停住（修掉曲终事件被旁路读取偷走）",
+    "封面显示：自定义缓存目录下的专辑封面正常加载",
+    "iOS：关桌面歌词不再暂停音乐；灵动岛 / 锁屏播放按钮跟随真实播放状态",
+    "安卓：锁屏播放页权限改为「显示在其他应用上层 + 后台弹出界面」两项"
   ],
-  "url": "https://gitee.com/ghpgitee/shuyin",
-  "android_url": "https://gitee.com/ghpgitee/shuyin",
+  "url": "https://shuyin.pages.dev/#download",
+  "android_url": "https://gitee.com/ghpgitee/shuyin-update/releases/download/v1.0.0/shuyin-android-1.0.0.apk",
+  "android_url_alt": "https://github.com/Kaikal/shuyin/releases/download/v1.0.0/shuyin-android-1.0.0.apk",
+  "car_url": "https://gitee.com/ghpgitee/shuyin-update/releases/download/v1.0.0/shuyin-car-1.0.0.apk",
+  "car_url_alt": "https://github.com/Kaikal/shuyin/releases/download/v1.0.0/shuyin-car-1.0.0.apk",
   "force": false
 }

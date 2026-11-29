@@ -1,41 +1,33 @@
-# 疏音 ShuYin
+# 疏音 ShuYin · 代码目录
 
 > 疏影横斜，澄澈之音。
 
-> **本文件是第一阶段的范围说明，内容已过时**（移动端已从 React Native 换成 Kotlin 壳，
-> 在线搜索、歌词、评论也早已落地）。当前的功能清单、目录结构与构建方式见根目录 [README.md](../README.md)。
+当前的功能清单、下载方式、目录结构与构建说明统一放在根目录 [README.md](../README.md)，这里只留一份快速导航。
 
-本地音乐播放器 · 第一阶段交付。
+**官网**：<https://shuyin.pages.dev/> · **GitHub**：<https://github.com/Kaikal/shuyin> · **Gitee（发布仓）**：<https://gitee.com/ghpgitee/shuyin-update>
 
 ## 目录
 
 ```
 code/
   packages/
-    core/           # 纯 TS：LocalTrack / ScanResult / PlaybackQueue 状态机
-    theme-engine/   # ThemeTokens / 三个内置主题 / 校验 / 导入导出 / 启动页共享参数
+    core/            # 纯 TS：曲目模型、扫描结果、播放队列状态机
+    lx-provider/     # 各平台接口适配（搜索 / 歌单 / 取链 / 登录）
+    theme-engine/    # ThemeTokens / 内置主题 / 校验 / 导入导出
   apps/
-    desktop/        # Tauri 2 + React 19 + Vite（本机可构建）
-    mobile/         # React Native 0.76（源码 + 构建说明，需 Android SDK/Xcode）
-dist/               # 打包成品（见 dist/交付说明.md）
-template/           # 设计规范与原型（Lumen Music 设计稿导出）
+    desktop/         # Tauri 2 + React 19 + Vite（桌面 / iPhone / macOS，安卓共用同一套前端）
+    android/         # Kotlin 壳：WebView + media3 + 悬浮窗 / 锁屏页 / 灵动岛
+    mobile/          # 早期 React Native 壳（已停用，仅留档）
+    site/            # 官网静态页 + 发版脚本
 ```
 
-## 快速开始（桌面）
+## 快速开始
 
 ```bash
 cd code
 pnpm install
-pnpm dev:desktop
+pnpm dev:desktop        # 只跑前端（浏览器预览）
+pnpm tauri dev          # 带 Rust 后端的完整窗口
 ```
 
-## 第一阶段范围
-
-- 本地音乐扫描与播放（MP3/AAC/M4A/FLAC/WAV/OGG/Opus）
-- 播放器主界面（播放/暂停/上下首/进度拖拽/音量/循环模式/队列）
-- 主题系统：浅色/深色/跟随系统 + 疏影、清浅、月黄昏三内置主题
-- 自定义主题：参数面板实时预览、保存、JSON 导入导出与校验
-- 液态玻璃：三层规范、同屏 ≤3、低端设备自动降级
-- 启动页：疏影横斜仪式（首次 2.4s / 后续 1.2s / 可跳过 / 减弱动效 900ms）
-
-不在本阶段：洛雪音源、在线搜索、歌词滚动、评论（见第二/三阶段）。
+构建（Windows / Android / iOS / macOS）与发版流程见根目录 [README.md](../README.md#构建)。
