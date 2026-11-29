@@ -22,6 +22,54 @@ use crate::player::Player;
 /// 全局 AppHandle：Swift 侧的 C 回调没有上下文可传，只能从这里取。
 static APP: OnceLock<AppHandle> = OnceLock::new();
 
+/* ------------------------------------------------------------------ */
+/* 「我们自己正在收画中画窗」的时间窗                                   */
+/* ------------------------------------------------------------------ */
+
+/// 收画中画窗的截止时刻（单调时钟，None / 已过期 = 不在窗内）。
+static PIP_CLOSING: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// 立窗：接下来的 `ms` 毫秒里，**收窗副作用**带来的播控命令一律作废。
+///
+/// 为什么要在 Rust 这一层再拦一道：Swift 侧的 `stopping` / `swallowUntil`
+/// 只挡得住 AVKit 打给 delegate 的那次 `setPlaying(false)`。收窗时 iOS 还会
+/// **另发一条系统媒体命令**（`MPRemoteCommandCenter.pauseCommand` /
+/// `togglePlayPauseCommand`）——那条落到 `smtc::apple::dispatch`，Swift 完全
+/// 看不见。2026-11-26 / 28 两次只修了 delegate 那条，所以 2026-11-29 用户
+/// 第四次报「关闭桌面歌词，音乐跟着暂停」。
+///
+/// 收窗还会把 `AVAudioSession` 挂一下（AVKit 终止 PiP 播放）。窗过后补一次
+/// `ensure_session`，避免「歌还在放但没声音」。
+pub fn mark_pip_closing(ms: u64) {
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    if let Ok(mut g) = PIP_CLOSING.lock() {
+        *g = Some(until);
+    }
+    #[cfg(target_os = "ios")]
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(ms.min(1_200)));
+        crate::smtc::ensure_session();
+        let Some(app) = APP.get() else { return };
+        let Some(p) = app.try_state::<Player>() else { return };
+        /* 收窗后按引擎真值把系统卡重推一遍：别让收尾那一下把卡片留在暂停态 */
+        let (_, playing, pos, dur) = p.state_lite();
+        crate::smtc::refresh_state(playing, pos, dur);
+    });
+}
+
+/// 现在是不是在「收画中画窗」的窗口里。
+pub fn pip_closing() -> bool {
+    let Ok(mut g) = PIP_CLOSING.lock() else { return false };
+    match *g {
+        Some(t) if std::time::Instant::now() < t => true,
+        Some(_) => {
+            *g = None;
+            false
+        }
+        None => false,
+    }
+}
+
 pub fn init(app: &AppHandle) {
     let _ = APP.set(app.clone());
     #[cfg(target_os = "ios")]
@@ -262,6 +310,22 @@ fn handle_remote_command(cmd: &str) {
     use tauri::Emitter;
 
     let Some(app) = APP.get() else { return };
+
+    /*
+     * 收画中画窗开始（Swift 在停窗之前发过来，按 × / 回 App / 关开关都会发）。
+     * 立窗之后，系统补发的 playpause / prev / next 一律作废——见
+     * `mark_pip_closing` 的注释。
+     */
+    if cmd == "pipclosing" {
+        mark_pip_closing(2_500);
+        crate::append_log(app, "pip.closing -> system cmd muted 2.5s");
+        return;
+    }
+    if matches!(cmd, "playpause" | "prev" | "next") && pip_closing() {
+        crate::append_log(app, &format!("pip.cmd {cmd} ignored (closing PiP)"));
+        return;
+    }
+
     match cmd {
         "playpause" => toggle_playback(app),
         "prev" | "next" => {
@@ -289,6 +353,35 @@ fn handle_remote_command(cmd: &str) {
     }
 }
 
+/// 应用内改了播放态（播放页那颗键、画中画、定时关闭）之后，把系统
+/// 「正在播放」卡（锁屏 / 通知中心 / 灵动岛是同一张）**立刻**按引擎真值重推。
+///
+/// 为什么不能等对账：卡片本来就靠两条兜底——700ms 的 `spawn_state_ticker`
+/// 和 250ms 循环里「连续三拍不一致」的补偿（≈750ms）。用户在 App 里按暂停，
+/// 这两条都要一拍才动，而 iOS 上 `Cmd::Pause` 还要等音频线程淡出才把
+/// `playing` 翻过来，很容易落在「已经推过、但推的是旧值」的缝里：岛上/锁屏
+/// 那颗键停在 ⏸ 不动（2026-11-29 用户实测）。
+///
+/// 这里在命令发出后 300ms / 900ms 各取一次真值重推：既快，又能在淡出与
+/// 取链失败（resume 没起来）这类异步结果上自愈。
+#[cfg(target_os = "ios")]
+pub fn push_card_truth(app: &AppHandle, why: &'static str) {
+    let h = app.clone();
+    std::thread::spawn(move || {
+        for ms in [300u64, 900] {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            let Some(p) = h.try_state::<Player>() else { return };
+            let (_, playing, pos, dur) = p.state_lite();
+            crate::player::log(&format!("smtc.sync {why} -> playing={playing}"));
+            crate::smtc::refresh_state(playing, pos, dur);
+        }
+    });
+}
+
+/// 非 iOS：系统媒体卡不在这条链上（Windows 由前端推 SMTC，安卓由服务端自绘）。
+#[cfg(not(target_os = "ios"))]
+pub fn push_card_truth(_app: &AppHandle, _why: &str) {}
+
 #[cfg(target_os = "ios")]
 fn toggle_playback(app: &AppHandle) {
     let Some(p) = app.try_state::<Player>() else { return };
@@ -306,6 +399,7 @@ fn toggle_playback(app: &AppHandle) {
         app,
         &format!("pip.playpause -> {} (was {})", if playing { "pause" } else { "resume" }, playing),
     );
+    push_card_truth(app, "pip");
 }
 
 /// Swift 侧画中画用 dlsym 找这个 C 入口（`@_silgen_name` 会导致链接失败）。

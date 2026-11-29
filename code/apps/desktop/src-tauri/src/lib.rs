@@ -914,6 +914,14 @@ async fn update_dmg_install(
 /// 桌面端是独立的歌词窗口。这里只在 iOS 有实体，其它平台恒 false。
 #[tauri::command]
 fn pip_lyric_toggle() -> bool {
+    /*
+     * 关的方向先给原生立窗：`stopPictureInPicture()` 的收尾是异步的，系统会在
+     * 之后补发 `pauseCommand` / 中断通知。等 toggle 回来再立就漏了——见
+     * `ios_media::mark_pip_closing`。
+     */
+    if crate::lyrics_pip::on() {
+        crate::ios_media::mark_pip_closing(2_500);
+    }
     let on = crate::lyrics_pip::toggle();
     crate::player::log(&format!("pip.toggle -> {on}"));
     on
@@ -2124,13 +2132,19 @@ fn delete_source_script(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn pause(player: State<'_, Player>) {
+fn pause(app: AppHandle, player: State<'_, Player>) {
     player.pause();
     /*
      * 用户自己按的暂停：iOS 那条「耳机回来接着放」的意图作废。
      * 不作废的话，「蓝牙断开 → 在 App 里按暂停 → 耳机重连」会自己响起来。
      */
     smtc::clear_route_intent();
+    /*
+     * 系统卡（锁屏 / 通知中心 / 灵动岛同一张）当场按真值重推。
+     * 应用内暂停原本没有直达更新，只靠 700ms/750ms 两条兜底，iOS 还要等
+     * 淡出才翻 playing——岛上那颗键就停在 ⏸ 不动（2026-11-29 反馈）。
+     */
+    crate::ios_media::push_card_truth(&app, "pause");
 }
 
 /// 恢复播放：返回「原生手里到底有没有播放器」。
@@ -2139,8 +2153,11 @@ fn pause(player: State<'_, Player>) {
 /// 没了（被 Stop 收掉 / 上一轮加载失败），这时前端**立刻**重新加载，而不是
 /// 干等 900ms 的回查超时再推倒重来（那一段用户听到的是「咔一下、转圈、又从头放」）。
 #[tauri::command]
-fn resume(player: State<'_, Player>) -> bool {
-    player.resume()
+fn resume(app: AppHandle, player: State<'_, Player>) -> bool {
+    let ok = player.resume();
+    /* 同上：恢复播放也要立刻把卡片翻成 ⏸（iOS 起播可能失败，900ms 那拍纠回来） */
+    crate::ios_media::push_card_truth(&app, "resume");
+    ok
 }
 
 #[tauri::command]
@@ -3789,6 +3806,8 @@ pub fn run() {
                             p.pause();
                         }
                         append_log(&handle, "sleep: timer fired -> pause");
+                        /* 定时关闭也是「应用内暂停」：卡片同样要当场翻成 ▶ */
+                        crate::ios_media::push_card_truth(&handle, "sleep");
                     }
                     /*
                      * iOS：系统「正在播放」卡的播放/暂停**跟着引擎真值走**。

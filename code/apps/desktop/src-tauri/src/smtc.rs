@@ -588,6 +588,21 @@ mod apple {
                     match t {
                         // Began：别跟系统抢，先自己停，并记下「输出流已被系统打断」
                         1 => {
+                            /*
+                             * 收画中画窗也会让音频会话「中断」一下（AVKit 终止
+                             * PiP 播放）。那不是来电/别人抢音频，暂停了音乐就是
+                             * 用户说的「关桌面歌词，歌停了」（2026-11-29）。
+                             *
+                             * 但「被打断」这件事照记：万一真是收窗时把流弄死了，
+                             * 后面 resume 会走重建 stream 那条（见 player.rs）。
+                             */
+                            if crate::ios_media::pip_closing() {
+                                if let Some(p) = app2.try_state::<crate::player::Player>() {
+                                    p.mark_audio_interrupted();
+                                }
+                                crate::append_log(&app2, "interruption: kept playing (closing pip)");
+                                return;
+                            }
                             if let Some(p) = app2.try_state::<crate::player::Player>() {
                                 p.mark_audio_interrupted();
                             }
@@ -854,6 +869,17 @@ mod apple {
     fn dispatch(app: &AppHandle, cmd: &str, pos: Option<f64>) {
         use tauri::Manager;
         crate::append_log(app, &format!("smtc.cmd {cmd}"));
+        /*
+         * 收画中画窗（桌面歌词）时，系统会把「终止 PiP 播放」也翻译成一条媒体
+         * 命令发下来（pause / playpause）。这时候真去暂停，用户看到的就是
+         * 「关桌面歌词 → 音乐跟着停」——2026-11-29 第四次实报。Swift 那道闸
+         * 只管 delegate 回调，这条走的是 MPRemoteCommandCenter，只能在原生这
+         * 一层拦（见 `ios_media::mark_pip_closing`）。
+         */
+        if matches!(cmd, "pause" | "playpause") && crate::ios_media::pip_closing() {
+            crate::append_log(app, &format!("smtc.cmd {cmd} ignored (closing PiP)"));
+            return;
+        }
         let Some(p) = app.try_state::<crate::player::Player>() else {
             return;
         };

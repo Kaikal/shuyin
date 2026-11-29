@@ -131,8 +131,20 @@ final class ShuyinPiP: NSObject, AVPictureInPictureControllerDelegate,
         swallowUntil = Date().addingTimeInterval(secs)
     }
 
-    /// 开关真值（持久化：用户开过一次，下次启动仍按开的来）
-    private(set) var wanted: Bool = UserDefaults.standard.bool(forKey: "shuyin.pip.lyrics")
+    /**
+     * 开关真值。**每次启动都是关的**。
+     *
+     * 上一版从 `UserDefaults` 恢复（「用户开过一次，下次启动仍按开的来」），
+     * 实际表现是自相矛盾的：启动时开关亮着，可 `attachLayer` / `setupIfNeeded`
+     * 只有「按下开关」那一刻才会跑——窗口一次都没武装过，开关亮着却永远浮不
+     * 出来（2026-11-29 用户：「刚打开应用时，桌面歌词显示开启，然后播放音乐
+     * 退出也没有显示桌面歌词」）。
+     *
+     * 要么启动就把它真正武装起来，要么别让它亮着。选了后者：这颗开关描述的是
+     * 「这一次运行要不要桌面歌词」，每次启动从关开始，由用户在设置页显式打开
+     * （用户 2026-11-29 的要求）。`adopt()` 顺手清掉老版本留下的键。
+     */
+    private(set) var wanted: Bool = false
 
     /// 画布尺寸（像素）。
     ///
@@ -188,22 +200,24 @@ final class ShuyinPiP: NSObject, AVPictureInPictureControllerDelegate,
 
     private func performToggle() -> Bool {
         wanted.toggle()
-        UserDefaults.standard.set(wanted, forKey: "shuyin.pip.lyrics")
         if wanted {
             stopping = false
             swallowUntil = .distantPast
             selfClosing = false
-            guard attachLayer() else {
-                /*
-                 * 拿不到前台 keyWindow（App 还没完成启动）：这一下没法起 PiP。
-                 * 开关状态留着，等 didBecomeActiveNotification 再补一次。
-                 */
-                NSLog("[shuyin] pip on: no foreground window, retry on active")
-                return wanted
-            }
+            /*
+             * 先建控制器（连带注册 `didBecomeActive` 观察者），再挂宿主 view。
+             *
+             * 反过来的话，「拿不到前台 keyWindow」这一下连观察者都没注册，那条
+             * 补建的兜底就永远不会跑——开关亮着、窗口永远浮不出来。启动时不再
+             * 恢复开关之后，这仍是最容易被忽略的一条路（点得太早）。
+             */
             setupIfNeeded()
-            /* 前台先渲染一帧——layer 空的时候系统不让它浮起来 */
-            paint(force: true)
+            if attachLayer() {
+                /* 前台先渲染一帧——layer 空的时候系统不让它浮起来 */
+                paint(force: true)
+            } else {
+                NSLog("[shuyin] pip on: no foreground window, retry on active")
+            }
             /*
              * **不在这里 start**。
              *
@@ -221,19 +235,36 @@ final class ShuyinPiP: NSObject, AVPictureInPictureControllerDelegate,
              * setPlaying(false)，转发出去就是把正在放的音乐暂停掉
              * （2026-11-26 / 2026-11-28 两次实报的根因）。
              *
+             * 这里立的闸只管得住 delegate 那条回调；收窗时 iOS 还会**另发一条
+             * 系统媒体命令**（`MPRemoteCommandCenter.pauseCommand` /
+             * togglePlayPauseCommand），那条走的是 Rust 的 `smtc::dispatch`，
+             * Swift 这边拦不到——2026-11-29 用户第四次报「关闭桌面歌词，音乐
+             * 跟着暂停」就是这条漏网。所以先给 Rust 发一条 `pipclosing`，
+             * 让它那边也立一个同样长度的窗（见 `ios_media::mark_pip_closing`）。
+             *
              * 控制器**不能当场置 nil**：置了就收不到 willStop/didStop，
              * 闸立不起来、宿主 view 也清不掉。留给 didStop 收尾（selfClosing）。
              */
-            markStopping(2)
+            send("pipclosing")
+            markStopping(3)
             if ctrl?.isPictureInPictureActive == true {
                 selfClosing = true
                 ctrl?.stopPictureInPicture()
                 NSLog("[shuyin] pip stop (toggle off)")
             } else {
                 teardown()
-                /* 没在浮窗上就没有收尾回调，闸自己放掉，别让它一直吞 setPlaying */
+                /*
+                 * 没有 didStop 来收尾，`stopping` 必须自己放开（它没有时间窗，
+                 * 立着就永远吞）。
+                 *
+                 * 但 `swallowUntil` 那个**时间窗要留着**：`teardown()` 把控制器
+                 * 置 nil 之后，系统仍可能补发一次 `setPlaying(false)`（回收一个
+                 * 「播放中」的内容源时它照样走一遍终止流程），而这条回调是异步
+                 * 的——刚才把窗一起清掉，它落地时就没人挡了，翻译成 playpause
+                 * 正好把音乐暂停（2026-11-29「关桌面歌词，歌就停」）。窗按
+                 * `markStopping(3)` 自然过期，不会真的吞掉之后的用户操作。
+                 */
                 stopping = false
-                swallowUntil = .distantPast
             }
             painted = "\u{0}"
             lastEnqueue = .distantPast
@@ -652,10 +683,15 @@ final class ShuyinPiP: NSObject, AVPictureInPictureControllerDelegate,
     /// 停止流程的入口（按 ×、回 App、in-app 关开关都会先到这里）：
     /// 立起收尾旗，让收尾途中 AVKit 补发的那次 `setPlaying(false)`
     /// （「终止画中画播放」）不会把正在放的音乐暂停掉。
+    ///
+    /// 同时给 Rust 立一个同样长度的窗：收窗时系统那条
+    /// `MPRemoteCommandCenter.pauseCommand` 走的是 `smtc::dispatch`，
+    /// Swift 的闸拦不到它（2026-11-29 第四次实报「关桌面歌词，音乐暂停」）。
     func pictureInPictureControllerWillStopPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController,
     ) {
-        markStopping(2)
+        send("pipclosing")
+        markStopping(3)
         NSLog("[shuyin] pip will stop")
     }
 
@@ -824,7 +860,6 @@ final class ShuyinPiP: NSObject, AVPictureInPictureControllerDelegate,
          * 让前端把开关拨回去。
          */
         wanted = false
-        UserDefaults.standard.set(false, forKey: "shuyin.pip.lyrics")
         teardown()
         painted = "\u{0}"
         send("pipclosed")
@@ -854,6 +889,11 @@ final class ShuyinPiP: NSObject, AVPictureInPictureControllerDelegate,
 @_cdecl("shuyin_pip_adopt")
 public func shuyinPiPAdopt() {
     NSLog("[shuyin] pip adopt (symbol alive)")
+    /*
+     * 老版本把开关状态存在这里（下次启动即亮），可启动路径从来不武装窗口
+     * —— 亮着的死开关。现在开关不再持久化，顺手把历史键清掉。
+     */
+    UserDefaults.standard.removeObject(forKey: "shuyin.pip.lyrics")
     guard #available(iOS 15.0, *) else { return }
     _ = ShuyinPiP.shared
 }
