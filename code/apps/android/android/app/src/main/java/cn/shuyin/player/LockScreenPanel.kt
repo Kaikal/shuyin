@@ -146,6 +146,19 @@ object LockScreen {
     }
 
     /**
+     * 「后台弹出界面」这项权限本身是不是缺着（不含「上次被拦过」那本旧账）。
+     *
+     * 只有它才配当**拒绝打开开关**的理由：`bgPopupNeed` 里含 K_BG_BLOCKED，
+     * 而那个标志只能在「真的弹起过一次」之后清掉——拿它去挡开关就成了死锁：
+     * 权限补好了也没法再打开一次去验证，永远停在「被拦过」。
+     */
+    fun bgPopupMissing(ctx: Context): Boolean = when (miuiBgPopup()) {
+        false -> true
+        null -> isHuaweiish()
+        true -> false
+    }
+
+    /**
      * 设置页该不该摆「缺少权限：后台弹出界面」这一行。
      *
      * 三种情况要摆：MIUI 明确 deny；华为/荣耀读不到（它们默认拦，提前给入口）；
@@ -154,11 +167,7 @@ object LockScreen {
      */
     fun bgPopupNeed(ctx: Context): Boolean {
         if (try { prefs(ctx).getBoolean(K_BG_BLOCKED, false) } catch (_: Exception) { false }) return true
-        return when (miuiBgPopup()) {
-            false -> true
-            null -> isHuaweiish()
-            true -> false
-        }
+        return bgPopupMissing(ctx)
     }
 
     /** MIUI 的 Intent 偷渡旗（10020/10021 两道 appop 一起绕）。服务拉起 LockActivity 前也要打 */
@@ -294,6 +303,12 @@ object LockScreen {
             o.put("bgPopup", when (bp) { true -> "allow"; false -> "deny"; else -> "unknown" })
         } catch (_: Throwable) {}
         try { o.put("bgPopupNeed", bgPopupNeed(ctx)) } catch (_: Throwable) {}
+        /*
+         * 权限本身缺没缺（不含「上次被拦过」）。设置页拿它决定开关能不能点，
+         * 原生 lock_toggle 用同一个判定拒掉——两边必须同源，否则会出现
+         * 「界面能点、点了没反应」。
+         */
+        try { o.put("bgPopupMissing", bgPopupMissing(ctx)) } catch (_: Throwable) {}
         /*
          * 缺哪一项（给设置页直接念出来，用户自己去系统里开）。
          * 目前**能读到的**硬前置只有悬浮窗；「后台活动」那类华为开关读不到，

@@ -124,10 +124,12 @@ interface LockState {
   bgPopup?: 'allow' | 'deny' | 'unknown'
   /** 设置页该不该摆「缺少权限：后台弹出界面」行（MIUI deny / 华为读不到 / 上次真被拦） */
   bgPopupNeed?: boolean
-  /** 这次 toggle 因为缺悬浮窗权限被原生按下了（原生已带 Toast + 跳授权页） */
+  /** 这项权限**本身**缺着（不含「上次被拦」的旧账）——只有它为真才挡开关 */
+  bgPopupMissing?: boolean
+  /** 这次 toggle 因为缺权限被原生按下了（原生已带 Toast + 跳授权页） */
   needPermission?: boolean
-  /** 缺哪一项权限：目前只有 `overlay`（显示在其他应用上层）能读到 */
-  need?: 'overlay' | ''
+  /** 缺哪一项权限：`overlay`=显示在其他应用上层，`bgpopup`=后台弹出界面 */
+  need?: 'overlay' | 'bgpopup' | ''
 }
 
 export interface SettingsPageProps {
@@ -207,6 +209,14 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
     return () => document.removeEventListener('visibilitychange', onVis)
   }, [])
   const lockOn = !!lockState?.on
+  /*
+   * 缺「后台弹出界面」时**不许开**（用户 2026-11-29：没这个权限就别让锁屏开关打开）。
+   *
+   * 这项权限和悬浮窗一样是跨应用熄屏拉起的前置条件，缺了以后开关只是「假装开着」，
+   * 真熄屏时锁屏页会被系统拦掉 —— 比开不了更糟。所以开关变灰、点了只报缺哪一项，
+   * 下面常驻一行「去设置」给他入口（原生 lock_toggle 同样会拒，两边都不放行）。
+   */
+  const lockBlocked = lockState?.saw === false || !!lockState?.bgPopupMissing
   const toggleLockPage = async () => {
     try {
       const r = await bridge.invoke<LockState>('lock_toggle')
@@ -215,7 +225,11 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
        * 缺权限时不自动跳系统页（用户 2026-11-23：别帮我开，告诉我缺哪个）。
        * 只在下面常驻一行「缺少权限：…」，他自己去系统设置里点。
        */
-      if (r?.needPermission) toast('缺少「显示在其他应用上层」权限，开关保持关闭')
+      if (r?.needPermission) {
+        toast(r.need === 'bgpopup'
+          ? '缺少「后台弹出界面」权限，开关保持关闭'
+          : '缺少「显示在其他应用上层」权限，开关保持关闭')
+      }
     } catch { /* 命令不存在：保持不变 */ }
   }
   const openLockPerm = async () => {
@@ -573,7 +587,10 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
           <div className="set-row">
             <span className="set-label">锁屏播放页</span>
             <button
-              className="toggle" role="switch" aria-checked={lockOn}
+              className={'toggle' + (lockBlocked ? ' is-locked' : '')}
+              role="switch"
+              aria-checked={lockOn}
+              aria-disabled={lockBlocked}
               onClick={() => void toggleLockPage()}
             >
               <span className="sr-only">锁屏播放页</span>
@@ -593,8 +610,10 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
           )}
           {/* 「后台弹出界面」——锁屏的第二道闸（用户 2026-11-29 定案：锁屏两项 =
               悬浮窗 + 后台弹窗，不是电池优化）。MIUI 读到 deny、华为读不到（默认拦）、
-              上次真被系统拦过（bgBlocked），都摆这一行给他入口。 */}
-          {lockOn && lockState?.bgPopupNeed && (
+              上次真被系统拦过（bgBlocked），都摆这一行给他入口。
+              **不再挂在 `lockOn` 上**：缺这项时开关根本打不开，挂在开关上就永远不出现，
+              用户连「去设置」的入口都没有。 */}
+          {lockState?.bgPopupNeed && (
             <div className="set-row">
               <span className="set-label">缺少权限：后台弹出界面</span>
               <span className="set-ctl">

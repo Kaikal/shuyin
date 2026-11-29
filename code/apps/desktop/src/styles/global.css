@@ -478,6 +478,8 @@ html[data-dark='false'] .glass .on-glass { text-shadow: none; }
 }
 .toggle[aria-checked='true'] { background: var(--sy-text-1-a22); }
 .toggle[aria-checked='true']::after { transform: translateX(16px); background: var(--sy-text-1); }
+/* 缺权限时开关打不开：变灰但仍可点（点了要能听到「缺哪一项」+ 看到下面的「去设置」） */
+.toggle.is-locked { opacity: 0.45; cursor: not-allowed; }
 .slider {
   -webkit-appearance: none;
   appearance: none;

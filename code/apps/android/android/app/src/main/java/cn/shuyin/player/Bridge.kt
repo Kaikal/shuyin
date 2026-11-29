@@ -495,6 +495,16 @@ class Bridge(private val web: WebView) {
             val wantOn = !LockScreen.enabled(Sy.app)
             if (wantOn && !LockScreen.canCrossApp(Sy.app)) {
                 LockScreen.stateJson(Sy.app).put("needPermission", true).put("need", "overlay")
+            } else if (wantOn && LockScreen.bgPopupMissing(Sy.app)) {
+                /*
+                 * 「后台弹出界面」没给也**不许打开**（用户 2026-11-29）。
+                 *
+                 * 它和悬浮窗是同一件事的两道闸：缺了它熄屏跨应用拉起会被系统直接拦掉，
+                 * 开关开着的唯一后果是「界面说开着、真锁屏时什么都不弹」——比开不了更糟。
+                 * 判定用 bgPopupNeed（MIUI 读到 deny / 华为荣耀读不到 / 上次真被拦），
+                 * 设置页据此摆「去设置」入口。
+                 */
+                LockScreen.stateJson(Sy.app).put("needPermission", true).put("need", "bgpopup")
             } else {
                 LockScreen.setEnabled(Sy.app, wantOn)
                 /* 关掉的那一刻用户不该还留在这一屏上（他刚说了不要） */
