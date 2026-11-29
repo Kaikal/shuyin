@@ -300,6 +300,28 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const loadIndex = useRef<number | null>(null)
   /** 这一轮加载是什么时候起的：给「下标对不上但确实在响」留一条兜底 */
   const loadAt = useRef(0)
+  /**
+   * 「用户点名的那一首，原生还没认账」——下标对齐的挡箭牌。
+   *
+   * 为什么不能只靠 `loadingRef` 挡住对齐：那个标记表示的是**转圈**，有三条路会
+   * 提前把它收掉（出声 / 时长对上 / 「两秒了还在响但下标对不上」那条兜底），
+   * 而换歌窗口里这三种情况**全都成立**——上一首还在出声、时长还是上一首的、
+   * 帧里报的下标当然也不是新的。一收掉，`syncNativeIndex` 下一帧就把队列下标
+   * 拽回旧歌，用户看到的正是「点了下一首 / 点了列表里那首，界面自己跳回来，
+   * 要点几次才走」。
+   *
+   * 2026-11-29 app.log 的原始形状（间隔三秒，正好撞上 2 秒那条兜底）：
+   *   `trace load ep=12 idx=15 why=next`
+   *   `trace auto 对齐 idx=14`      ← 被拽回上一首
+   *   `trace auto 对齐 idx=15 (帧index兜底)`  ← 又要等原生慢慢追
+   *
+   * 所以挡箭牌必须**独立于转圈**：点名即立，原生真的报出这个下标才算兑现，
+   * 取链失败 / 用户停止 / 被新一轮顶掉也要撤。20 秒是死线，防止万一兑现不了
+   * 把对齐永久挡死（iOS 后台接歌全靠它）。
+   */
+  const pendingIndex = useRef<number | null>(null)
+  /** 挡箭牌立起的时间（见 `pendingIndex`） */
+  const pendingAt = useRef(0)
   const startLoading = useCallback((immediate = false) => {
     loadingRef.current = true
     loadAt.current = performance.now()
@@ -638,6 +660,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      */
     const seq = ++onlineSeq.current
     loadIndex.current = index
+    /* 点名：这一首没被原生认账之前，谁都不许把下标对齐回旧歌（见 pendingIndex） */
+    pendingIndex.current = index
+    pendingAt.current = performance.now()
     startLoading(online)
     /*
      * **换歌立刻把进度条拉回起点。**
@@ -930,6 +955,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
            * 「好多歌都播放不了，得一首首自己重点」（2026-11-16）。
            */
           failRetry.current = { track, index, at: Date.now(), n: 0 }
+          /*
+           * 这一首废了：挡箭牌撤掉（见 `pendingIndex`）。
+           *
+           * 不撤的话，后面「3 秒后自动切下一首」那一步会先把下标对齐回原生手里的
+           * 旧歌，再被 skip 推着走一遍——用户看到的是失败之后界面来回跳。
+           */
+          if (pendingIndex.current === index) pendingIndex.current = null
           if (canSkip) {
             window.clearTimeout(skipTimer.current)
             skipTimer.current = window.setTimeout(() => {
@@ -1305,6 +1337,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
          * 对齐的实现在 `syncNativeIndexRef`（见上面那处赋值）：事件流和看门狗
          * 共用同一份，避免两边对「怎么对齐」有不同理解。
          */
+        /*
+         * 原生报的就是用户点的那一首：点名兑现，挡箭牌撤掉（见 `pendingIndex`）。
+         * `p.error` 也算兑现——这一首原生明确说加载失败，再挡住对齐只会让
+         * 「失败后自己接下一首」那条路迟迟对不上号。
+         */
+        {
+          const pi = pendingIndex.current
+          const fidx = (p as { index?: number }).index
+          if (pi != null && (fidx === pi || p.error)) pendingIndex.current = null
+        }
         syncNativeIndexRef.current(p as { auto?: unknown; relayed?: unknown })
         if (curOnlineRef.current && p.duration > 5) {
           const expect = loadExpect.current
@@ -1507,8 +1549,18 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       }
       void bridge.playerState().then(st => {
         const cur = snapRef.current
-        /* 转圈卡住：原生已经有播放器或已经在出声，说明加载其实成了 */
-        if (loadingRef.current && (st.playing || st.duration > 0)) stopLoading()
+        /*
+         * 转圈卡住：原生已经有播放器或已经在出声，说明加载其实成了。
+         *
+         * 但**必须确认原生报的就是我在等的那一首**：换歌那一两秒里，上一首还在
+         * 出声、时长也还在，照着它把转圈收掉，`loadingRef` 这层保护就跟着没了
+         * ——下一帧状态一进来，`syncNativeIndex` 就把队列下标拽回上一首，
+         * 用户看到的是「点了下一首，界面自己跳回去」（2026-11-29 app.log）。
+         * 原生不报 `index`（老版本）时按「是」处理，别退回更糟的行为。
+         */
+        const waiting = loadIndex.current
+        const idxOk = waiting == null || typeof st.index !== 'number' || st.index === waiting
+        if (loadingRef.current && idxOk && (st.playing || st.duration > 0)) stopLoading()
         /* 用户刚点完、在等原生回声：别抢方向盘 */
         if (playWant.current) return
         /*
@@ -2011,6 +2063,18 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      * 万一这轮加载失败，失败分支会自己处理，不需要这里的对齐来兜。
      */
     if (loadingRef.current) return
+    /*
+     * 用户点的那一首还在路上（见 `pendingIndex`）。
+     *
+     * 这一帧里的 `index` / `auto` / `relayed` 报的全是**上一首**的旧账：原生还没
+     * 收到新的 play_url。照着它对齐，等于把用户刚点的那首顶掉——「点列表里的歌，
+     * 它自己跳回来」就是这么来的。等原生真的报出那个下标（事件回流里撤牌）再说。
+     */
+    if (pendingIndex.current != null) {
+      if (performance.now() - pendingAt.current < 20000) return
+      /* 迟迟没兑现（取链失败 / 原生没认）：作废，别把对齐永久挡死 */
+      pendingIndex.current = null
+    }
     const q = queueRef.current
     const a = typeof st.auto === 'number' ? st.auto : -1
     const r = typeof st.relayed === 'number' ? st.relayed : -1
@@ -2734,6 +2798,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      * 而 resume 落到一个没有音源的播放器上什么都不会发生 —— 又一次「点了没反应」。
      */
     loadedRef.current = null
+    pendingIndex.current = null
     stopLoading()
     snapRef.current = { ...snapRef.current, playing: false }
     setSnapshot(s => (s.playing ? { ...s, playing: false } : s))
@@ -2789,37 +2854,77 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     startLoad(track, nextState.index, { why: 'one' })
   }, [])
 
+  /**
+   * 切歌前先跟原生对一次下标。
+   *
+   * 为什么要问：窗口收起来（最小化 / 收到托盘）之后，`player://state` 那条 250ms
+   * 的帧会被掐掉不发，前端就冻在最后一帧上；而原生手里有预告表，自己一首首往下接。
+   * 等用户隔了半小时按锁屏卡 / 媒体键的「上一首」，前端还拿半小时前的下标去算
+   * ——2026-11-29 app.log 抓到的就是这一出：前端停在 `idx=2`（用户点过列表第 2 首），
+   * 原生已经放到 `idx=14`，一按「上一首」直接切到第 1 首，用户看到的就是「乱切一首」。
+   *
+   * 只采纳**原生真的挂着一首歌**时的下标：停播时原生报的是 `-1`，不能照抄。
+   * 正在取链（`pendingIndex`）时不问：那正是用户刚点名、原生还没认账的窗口。
+   */
+  const adoptNativeIndex = useCallback(async () => {
+    if (loadingRef.current || pendingIndex.current != null) return
+    /* 问原生这一下要等一轮 IPC：回来时**下标已经被别的动作改掉**就不能再采纳它，
+       否则连点两下「下一首」会被第一次问到的旧下标拽回去 */
+    const before = queueRef.current.index
+    const live = await bridge.playerState().catch(() => null)
+    if (!live || typeof live.index !== 'number') return
+    if (queueRef.current.index !== before) return
+    if (loadingRef.current || pendingIndex.current != null) return
+    const i = live.index
+    const q = queueRef.current
+    if (i < 0 || i >= q.queue.length || i === q.index) return
+    /* 停下 / 没有音源的时候原生那个下标只是残值，不该被当成「放到哪儿了」 */
+    if (!live.playing && !(live.duration > 0)) return
+    queueRef.current = { ...q, index: i }
+    /* 同步写 `lastPlayedIndex`：否则下面那条「队列变化就加载」的 effect 会去加载它 */
+    lastPlayedIndex.current = i
+    setQueueState(s => (s.index === i ? s : { ...s, index: i }))
+    void bridge.trace(`切歌前对齐 idx=${q.index}->${i} (原生)`)
+  }, [])
+
   const next = useCallback(() => {
     /* 用户按了「下一首」= 想听：解开暂停锁 */
     resumeIntent()
-    const st = skipNext(queueRef.current)
-    if (!st) return
-    const { event: _e, ...rest } = st
-    const t = rest.queue[rest.index]
-    if (!t) return
-    lastPlayedIndex.current = rest.index
-    loadedRef.current = trackKey(t)
-    resumePos.current = 0
-    commitQueue(rest)
-    startLoad(t, rest.index, { why: 'next' })
-  }, [])
+    void (async () => {
+      /* 下标可能落后于原生（窗口收起时不收状态帧）：先对齐，再算「下一首」 */
+      await adoptNativeIndex()
+      const st = skipNext(queueRef.current)
+      if (!st) return
+      const { event: _e, ...rest } = st
+      const t = rest.queue[rest.index]
+      if (!t) return
+      lastPlayedIndex.current = rest.index
+      loadedRef.current = trackKey(t)
+      resumePos.current = 0
+      commitQueue(rest)
+      startLoad(t, rest.index, { why: 'next' })
+    })()
+  }, [adoptNativeIndex])
 
   /* 取链失败倒计时要能调到「下一首」：`next` 定义在 startLoad 之后，用 ref 转一道 */
   skipToNext.current = next
 
   const prev = useCallback(() => {
     resumeIntent()
-    const st = skipPrev(queueRef.current)
-    if (!st) return
-    const { event: _e, ...rest } = st
-    const t = rest.queue[rest.index]
-    if (!t) return
-    lastPlayedIndex.current = rest.index
-    loadedRef.current = trackKey(t)
-    resumePos.current = 0
-    commitQueue(rest)
-    startLoad(t, rest.index, { why: 'prev' })
-  }, [])
+    void (async () => {
+      await adoptNativeIndex()
+      const st = skipPrev(queueRef.current)
+      if (!st) return
+      const { event: _e, ...rest } = st
+      const t = rest.queue[rest.index]
+      if (!t) return
+      lastPlayedIndex.current = rest.index
+      loadedRef.current = trackKey(t)
+      resumePos.current = 0
+      commitQueue(rest)
+      startLoad(t, rest.index, { why: 'prev' })
+    })()
+  }, [adoptNativeIndex])
 
   /**
    * 「按了播放，原生到底响了没有」的回查（见 `resumeGuard` 的说明）。
