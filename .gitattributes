@@ -1,0 +1,3 @@
+# 这台机器 core.autocrlf=true（克隆下来会变 CRLF），而 shell 脚本被 CRLF 会直接
+# 报「bad interpreter」/「$'\r': command not found」。脚本一律强制 LF。
+*.sh text eol=lf
