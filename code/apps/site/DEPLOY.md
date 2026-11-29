@@ -74,7 +74,31 @@ token 从 `git credential fill` 取（需要有 `ghpgitee/shuyin-update` 的写�
 
 ## 二、传页面
 
-### 方案 A：腾讯云 CloudBase 静态托管（推荐，国内直连快）
+### 方案 0（现在用的）：GitHub 仓库 + Cloudflare Pages，push 即发布
+
+页面单独放一个仓库，Cloudflare Pages 直接连它——`git push` 之后 CF 自己构建发布，
+不用再拖文件。
+
+- 仓库：`https://github.com/Kaikal/shuyin-website`（只有页面，**不放安装包**）
+- 仓库根目录 = 页面根：`index.html`、`downloads.json`、`assets/`
+- CF Pages 项目设置：框架预设 None、构建命令**留空**、输出目录 `/`
+
+发布一条命令：
+
+```bash
+bash code/apps/site/tools/publish-site.sh           # 会先跑 build-site.mjs 再推
+bash code/apps/site/tools/publish-site.sh "改了什么"  # 自定义提交说明
+```
+
+脚本做的事：`build-site.mjs` → 克隆/更新 `tmp/site-repo` → 覆盖三件套 → commit → push。
+只改下载地址时也可以直接改 `downloads.json` 后单独 push 这个仓库（1 KB，秒生效）。
+
+> Cloudflare Pages 的 git 集成只认 GitHub / GitLab，不认 Gitee —— 所以官网仓库在 GitHub，
+> 源码主仓在 Gitee，两边互不影响。
+
+下面两个方案是没接 CF 之前的备选，保留着以防哪天要换托管。
+
+### 方案 A：腾讯云 CloudBase 静态托管（国内直连快）
 
 你已经有环境 `basic-goldfish-d8gw3lzl9219b11d4`（云同步也在上面）。
 
@@ -151,6 +175,8 @@ token 从 `git credential fill` 取（需要有 `ghpgitee/shuyin-update` 的写�
 
 - 首屏左上角那行小字显示的是 `v1.0.0 正式版 · 三端同一套体验`
 - 五个下载卡片的按钮是亮的、能点、真的开始下载，地址落在 `gitee.com`
+- **首屏主按钮和访客设备一致**：Windows 打开显示「下载 Windows 版」为实心主按钮、
+  下载区高亮 Windows 那张卡；安卓 / iPhone / Mac 同理（换 UA 分别验一遍）
 - 平台区六张卡：Windows / Android 手机 / 车机 / 平板 / iPhone / macOS
 - **手机打开看一遍**：首屏要能看到两个下载按钮，导航右侧有个汉堡按钮，点开是四个锚点 + GitHub / Gitee
 

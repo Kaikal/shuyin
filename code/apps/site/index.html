@@ -808,7 +808,7 @@
         疏音是一个本地优先的音乐播放器。它读你硬盘里的歌，接你自己在各平台的账号，
         再用一套专业的均衡器，把声音调成你喜欢的样子——不推送、不弹窗、不上传你的文件。
       </p>
-      <div class="cta-row">
+      <div class="cta-row" id="heroCta">
         <a class="btn btn-primary" data-dl="android" href="#download">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 19h16"/></svg>
           下载 Android 版
@@ -1062,7 +1062,7 @@
       </div>
 
       <div class="dl-grid">
-        <article class="dl main">
+        <article class="dl main" data-card="android">
           <div class="dl-top">
             <div class="dl-ico">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="6.5" y="2.5" width="11" height="19" rx="2.6"/><path d="M10.5 18.5h3"/></svg>
@@ -1079,7 +1079,7 @@
           </a>
         </article>
 
-        <article class="dl">
+        <article class="dl" data-card="car">
           <div class="dl-top">
             <div class="dl-ico">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13.5 4.6 8A2.5 2.5 0 0 1 7 6.2h10A2.5 2.5 0 0 1 19.4 8L21 13.5v4a1 1 0 0 1-1 1h-1.6a1 1 0 0 1-1-1v-1H6.6v1a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/><circle cx="7.6" cy="13.6" r="1"/><circle cx="16.4" cy="13.6" r="1"/></svg>
@@ -1096,7 +1096,7 @@
           </a>
         </article>
 
-        <article class="dl">
+        <article class="dl" data-card="windows">
           <div class="dl-top">
             <div class="dl-ico">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="8" height="7" rx="1"/><rect x="13" y="4" width="8" height="7" rx="1"/><rect x="3" y="13" width="8" height="7" rx="1"/><rect x="13" y="13" width="8" height="7" rx="1"/></svg>
@@ -1117,7 +1117,7 @@
           Apple 两端的包都是未签名的，卡片上必须写清楚：
           用户下载后装不上，比下载不到更糟。文案按「说清楚要做什么」写，不做承诺。
         -->
-        <article class="dl wide">
+        <article class="dl wide" data-card="ios">
           <div class="dl-top">
             <div class="dl-ico">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="6.5" y="2.5" width="11" height="19" rx="2.6"/><path d="M10.5 18.5h3"/></svg>
@@ -1137,7 +1137,7 @@
           </a>
         </article>
 
-        <article class="dl wide">
+        <article class="dl wide" data-card="macos">
           <div class="dl-top">
             <div class="dl-ico">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="11" rx="1.8"/><path d="M2 19h20"/></svg>
@@ -1333,16 +1333,81 @@
       return cfg.base.replace(/\/+$/, '') + '/' + it.tag + '/' + it.file;
     }
 
+    /*
+     * 首屏那两个按钮 + 下载卡的高亮，都要看**访客手里是什么设备**。
+     *
+     * 以前这颗「主按钮」写死成 Android，Windows 用户打开也顶着一个安卓下载链接，
+     * 点下去就是下错包。判定只看 UA（iPadOS 13+ 自称 Macintosh，得靠触点数区分），
+     * 判不出来就退回 Android + Windows 这一对——和以前的默认行为一致。
+     */
+    function guessPlatform() {
+      var ua = navigator.userAgent || '';
+      var touch = (navigator.maxTouchPoints || 0) > 1;
+      if (/iPhone|iPod|iPad/i.test(ua)) return 'ios';
+      if (/Android/i.test(ua)) return 'android';
+      if (/Macintosh|Mac OS X/i.test(ua)) return touch ? 'ios' : 'macos';
+      if (/Windows/i.test(ua)) return 'windows';
+      return '';
+    }
+
+    var LABELS = {
+      android: '下载 Android 版',
+      windows: '下载 Windows 版',
+      ios: '下载 iPhone / iPad 版',
+      macos: '下载 macOS 版'
+    };
+    var ICONS = {
+      android: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 19h16"/></svg>',
+      ios: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 19h16"/></svg>',
+      windows: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="8" height="7" rx="1"/><rect x="13" y="4" width="8" height="7" rx="1"/><rect x="3" y="13" width="8" height="7" rx="1"/><rect x="13" y="13" width="8" height="7" rx="1"/></svg>',
+      macos: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="11" rx="1.8"/><path d="M2 19h20"/></svg>'
+    };
+    /* 主推旁边那颗放谁：手机配桌面、苹果配苹果，是同一个人的第二台设备 */
+    var PAIR = { android: 'windows', windows: 'android', ios: 'macos', macos: 'ios' };
+
+    function ctaHtml(id, kind, urls, sizes) {
+      if (!urls[id]) return '';
+      var sz = sizes[id] ? '<span class="sz">' + sizes[id] + '</span>' : '';
+      return '<a class="btn ' + kind + '" data-dl="' + id + '" href="' + urls[id] + '">' +
+        (ICONS[id] || '') + LABELS[id] + sz + '</a>';
+    }
+
+    function applyDevice(urls, sizes) {
+      var main = guessPlatform();
+      if (!urls[main]) main = urls.android ? 'android' : (urls.windows ? 'windows' : '');
+      if (!main) return;
+      var second = PAIR[main] || '';
+      if (!urls[second]) second = main === 'android' ? 'windows' : (urls.android ? 'android' : '');
+      if (!urls[second]) second = '';
+
+      var hero = document.getElementById('heroCta');
+      if (hero) hero.innerHTML = ctaHtml(main, 'btn-primary', urls, sizes) + ctaHtml(second, 'btn-ghost', urls, sizes);
+
+      /* 下载区的高亮也跟过去：卡片主色 + 按钮实心，别的都退回描边 */
+      var cards = document.querySelectorAll('[data-card]');
+      for (var i = 0; i < cards.length; i++) {
+        var id = cards[i].getAttribute('data-card');
+        /* 车机版永远不当主推——访客手里不可能只有一台车机 */
+        var on = id === main && id !== 'car';
+        cards[i].classList.toggle('main', on);
+        var a = cards[i].querySelector('a[data-dl]');
+        if (a && urls[id]) a.className = 'btn ' + (on ? 'btn-primary' : 'btn-ghost');
+      }
+    }
+
     fetch('./downloads.json', { cache: 'no-cache' })
       .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
       .then(function (cfg) {
         var items = cfg.items || [];
         var resolved = 0;
+        var urls = {}, sizes = {};
 
         for (var i = 0; i < items.length; i++) {
           (function (it) {
             var url = resolve(cfg, it);
             var links = document.querySelectorAll('[data-dl="' + it.id + '"]');
+            urls[it.id] = url;
+            sizes[it.id] = fmtSize(it.size);
 
             if (url) resolved++;
             for (var j = 0; j < links.length; j++) {
@@ -1381,7 +1446,8 @@
           var h = document.querySelector('[data-dl-headline]');
           if (h) h.textContent = cfg.headline;
         }
-        if (!resolved) pendingNote();
+        if (!resolved) { pendingNote(); return; }
+        applyDevice(urls, sizes);
       })
       .catch(pendingNote);   // 配置缺失 / file:// 打开，都落到这里
   })();

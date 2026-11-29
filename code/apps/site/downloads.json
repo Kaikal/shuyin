@@ -1,13 +1,13 @@
 {
   "base": "https://gitee.com/ghpgitee/shuyin-update/releases/download",
-  "headline": "v1.0.0 正式版 · 三端同一套体验",
+  "headline": "v1.0.0 · 已支持平板大屏",
   "items": [
     {
       "id": "android",
       "version": "1.0.0",
       "tag": "v1.0.0",
       "file": "shuyin-android-1.0.0.apk",
-      "size": 4188071,
+      "size": 4187995,
       "mirror": ""
     },
     {
@@ -15,7 +15,7 @@
       "version": "1.0.0",
       "tag": "v1.0.0",
       "file": "shuyin-car-1.0.0.apk",
-      "size": 4187647,
+      "size": 4188055,
       "mirror": ""
     },
     {
