@@ -1280,6 +1280,21 @@ impl Player {
                                 // sink 默认是播着的——不按一下，恢复进度时会先响一下开头再跳到目标位置。
                                 // 暂停 → seek → 再按需播放，这一段就听不出来了。
                                 s.pause();
+                                /*
+                                 * iOS：**seek 之前必须让 AudioUnit 跑着**。
+                                 *
+                                 * `sink.try_seek` 是阻塞等音频回调的（见 `Cmd::Seek`
+                                 * 那段说明）。上一轮暂停把流停了，这里在「暂停着点歌 /
+                                 * 换歌要续上进度」时就会卡死整条音频线程——症状跟锁屏
+                                 * 拖进度条那次一模一样（2026-11-29）。
+                                 * 起流是幂等的；真的不播的时候下面 else 分支会再停回去。
+                                 */
+                                #[cfg(target_os = "ios")]
+                                {
+                                    if let Err(e) = stream.play_stream() {
+                                        log_line(&format!("play: start audio unit FAILED: {e}"));
+                                    }
+                                }
                                 if start > 0.5 {
                                     if s.try_seek(Duration::from_secs_f64(start)).is_err() {
                                         start = 0.0;
@@ -1482,6 +1497,11 @@ impl Player {
                                         if dur > 0.0 {
                                             at = at.min((dur - 1.0).max(0.0));
                                         }
+                                        /* iOS：seek 要音频回调在跑才回得来（见 `Cmd::Seek`） */
+                                        #[cfg(target_os = "ios")]
+                                        {
+                                            let _ = stream.play_stream();
+                                        }
                                         if at > 0.5 && s.try_seek(Duration::from_secs_f64(at)).is_err() {
                                             at = 0.0;
                                             let _ = s.try_seek(Duration::ZERO);
@@ -1557,14 +1577,53 @@ impl Player {
                         let dur = *sh.duration.lock().unwrap_or_else(|e| e.into_inner());
                         let target = secs.clamp(0.0, if dur > 0.0 { dur } else { secs.max(0.0) });
                         sh.seeking.store(true, Ordering::SeqCst);
+                        /*
+                         * iOS：**seek 期间必须让 AudioUnit 跑着。**
+                         *
+                         * rodio 的 `Sink::try_seek` 是阻塞语义——它把 seek 单子塞进
+                         * mixer 的 `controls.seek`，然后 `feedback.recv()` **等音频
+                         * 回调**把单子办完再叫醒它（vendor/rodio/src/sink.rs）。
+                         * 而我们在暂停时把流真停了（见 `Cmd::Pause`，为的是让系统卡
+                         * 的按钮翻对）。流停着 = 回调不来 = 这一句永不返回 → 整个音频
+                         * 线程就此卡死，此后 play / resume / seek / 音量全部排在通道里
+                         * 没人执行：用户锁屏拖一下进度条，歌就再也放不起来
+                         * （2026-11-29 iOS 实报；日志里 2.28s 那次 seek 成功之后，
+                         * 后面 101.2s / 105.6s 两次 seek 一行都没记，位置冻在 2.6s，
+                         * 紧接着 `resumefail ... tries=2`）。
+                         *
+                         * 处理：进来先无条件 `play_stream()`（cpal 内部幂等），
+                         * 办完再按进来时的状态停回去。此刻 sink 是 paused 的，起流只会
+                         * 渲染静音，用户听不到任何东西。
+                         */
+                        #[cfg(target_os = "ios")]
+                        let (was_paused, audio_ready) = {
+                            let paused = !sh.playing.load(Ordering::SeqCst);
+                            let ready = match stream.play_stream() {
+                                Ok(()) => true,
+                                Err(e) => {
+                                    /*
+                                     * 起不来就**别碰 seek**：`try_seek` 会一直等音频
+                                     * 回调，一卡就是整条音频线程（见上面那段）。
+                                     * 位置照记（下面统一写），下次重建流时会从这里续上。
+                                     */
+                                    log_line(&format!("seek: start audio unit FAILED: {e}"));
+                                    false
+                                }
+                            };
+                            (paused, ready)
+                        };
+                        #[cfg(not(target_os = "ios"))]
+                        let audio_ready = true;
                         let mut done = false;
                         let mut reloaded = false;
-                        if let Some(s) = sink.as_ref() {
-                            if s.try_seek(Duration::from_secs_f64(target)).is_ok() {
-                                done = true;
+                        if audio_ready {
+                            if let Some(s) = sink.as_ref() {
+                                if s.try_seek(Duration::from_secs_f64(target)).is_ok() {
+                                    done = true;
+                                }
                             }
                         }
-                        if !done {
+                        if !done && audio_ready {
                             reloaded = true;
                             // 兜底：按目标位置重开解码器（在线曲目就重新拉流）
                             if let Some(path) = sh.track.lock().unwrap_or_else(|e| e.into_inner()).clone() {
@@ -1602,6 +1661,11 @@ impl Player {
                             sh.remote.load(Ordering::SeqCst),
                             seek_t0.elapsed().as_millis()
                         ));
+                        /* 进来时是暂停：seek 办完把硬件停回去，别让系统以为我们在出声 */
+                        #[cfg(target_os = "ios")]
+                        if was_paused {
+                            let _ = stream.pause_stream();
+                        }
                     }
                     Ok(Cmd::SetVolume(v)) => {
                         let c = v.clamp(0.0, 1.0);

@@ -3168,14 +3168,18 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }
   }, [snapshot.duration, queueState, bumpEpoch, resumeIntent])
 
-  const seek = useCallback((secs: number) => {
+  /**
+   * `alreadyApplied`：原生**已经**跳过这一次了，这里只把界面跟上（见下面
+   * `media://seek` 那条监听）。不传就照常下发 `bridge.seek`。
+   */
+  const seek = useCallback((secs: number, opts?: { alreadyApplied?: boolean }) => {
     setSnapshot(s => ({ ...s, position: secs, }))
     // 还没加载音频（刚启动恢复出来的状态）：把位置记下来，点播放时从这里开始
     const t = currentTrack(queueState)
     if (t && loadedRef.current !== trackKey(t)) resumePos.current = secs
     // 本地文件 seek 是内存级操作，1.5s 足够；在线要重开 Range 请求，给 4s
     seekGuard.current = { target: secs, until: performance.now() + (curOnlineRef.current ? 4000 : 1500) }
-    void bridge.seek(secs)
+    if (!opts?.alreadyApplied) void bridge.seek(secs)
   }, [queueState])
 
   /*
@@ -3193,7 +3197,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         const { listen } = await import('@tauri-apps/api/event')
         const off = await listen<{ position?: number }>('media://seek', e => {
           const p = e.payload?.position
-          if (typeof p === 'number' && Number.isFinite(p) && p >= 0) seek(p)
+          /*
+           * **只跟界面，不再下发一次 seek。**
+           *
+           * 原生收到锁屏那条 `changePlaybackPosition` 时已经 `p.seek()` 过了，
+           * 这里再 `bridge.seek` 就是同一首曲子上连着两次 seek（日志里能看见
+           * 两条 `seek 2.28s ok=true` 相差 1ms）。第二次不仅白等，还要在
+           * rodio 的阻塞 seek 上再排一轮——正好撞上 2026-11-29 那次「拖完进度条
+           * 歌再也放不起来」的卡死。
+           */
+          if (typeof p === 'number' && Number.isFinite(p) && p >= 0) seek(p, { alreadyApplied: true })
         })
         if (live) un = off
         else off()
