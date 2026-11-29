@@ -2007,7 +2007,29 @@ impl Player {
             .unwrap_or(false)
     }
 
+    /*
+     * `snapshot`（排空）与 `peek`（只看不动）必须分开。
+     *
+     * `ended` / `error` 是**一次性**字段（读一次就清），而读快照的入口有六个：
+     * 250ms 广播泵（唯一真正处理这两个字段的）、`player_state` 命令（前端 2s
+     * 看门狗 + 恢复/可见性/歌词探针都在轮询它）、托盘 tray_state / playpause /
+     * volup、SMTC。以前全走同一个 `snapshot()`——看门狗只要赶在广播泵的下一拍
+     * 之前轮询一次（2s 对 250ms ≈ 每次曲终 12.5% 概率），曲终标志就被**偷走**
+     * 且无人处理：歌放完、谁都不接，用户看到的就是「播完一首自己停了」
+     * （2026-11-29 桌面日志铁证：end idx=17 后无任何 load，队列明明还有 24 首）。
+     *
+     * 规矩：**只有广播泵消费一次性字段**，其余一律 `peek()`。
+     */
     pub fn snapshot(&self) -> PlayerSnapshot {
+        self.snapshot_with(true)
+    }
+
+    /// 只看不动：`ended` / `error` 原样保留，等广播泵来消费。
+    pub fn peek(&self) -> PlayerSnapshot {
+        self.snapshot_with(false)
+    }
+
+    fn snapshot_with(&self, drain: bool) -> PlayerSnapshot {
         let sh = &self.shared;
         let remote = sh.remote.load(Ordering::SeqCst);
         let track = sh.track.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -2032,10 +2054,14 @@ impl Player {
             track_path: if remote { None } else { track.clone() },
             track_url: if remote { track } else { None },
             index: sh.index.load(Ordering::SeqCst) as i64,
-            ended: sh.ended.swap(false, Ordering::SeqCst),
+            ended: if drain { sh.ended.swap(false, Ordering::SeqCst) } else { sh.ended.load(Ordering::SeqCst) },
             auto: sh.auto.load(Ordering::SeqCst),
             seeking: sh.seeking.load(Ordering::SeqCst),
-            error: sh.error.lock().unwrap_or_else(|e| e.into_inner()).take(),
+            error: if drain {
+                sh.error.lock().unwrap_or_else(|e| e.into_inner()).take()
+            } else {
+                sh.error.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            },
             buffered,
             pf: sh.prefetch.lock().map(|q| q.len()).unwrap_or(0),
             relayed: sh.relayed.load(Ordering::SeqCst),

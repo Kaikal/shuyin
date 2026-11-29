@@ -662,7 +662,7 @@ mod apple {
     fn was_playing(app: &AppHandle) -> bool {
         use tauri::Manager;
         app.try_state::<crate::player::Player>()
-            .map(|p| p.snapshot().playing)
+            .map(|p| p.peek().playing)
             .unwrap_or(false)
     }
 
@@ -889,7 +889,7 @@ mod apple {
         let Some(p) = app.try_state::<crate::player::Player>() else {
             return;
         };
-        let s = p.snapshot();
+        let s = p.peek();
         // 「有没有歌」两个字段都得看：在线曲目的 track_path 恒为 None
         let has = s
             .track_path

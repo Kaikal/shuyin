@@ -11,7 +11,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "2026-11-29.lockperm";
+pub const BUILD_TAG: &str = "2026-11-29.deskfix";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -536,7 +536,8 @@ fn write_text_abs(path: String, text: String) -> Result<(), String> {
 
 #[tauri::command]
 fn player_state(player: State<'_, Player>) -> Result<PlayerSnapshot, String> {
-    Ok(player.snapshot())
+    /* peek：`ended`/`error` 只归 250ms 广播泵消费（前端看门狗在轮询这条） */
+    Ok(player.peek())
 }
 
 /// WebView 是不是在前台（前端 `visibilitychange` 时同步过来）。
@@ -3192,7 +3193,7 @@ fn now_meta_set(app: AppHandle, title: String, artist: String, cover: String, in
 #[cfg(desktop)]
 #[tauri::command]
 fn tray_state(app: AppHandle) -> TrayState {
-    let snap = app.try_state::<Player>().map(|p| p.snapshot());
+    let snap = app.try_state::<Player>().map(|p| p.peek());
     let meta = app
         .try_state::<NowMetaState>()
         .and_then(|st| st.0.lock().ok().map(|m| m.clone()))
@@ -3395,7 +3396,7 @@ fn do_tray_action(app: &AppHandle, id: &str) {
         // 播放/暂停直接在 Rust 侧执行：不依赖主窗口前端是否在跑
         "playpause" => {
             if let Some(p) = app.try_state::<Player>() {
-                let s = p.snapshot();
+                let s = p.peek();
                 /* 判断「有没有歌」必须把在线曲目算上。
                  *
                  * `snapshot.track_path` 对在线曲目恒为 None（值在 `track_url` 里，前端靠它区分
@@ -3433,7 +3434,7 @@ fn do_tray_action(app: &AppHandle, id: &str) {
         }
         "volup" | "voldown" => {
             if let Some(p) = app.try_state::<Player>() {
-                let cur = p.snapshot().volume as f32;
+                let cur = p.peek().volume as f32;
                 let step = if id == "volup" { 0.08 } else { -0.08 };
                 p.set_volume((cur + step).clamp(0.0, 1.0));
             }
