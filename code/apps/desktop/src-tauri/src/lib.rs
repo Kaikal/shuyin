@@ -11,7 +11,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "2026-11-29.deskfix";
+pub const BUILD_TAG: &str = "2026-11-29.deskfix2";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -1423,6 +1423,22 @@ fn cache_audio_dir(app: &AppHandle) -> PathBuf {
     base
 }
 
+/// 缓存目录必须**运行时**加进 asset 协议 scope。
+///
+/// scope 在 tauri.conf.json 里写死了 `$APPLOCALDATA/**`（老封面目录的遗迹），
+/// 而封面（`cv_*.jpg`）和音频缓存现在都走 `cache_audio_dir`——数据根下的
+/// 默认目录在 Roaming、自选目录（cache-dir.json，比如 `E:\ShuYin`）更是在
+/// scope 外：`convertFileSrc` 出来的 `http://asset.localhost/E%3A%5C...`
+/// 一律被拒，封面全裂（2026-11-29 桌面日志 `resource.error IMG` 刷屏）。
+/// scope 只增不减：换目录后再 allow 一次，旧目录留在 scope 里无害。
+fn allow_cache_scope(app: &AppHandle) {
+    let scope = app.asset_protocol_scope();
+    let _ = scope.allow_directory(default_cache_dir(app), true);
+    if let Some(d) = read_cache_override(app) {
+        let _ = scope.allow_directory(d, true);
+    }
+}
+
 /// 把目录里的缓存文件搬到另一个目录（rename，跨盘退化成拷贝）。
 /// 返回 (搬了多少个, 失败多少个)。新旧是同一个目录就什么都不做。
 fn move_cache_files(from: &std::path::Path, to: &std::path::Path) -> (usize, usize) {
@@ -1497,6 +1513,7 @@ fn cache_set_dir(app: AppHandle, dir: Option<String>) -> Result<CacheDirSetInfo,
     };
     write_cache_override(&app, picked.as_deref())?;
     let _ = std::fs::create_dir_all(&new);
+    allow_cache_scope(&app);
     let (moved, failed) = move_cache_files(&old, &new);
     Ok(CacheDirSetInfo {
         dir: new.to_string_lossy().to_string(),
@@ -3656,6 +3673,8 @@ pub fn run() {
                 migrate_legacy_logs(app.handle(), &dir);
                 crate::player::set_log_dir(dir);
             }
+            /* 封面/音频缓存的目录要进 asset scope（自选目录不在 conf 写死的范围里） */
+            allow_cache_scope(app.handle());
             /*
              * 真机日志的第一行：**先确认装的是哪个包**。
              * 未签名 IPA 要用户自己重签，很容易装回旧的那份（版本号一直没动，
