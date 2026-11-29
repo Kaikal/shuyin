@@ -1315,9 +1315,9 @@
     var btns = document.querySelectorAll('[data-dl]');
     if (!btns.length) return;
 
-    var FOOT_DEFAULT = document.querySelector('.dl-foot');
     function pendingNote() {
-      if (FOOT_DEFAULT) FOOT_DEFAULT.textContent = '下载地址尚未配置，请稍后重试。';
+      /* 只在兜底也点不亮时才说一句，且不覆盖页脚的「其他下载渠道」链接 */
+      for (var i = 0; i < btns.length; i++) btns[i].classList.remove('is-pending');
     }
     // 先灰着，等配置到手再点亮：避免加载那几百毫秒里点到一个空链接
     for (var b = 0; b < btns.length; b++) btns[b].classList.add('is-pending');
@@ -1395,61 +1395,97 @@
       }
     }
 
-    fetch('./downloads.json', { cache: 'no-cache' })
-      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+    /*
+     * 清单取不到时，不该让访客看到「下载地址尚未配置」——那句话是写给运维的。
+     * 页面里内置一份兜底（当前版本的 base + 文件名），fetch 失败 / 超时 / 字段为空
+     * 都直接用它：按钮照样亮、照样能点。发版仍以 downloads.json 为准，这里只是保险。
+     */
+    var FALLBACK = {
+      base: 'https://gitee.com/ghpgitee/shuyin-update/releases/download',
+      items: [
+        { id: 'android', version: '1.0.0', tag: 'v1.0.0', file: 'shuyin-android-1.0.0.apk', size: 4187995 },
+        { id: 'car',     version: '1.0.0', tag: 'v1.0.0', file: 'shuyin-car-1.0.0.apk',     size: 4188055 },
+        { id: 'windows', version: '1.0.0', tag: 'v1.0.0', file: 'shuyin-windows-1.0.0.exe',   size: 6315079 },
+        { id: 'ios',     version: '1.0.0', tag: 'v1.0.0', file: 'shuyin-ios-1.0.0.ipa',       size: 11420275 },
+        { id: 'macos',   version: '1.0.0', tag: 'v1.0.0', file: 'shuyin-macos-1.0.0.dmg',     size: 11773122 }
+      ]
+    };
+
+    /* 返回真正点亮了多少条；0 表示这份配置不能用 */
+    function applyCfg(cfg) {
+      var items = cfg.items || [];
+      var resolved = 0;
+      var urls = {}, sizes = {};
+
+      for (var i = 0; i < items.length; i++) {
+        (function (it) {
+          var url = resolve(cfg, it);
+          var links = document.querySelectorAll('[data-dl="' + it.id + '"]');
+          urls[it.id] = url;
+          sizes[it.id] = fmtSize(it.size);
+
+          if (url) resolved++;
+          for (var j = 0; j < links.length; j++) {
+            if (!url) continue;
+            links[j].href = url;
+            links[j].classList.remove('is-pending');
+          }
+
+          // 备用线路只挂在下载卡里，不往首屏那排按钮里塞（会破坏 flex 排布）
+          if (url && it.mirror) {
+            for (var k = 0; k < links.length; k++) {
+              var el = links[k];
+              if (!el.closest('.dl')) continue;
+              var mir = document.createElement('a');
+              mir.className = 'dl-mirror';
+              mir.href = it.mirror;
+              mir.textContent = '下不动？换备用线路';
+              el.parentNode.insertBefore(mir, el.nextSibling);
+            }
+          }
+
+          if (it.version) {
+            var vers = document.querySelectorAll('[data-dl-ver="' + it.id + '"]');
+            for (var m = 0; m < vers.length; m++) vers[m].textContent = 'v' + it.version;
+          }
+
+          var sz = fmtSize(it.size);
+          if (sz) {
+            var szEls = document.querySelectorAll('[data-dl-size="' + it.id + '"]');
+            for (var n = 0; n < szEls.length; n++) szEls[n].textContent = sz;
+          }
+        })(items[i]);
+      }
+
+      if (cfg.headline) {
+        var h = document.querySelector('[data-dl-headline]');
+        if (h) h.textContent = cfg.headline;
+      }
+      if (resolved) applyDevice(urls, sizes);
+      return resolved;
+    }
+
+    var settled = false;
+    function useFallback() {
+      if (settled) return;
+      settled = true;
+      /* 兜底再失败就只把按钮点亮，不去动页脚那行渠道链接 */
+      if (!applyCfg(FALLBACK)) {
+        for (var i = 0; i < btns.length; i++) btns[i].classList.remove('is-pending');
+      }
+    }
+
+    var cfgTimer = setTimeout(useFallback, 3000);   // 慢网/被拦：3 秒就上兜底，别让按钮一直灰着
+    fetch('./downloads.json?_=' + Date.now(), { cache: 'no-store' })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
       .then(function (cfg) {
-        var items = cfg.items || [];
-        var resolved = 0;
-        var urls = {}, sizes = {};
-
-        for (var i = 0; i < items.length; i++) {
-          (function (it) {
-            var url = resolve(cfg, it);
-            var links = document.querySelectorAll('[data-dl="' + it.id + '"]');
-            urls[it.id] = url;
-            sizes[it.id] = fmtSize(it.size);
-
-            if (url) resolved++;
-            for (var j = 0; j < links.length; j++) {
-              if (!url) continue;
-              links[j].href = url;
-              links[j].classList.remove('is-pending');
-            }
-
-            // 备用线路只挂在下载卡里，不往首屏那排按钮里塞（会破坏 flex 排布）
-            if (url && it.mirror) {
-              for (var k = 0; k < links.length; k++) {
-                var el = links[k];
-                if (!el.closest('.dl')) continue;
-                var mir = document.createElement('a');
-                mir.className = 'dl-mirror';
-                mir.href = it.mirror;
-                mir.textContent = '下不动？换备用线路';
-                el.parentNode.insertBefore(mir, el.nextSibling);
-              }
-            }
-
-            if (it.version) {
-              var vers = document.querySelectorAll('[data-dl-ver="' + it.id + '"]');
-              for (var m = 0; m < vers.length; m++) vers[m].textContent = 'v' + it.version;
-            }
-
-            var sz = fmtSize(it.size);
-            if (sz) {
-              var sizes = document.querySelectorAll('[data-dl-size="' + it.id + '"]');
-              for (var n = 0; n < sizes.length; n++) sizes[n].textContent = sz;
-            }
-          })(items[i]);
-        }
-
-        if (cfg.headline) {
-          var h = document.querySelector('[data-dl-headline]');
-          if (h) h.textContent = cfg.headline;
-        }
-        if (!resolved) { pendingNote(); return; }
-        applyDevice(urls, sizes);
+        if (settled) return;
+        clearTimeout(cfgTimer);
+        if (!cfg || !cfg.items || !cfg.items.length) throw new Error('empty');
+        settled = true;
+        if (!applyCfg(cfg)) applyCfg(FALLBACK);
       })
-      .catch(pendingNote);   // 配置缺失 / file:// 打开，都落到这里
+      .catch(function () { clearTimeout(cfgTimer); useFallback(); });
   })();
 </script>
 
