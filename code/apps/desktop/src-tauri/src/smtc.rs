@@ -823,14 +823,9 @@ mod apple {
         g.as_ref().map(|x| x.cover.clone()).unwrap_or_default()
     }
 
-    /// 灵动岛开关刚打开时的即时撤卡：别等下一次 apply（切歌/暂停恢复才触发），
-    /// 用户一开开关，岛旁边那颗 minimal 小黑点就该消失。
-    /// **只在我们的 activity 真挂上了才撤**（`island::live()`）——没挂上还撤，
-    /// 岛和锁屏就一起空。开关没开时是空操作（幂等，乱调无副作用）。
-    pub fn suppress_now_playing() {
-        if !crate::island::live() {
-            return;
-        }
+    /// 把我们自己留在 `MPNowPlayingInfoCenter` 里的卡清掉（只影响本 App 的
+    /// 那份，别的 App 占着的卡不受影响）。启动清残留 / 灵动岛胶囊压系统卡共用。
+    fn clear_now_playing() {
         unsafe {
             if let Some(np_cls) = cls("MPNowPlayingInfoCenter") {
                 let center: *mut AnyObject = objc2::msg_send![np_cls, defaultCenter];
@@ -840,6 +835,17 @@ mod apple {
                 }
             }
         }
+    }
+
+    /// 灵动岛开关刚打开时的即时撤卡：别等下一次 apply（切歌/暂停恢复才触发），
+    /// 用户一开开关，岛旁边那颗 minimal 小黑点就该消失。
+    /// **只在我们的 activity 真挂上了才撤**（`island::live()`）——没挂上还撤，
+    /// 岛和锁屏就一起空。开关没开时是空操作（幂等，乱调无副作用）。
+    pub fn suppress_now_playing() {
+        if !crate::island::live() {
+            return;
+        }
+        clear_now_playing();
         crate::player::log("smtc: now playing suppressed (island on)");
     }
 
@@ -1082,6 +1088,17 @@ mod apple {
             unsafe { begin_remote_events() };
             observe_interruptions(app);
             observe_route_changes(app);
+            /*
+             * 上一轮进程留在系统里的「正在播放」卡，iOS 会一直挂着（灵动岛 /
+             * 锁屏 / 控制中心是同一张），直到别的 App 接管或我们自己清。
+             * 冷启动这一刻引擎必然没在播，直接清掉——不然用户看到的就是
+             * 「刚打开应用，灵动岛就显示在播（⏸ 键），实际没声音」（2026-11-29）。
+             * 后面第一次 apply（点播放 / 切歌）会把卡按真值重新立起来。
+             * 若启动是被「点系统卡进 App」拉起的：卡本来就是旧一轮的残留，
+             * 清掉后由接管播放的路径重立，行为一致。
+             */
+            clear_now_playing();
+            crate::player::log("smtc: startup cleared stale now playing card");
         }
 
         unsafe {

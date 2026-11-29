@@ -108,6 +108,21 @@ final class ShuyinPiP: NSObject, AVPictureInPictureControllerDelegate,
     private var selfClosing = false
 
     /**
+     * 待发的「暂停」转发（setPlaying(false) 的延迟执行项）。
+     *
+     * 为什么缓发：收窗（按 × / 回 App / 系统收起）时 AVKit 的实测顺序是
+     * **先**调 playbackDelegate 的 `setPlaying(false)`（终止画中画里的播放），
+     * **后**回调 willStop——2026-11-29 日志实锤：`pip.playpause -> pause` 先落，
+     * `pip.closing` 晚 ~0.1s。那时 `stopping` / `swallowUntil` 两道闸都还没立，
+     * 暂停已经转发给 Rust，音乐跟着停（第四轮实报的真漏点）。
+     *
+     * 所以暂停方向的转发缓 450ms 再发：期间 willStop 一到就撤单（= 收窗
+     * 副作用，吞掉）；450ms 后还没收窗，说明真是用户按了画中画上的暂停键，
+     * 照常转发。用户感知只慢不到半秒（暂停本来还有淡出），换来方向正确。
+     */
+    private var pendingPause: DispatchWorkItem?
+
+    /**
      * 用户按了画中画上的「回到 App」，系统正在把窗口放大回应用。
      *
      * 这一段要拦两件事：
@@ -126,7 +141,11 @@ final class ShuyinPiP: NSObject, AVPictureInPictureControllerDelegate,
     private var pendingRestore: ((Bool) -> Void)?
 
     /// 立闸：`stopping` 立即生效，另给一个 `secs` 秒的时间窗口兜住迟到的 setPlaying。
+    /// 顺手撤掉还没落地的延迟暂停——willStop 能进到这里，就说明上一刻那发
+    /// setPlaying(false) 是收窗副作用，不是用户按暂停键。
     private func markStopping(_ secs: TimeInterval) {
+        pendingPause?.cancel()
+        pendingPause = nil
         stopping = true
         swallowUntil = Date().addingTimeInterval(secs)
     }
@@ -770,7 +789,33 @@ final class ShuyinPiP: NSObject, AVPictureInPictureControllerDelegate,
         let wasPlaying = self.playing
         self.playing = playing
         if playing == wasPlaying { return }
-        send("playpause")
+        if playing {
+            /* 恢复方向无歧义：立刻转发，顺手撤掉还没落地的延迟暂停 */
+            pendingPause?.cancel()
+            pendingPause = nil
+            send("playpause")
+        } else {
+            /*
+             * 暂停方向缓发 450ms（见 pendingPause 的注释）：这一发可能是
+             * 收窗副作用——AVKit 终止画中画播放时**先**调本回调、**后**回调
+             * willStop，闸还没立。缓发期间 willStop 一到（markStopping）就撤单；
+             * 没有收窗跟进，450ms 后照常转发（= 用户真按了画中画的暂停键）。
+             */
+            pendingPause?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.pendingPause = nil
+                if self.stopping || Date() < self.swallowUntil {
+                    NSLog("[shuyin] pip deferred pause dropped (closing)")
+                    return
+                }
+                self.send("playpause")
+                NSLog("[shuyin] pip setPlaying(false) -> playpause (sent after 450ms)")
+            }
+            pendingPause = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
+            NSLog("[shuyin] pip setPlaying(false) deferred 450ms (close may follow)")
+        }
     }
 
     /// 时长有限（VOD 语义）系统才画「播放/暂停」键；正无穷=直播=停止键。
