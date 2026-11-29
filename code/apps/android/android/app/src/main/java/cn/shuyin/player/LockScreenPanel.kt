@@ -47,6 +47,9 @@ object LockScreen {
     /** MIUI 的「锁屏显示」appop（AGP 里没有这个名字，只能按数字用） */
     private const val MIUI_OP_SHOW_WHEN_LOCKED = 10020
 
+    /** MIUI 的「后台弹出界面」appop（同样不在公开 AppOps 里，按数字用） */
+    private const val MIUI_OP_BG_START = 10021
+
     /**
      * MIUI 给 Intent 偷偷加的那个标志位：带上它，系统在 `checkActivityStart` 开头就放行，
      * 跳过 10020「锁屏显示」和 10021「后台弹出界面」两道 appop。
@@ -112,6 +115,50 @@ object LockScreen {
         r == android.app.AppOpsManager.MODE_ALLOWED
     } catch (_: Throwable) {
         null
+    }
+
+    /**
+     * MIUI 的「后台弹出界面」现在允不允许（null = 问不出来：非 MIUI / op 不在公开表里）。
+     *
+     * 用户 2026-11-29 定案：锁屏跨应用拉起的两项前置 = 「显示在其他应用上层」+
+     * 「后台弹出界面」——第二项以前只能靠 [K_BG_BLOCKED] 事后实锤，MIUI 上其实读得到。
+     */
+    private fun miuiBgPopup(): Boolean? = try {
+        val am = Sy.app.getSystemService(Context.APP_OPS_SERVICE) as android.app.AppOpsManager
+        val m = android.app.AppOpsManager::class.java.getDeclaredMethod(
+            "checkOpNoThrow",
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, String::class.java,
+        )
+        val r = m.invoke(am, MIUI_OP_BG_START, android.os.Process.myUid(), Sy.app.packageName) as Int
+        r == android.app.AppOpsManager.MODE_ALLOWED
+    } catch (_: Throwable) {
+        null
+    }
+
+    /** 华为/荣耀系（它们的「后台弹窗」藏在系统管家的「应用启动管理」里，默认拦后台弹窗） */
+    private fun isHuaweiish(): Boolean = try {
+        val mf = (Build.MANUFACTURER ?: "").lowercase()
+        val brand = (Build.BRAND ?: "").lowercase()
+        mf.contains("huawei") || mf.contains("honor") ||
+            brand.contains("huawei") || brand.contains("honor")
+    } catch (_: Throwable) {
+        false
+    }
+
+    /**
+     * 设置页该不该摆「缺少权限：后台弹出界面」这一行。
+     *
+     * 三种情况要摆：MIUI 明确 deny；华为/荣耀读不到（它们默认拦，提前给入口）；
+     * 以及上一次拉起真被系统拦过（bgBlocked，事后实锤）。其他系统没有这个
+     * 独立开关（悬浮窗权限本身就豁免 BAL），别让用户白找。
+     */
+    fun bgPopupNeed(ctx: Context): Boolean {
+        if (try { prefs(ctx).getBoolean(K_BG_BLOCKED, false) } catch (_: Exception) { false }) return true
+        return when (miuiBgPopup()) {
+            false -> true
+            null -> isHuaweiish()
+            true -> false
+        }
     }
 
     /** MIUI 的 Intent 偷渡旗（10020/10021 两道 appop 一起绕）。服务拉起 LockActivity 前也要打 */
@@ -237,6 +284,16 @@ object LockScreen {
          * 必然不工作的功能。
          */
         try { o.put("saw", saw) } catch (_: Throwable) {}
+        /*
+         * 「后台弹出界面」（用户 2026-11-29 定案的锁屏第二道闸）。
+         * bgPopup = MIUI 上读到的原始态（问不出来是 unknown）；bgPopupNeed =
+         * 设置页要不要摆那一行（华为读不到也摆——它们默认拦）。
+         */
+        val bp = try { miuiBgPopup() } catch (_: Throwable) { null }
+        try {
+            o.put("bgPopup", when (bp) { true -> "allow"; false -> "deny"; else -> "unknown" })
+        } catch (_: Throwable) {}
+        try { o.put("bgPopupNeed", bgPopupNeed(ctx)) } catch (_: Throwable) {}
         /*
          * 缺哪一项（给设置页直接念出来，用户自己去系统里开）。
          * 目前**能读到的**硬前置只有悬浮窗；「后台活动」那类华为开关读不到，
@@ -442,6 +499,49 @@ object LockScreen {
                     ctx.startActivity(i)
                     return true
                 } catch (_: Exception) { /* 换下一种写法 */ }
+            }
+        }
+        val d = Intent(
+            android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            android.net.Uri.parse("package:${ctx.packageName}"),
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return try {
+            ctx.startActivity(d)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * 打开「后台弹出界面」的权限页（用户 2026-11-29：锁屏要的第二项是它，
+     * 不是电池优化——设置页锁屏区据此改排）。
+     *
+     * · MIUI：权限编辑器那一页（后台弹出界面就在里面），复用 [openPermissionEditor]。
+     * · 华为/荣耀：系统管家的「应用启动管理」——要先把「自动管理」关成手动，
+     *   再勾「允许后台弹出」；EMUI 各版本类名不一样，挨个试，全灭退应用详情页。
+     * · 其他：应用详情页兜底。
+     */
+    fun openBgPopupEditor(ctx: Context): Boolean {
+        if (isMiui()) return openPermissionEditor(ctx)
+        if (isHuaweiish()) {
+            val mf = (Build.MANUFACTURER ?: "").lowercase()
+            val brand = (Build.BRAND ?: "").lowercase()
+            val pkg =
+                if (mf.contains("honor") || brand.contains("honor")) "com.hihonor.systemmanager"
+                else "com.huawei.systemmanager"
+            val tries = listOf(
+                "$pkg.startupmgr.ui.StartupNormalAppListActivity",
+                "$pkg.appcontrol.activity.StartupAppControlActivity",
+                "$pkg.optimize.process.ProtectActivity",
+            )
+            for (cls in tries) {
+                try {
+                    val i = Intent().setClassName(pkg, cls)
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    ctx.startActivity(i)
+                    return true
+                } catch (_: Exception) { /* 这个版本没有这个页面，换下一个类名 */ }
             }
         }
         val d = Intent(

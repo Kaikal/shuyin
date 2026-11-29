@@ -506,6 +506,8 @@ class Bridge(private val web: WebView) {
         "overlay_perm_open" -> { LockScreen.requestOverlayPerm(Sy.app); null }
         // 打开系统里「锁屏显示」那一页（小米的权限编辑器 / 其他系统的应用详情）
         "lock_perm_open" -> JSONObject().put("ok", LockScreen.openPermissionEditor(Sy.app))
+        // 打开「后台弹出界面」那一页（MIUI 权限编辑器 / 华为·荣耀应用启动管理 / 其他=应用详情）
+        "bgpopup_perm_open" -> JSONObject().put("ok", LockScreen.openBgPopupEditor(Sy.app))
         /*
          * 诊断用：现在的歌词镜像 + 熄屏拉起的前置条件。
          *

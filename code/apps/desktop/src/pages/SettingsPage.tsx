@@ -120,6 +120,10 @@ interface LockState {
   bgBlocked?: boolean
   /** 悬浮窗（SAW）：跨应用熄屏拉起的前置条件，没给时开关锁死 */
   saw?: boolean
+  /** 「后台弹出界面」（MIUI 读到的原始态；问不出来 = unknown） */
+  bgPopup?: 'allow' | 'deny' | 'unknown'
+  /** 设置页该不该摆「缺少权限：后台弹出界面」行（MIUI deny / 华为读不到 / 上次真被拦） */
+  bgPopupNeed?: boolean
   /** 这次 toggle 因为缺悬浮窗权限被原生按下了（原生已带 Toast + 跳授权页） */
   needPermission?: boolean
   /** 缺哪一项权限：目前只有 `overlay`（显示在其他应用上层）能读到 */
@@ -223,6 +227,12 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
   const openOverlayPerm = async () => {
     try {
       await bridge.invoke('overlay_perm_open')
+    } catch { /* 老包没有这条命令：让用户自己去系统设置 */ }
+  }
+  /** 跳「后台弹出界面」权限页（MIUI 权限编辑器 / 华为·荣耀应用启动管理 / 其他=应用详情） */
+  const openBgPopupPerm = async () => {
+    try {
+      await bridge.invoke('bgpopup_perm_open')
     } catch { /* 老包没有这条命令：让用户自己去系统设置 */ }
   }
 
@@ -581,11 +591,15 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
               </span>
             </div>
           )}
-          {/* 华为/荣耀把后台启动也掐了：事后由服务回写 bg_blocked。
-              电池白名单没给时下面那行「允许后台活动」已经说过了，不重复摆两行 */}
-          {lockOn && lockState?.bgBlocked && batteryOk === true && (
+          {/* 「后台弹出界面」——锁屏的第二道闸（用户 2026-11-29 定案：锁屏两项 =
+              悬浮窗 + 后台弹窗，不是电池优化）。MIUI 读到 deny、华为读不到（默认拦）、
+              上次真被系统拦过（bgBlocked），都摆这一行给他入口。 */}
+          {lockOn && lockState?.bgPopupNeed && (
             <div className="set-row">
               <span className="set-label">缺少权限：后台弹出界面</span>
+              <span className="set-ctl">
+                <button className="ghost-btn" onClick={() => void openBgPopupPerm()}>去设置</button>
+              </span>
             </div>
           )}
           {/* 小米自己那道「显示在锁屏上」（10020）：原生绕不过去时才需要用户动手 */}
@@ -597,16 +611,25 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
               </span>
             </div>
           )}
-          {batteryOk !== null && (
-            <div className="set-row">
-              <span className="set-label">允许后台活动</span>
-              <span className="set-ctl">
-                {batteryOk
-                  ? <button className="ghost-btn" disabled>已允许</button>
-                  : <button className="ghost-btn" onClick={() => void openBattery()}>去允许</button>}
-              </span>
-            </div>
-          )}
+        </section>
+      )}
+
+      {/*
+       * 「允许后台活动」和锁屏权限**不是一类**（用户 2026-11-29：锁屏要的是
+       * 悬浮窗 + 后台弹窗，申请成电池优化是配错了对）。它管的是 Doze 掐后台
+       * 网络——在线歌单「放着放着就停、本地缓存没事」的根治项，单独立一节。
+       */}
+      {bridge.isAndroid && !isCar && batteryOk !== null && (
+        <section className="set-group" data-pane="shell" data-sec="battery">
+          <h3>后台播放</h3>
+          <div className="set-row">
+            <span className="set-label">允许后台活动（电池优化白名单）</span>
+            <span className="set-ctl">
+              {batteryOk
+                ? <button className="ghost-btn" disabled>已允许</button>
+                : <button className="ghost-btn" onClick={() => void openBattery()}>去允许</button>}
+            </span>
+          </div>
         </section>
       )}
 

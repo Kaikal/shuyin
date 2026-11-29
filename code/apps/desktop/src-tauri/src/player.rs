@@ -2267,7 +2267,13 @@ fn relay_from(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize) -> bool {
     let tx2 = tx.clone();
     let gen = sh.load_gen.load(Ordering::SeqCst);
     std::thread::spawn(move || {
-        let r = host.resolve(&scripts, &item.platform, &item.quality, &raw, &cookies, 15_000);
+        /*
+         * 30s：2026-11-29 app.log 实锤首条脚本一次就要跑 31s（脚本内部的
+         * 网络调用顶穿了软预算）——15.8s 的放弃线意味着三条脚本**永远**
+         * 全判超时，relay 一次都成功不了。每条脚本各一份预算的语义见
+         * srchost::resolve；曲终静等 ~92s（3×30.8）换「接得上」是划算的。
+         */
+        let r = host.resolve(&scripts, &item.platform, &item.quality, &raw, &cookies, 30_000);
         // 期间用户自己点了别的歌：这次结果作废，绝不能把新歌顶掉
         if sh2.load_gen.load(Ordering::SeqCst) != gen {
             return;
@@ -2418,65 +2424,93 @@ fn spawn_ahead(sh: &Arc<Shared>, tx: &Sender<Cmd>) {
     let sh2 = sh.clone();
     let tx2 = tx.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(6_000));
-        {
-            let Ok(q) = sh2.prefetch.lock() else { return };
-            if !q.is_empty() {
-                return; // 前台已经补上了，别重复取链
-            }
-        }
-        if sh2.index.load(Ordering::SeqCst) != cur {
-            return; // 换过歌，这份「下一首」已经不作数
-        }
-        let Some(raw_text) = item.raw.clone() else { return };
-        let Ok(raw) = serde_json::from_str::<serde_json::Value>(&raw_text) else { return };
-        let Ok(url) = host.resolve(&scripts, &item.platform, &item.quality, &raw, &cookies, 15_000) else {
-            return;
-        };
-        if sh2.index.load(Ordering::SeqCst) != cur {
-            return;
-        }
         /*
-         * 探一下再进表。
+         * **一轮不成就再等 30 秒来一轮**（2026-11-29 app.log 定案的一锤子买卖）：
          *
-         * 表里的直链是「曲终直接接」的第一优先级——一条 404 / 试听片段的地址
-         * 进了表，后台就是「切过去了但没有声音」，而且不会再有人校正它
-         * （用户 2026-11-24：后台失败率很高）。探不过就当这一轮白取，
-         * 曲终还有 relay 那条路（它同样会探，并且能接着往后跳）。
+         * 这首有几分钟，以前却只试一次——那天真机上 ahead 在起唱 +6s 开跑，
+         * 首条脚本跑了 31 秒（>呼叫方 15.8s 的放弃线，预算被脚本内部的网络
+         * 调用软超时顶穿），三条全被判「超时」→ Err → **静默 return，一行
+         * 日志都没有**。整首 222 秒播完表还是空的，曲终 relay 从零再撞一遍
+         * 同样撞不动 → 静音停播。这就是「连放几首就停」的真身。
+         *
+         * 现在失败就等 30 秒重试（表被前台补上 / 换歌 / 停播即退出），
+         * 并把每轮失败**报出来**——「表为什么一直空」以前完全没法取证。
          */
-        let dur = match crate::net::probe_audio(&url) {
-            Ok(p) if p.got >= 8 * 1024 => {
-                /* 试听片段不进预告表（后台曲终直接接它、没人再校正） */
-                if is_trial_clip(p.duration, item.duration) {
-                    log_line(&format!(
-                        "ahead 试听片段不进表 idx={} \"{}\" ({:.0}s/{:.0}s)",
-                        item.index, item.title, p.duration, item.duration
-                    ));
-                    return;
+        for attempt in 0..8u32 {
+            std::thread::sleep(Duration::from_millis(if attempt == 0 { 6_000 } else { 30_000 }));
+            {
+                let Ok(q) = sh2.prefetch.lock() else { return };
+                if !q.is_empty() {
+                    return; // 前台已经补上了，别重复取链
                 }
-                if p.duration > 0.0 { p.duration } else { item.duration }
             }
-            _ => {
-                log_line(&format!("ahead 探活失败 idx={} \"{}\"", item.index, item.title));
+            if sh2.index.load(Ordering::SeqCst) != cur {
+                return; // 换过歌，这份「下一首」已经不作数
+            }
+            if !sh2.playing.load(Ordering::SeqCst) {
+                return; // 停了 / 曲终切换中，接力交给 relay 那条路
+            }
+            let Some(raw_text) = item.raw.clone() else { return };
+            let Ok(raw) = serde_json::from_str::<serde_json::Value>(&raw_text) else { return };
+            let url = match host.resolve(&scripts, &item.platform, &item.quality, &raw, &cookies, 30_000) {
+                Ok(u) => u,
+                Err(e) => {
+                    log_line(&format!(
+                        "ahead 失败(第{}轮) idx={} \"{}\" {e}",
+                        attempt + 1,
+                        item.index,
+                        item.title
+                    ));
+                    continue;
+                }
+            };
+            if sh2.index.load(Ordering::SeqCst) != cur {
                 return;
             }
-        };
-        let Ok(mut q) = sh2.prefetch.lock() else { return };
-        if q.iter().any(|p| p.index == item.index) {
+            /*
+             * 探一下再进表。
+             *
+             * 表里的直链是「曲终直接接」的第一优先级——一条 404 / 试听片段的地址
+             * 进了表，后台就是「切过去了但没有声音」，而且不会再有人校正它
+             * （用户 2026-11-24：后台失败率很高）。探不过当这一轮白取，
+             * **下一轮再来**（网络抖动几十秒就过去）；试听片段是这首歌的
+             * 固有属性，重试也不会变，直接放弃。
+             */
+            let dur = match crate::net::probe_audio(&url) {
+                Ok(p) if p.got >= 8 * 1024 => {
+                    /* 试听片段不进预告表（后台曲终直接接它、没人再校正） */
+                    if is_trial_clip(p.duration, item.duration) {
+                        log_line(&format!(
+                            "ahead 试听片段不进表 idx={} \"{}\" ({:.0}s/{:.0}s)",
+                            item.index, item.title, p.duration, item.duration
+                        ));
+                        return;
+                    }
+                    if p.duration > 0.0 { p.duration } else { item.duration }
+                }
+                _ => {
+                    log_line(&format!("ahead 探活失败(第{}轮) idx={} \"{}\"", attempt + 1, item.index, item.title));
+                    continue;
+                }
+            };
+            let Ok(mut q) = sh2.prefetch.lock() else { return };
+            if q.iter().any(|p| p.index == item.index) {
+                return;
+            }
+            log_line(&format!("ahead -> idx={} \"{}\"", item.index, item.title));
+            q.push_back(PrefetchItem {
+                index: item.index,
+                path: None,
+                url: Some(url),
+                duration: dur,
+                title: item.title.clone(),
+                artist: item.artist.clone(),
+                album: item.album.clone(),
+                cover: item.cover.clone(),
+            });
+            drop(q);
             return;
         }
-        log_line(&format!("ahead -> idx={} \"{}\"", item.index, item.title));
-        q.push_back(PrefetchItem {
-            index: item.index,
-            path: None,
-            url: Some(url),
-            duration: dur,
-            title: item.title.clone(),
-            artist: item.artist.clone(),
-            album: item.album.clone(),
-            cover: item.cover.clone(),
-        });
-        drop(q);
         let _ = tx2; // 只借通道占位：起唱由曲终那条路负责
     });
 }

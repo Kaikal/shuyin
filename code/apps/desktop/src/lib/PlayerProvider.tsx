@@ -495,7 +495,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    * 就是用户 2026-11-24 报的：歌在响、锁屏卡片也对，**App 里的封面标题停在
    * 上一首**——因为只有事件流那条路会对齐下标，而它没在跑。
    */
-  const syncNativeIndexRef = useRef<(st: { auto?: unknown; relayed?: unknown }) => void>(() => {})
+  const syncNativeIndexRef = useRef<(st: { auto?: unknown; relayed?: unknown; index?: unknown }) => void>(() => {})
   /**
    * 「我刚刚点的那一下」——播放态的操作意图。
    *
@@ -2011,11 +2011,23 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      * 万一这轮加载失败，失败分支会自己处理，不需要这里的对齐来兜。
      */
     if (loadingRef.current) return
+    const q = queueRef.current
     const a = typeof st.auto === 'number' ? st.auto : -1
     const r = typeof st.relayed === 'number' ? st.relayed : -1
-    const auto = Math.max(a, r)
+    /*
+     * auto/relayed 都没信号时的兜底：**直接信帧里的原生 index**。
+     *
+     * 2026-11-29 app.log：后台连放 13~16 全靠原生 auto，但 iOS 冻结期间的
+     * 状态帧会被系统丢掉，前台醒来那一帧 relay 已把 auto/relayed 清成 -1
+     * （relay_next 走前必清）——对齐落空，JS 永远停在旧歌上（meta push
+     * idx=12 而原生在 16），ended 分支还会拿旧下标把**听过的歌**再拉出来
+     * 加载。而每一帧本来就带着原生的真实 index，它就是对齐的最后真值。
+     * 加载不在飞行中时它和 auto 一样可信；停播时原生 index 是 usize::MAX，
+     * 越界守卫天然挡掉。
+     */
+    const nat = typeof st.index === 'number' ? st.index : -1
+    const auto = Math.max(a, r, nat >= 0 && nat < q.queue.length ? nat : -1)
     if (auto < 0) return
-    const q = queueRef.current
     if (q.index === auto) return
     const t = q.queue[auto]
     /* 队列刚被换掉、原生手里的下标越界：等下一次对齐，不要瞎写 index */
@@ -2034,7 +2046,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      */
     queueRef.current = { ...q, index: auto }
     setQueueState(s => (s.index === auto ? s : { ...s, index: auto }))
-    void bridge.trace(`auto 对齐 idx=${auto}`)
+    void bridge.trace(`auto 对齐 idx=${auto}${auto === nat && auto > Math.max(a, r) ? ' (帧index兜底)' : ''}`)
   }
 
   /*
