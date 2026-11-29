@@ -165,10 +165,16 @@ for (const spec of SPECS) {
 const stored = (cfg.base || '').replace(/\/+$/, '')
 const base = (baseArg || (stored && !/github\.com/i.test(stored) ? stored : DEFAULT_BASE)).replace(/\/+$/, '')
 
-/* 首屏那行小字：版本号自动跟着走，后半句（功能点）保留手写的那部分 */
+/*
+ * 首屏那行小字：只把开头的版本号替换成实际版本，后面的文案（「正式版 · 三端同一套体验」）
+ * 一个字都不动。
+ *
+ * 旧写法按 `vX.Y.Z · 后缀` 正则拆，遇到「v1.0.0 正式版 · 三端同一套体验」就匹配不上，
+ * 后缀被兜底成「已支持平板大屏」——每构建一次就把手写文案吃掉一次。
+ */
 const androidVer = items.find(i => i.id === 'android')?.version
-const suffix = /^v[\d.]+\s*·\s*(.+)$/.exec(cfg.headline || '')?.[1] || '已支持平板大屏'
-const headline = androidVer ? `v${androidVer} · ${suffix}` : cfg.headline || ''
+const rawHeadline = cfg.headline || 'v1.0.0 · 已支持平板大屏'
+const headline = androidVer ? rawHeadline.replace(/^v[\d.]+/, `v${androidVer}`) : rawHeadline
 
 const nextCfg = { base, headline, items }
 fs.writeFileSync(CFG_PATH, JSON.stringify(nextCfg, null, 2) + '\n', 'utf8')
