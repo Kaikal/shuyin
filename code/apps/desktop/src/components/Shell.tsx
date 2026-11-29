@@ -3,7 +3,7 @@
  * 布局尺寸严格按设计规范：播放条高 72、距底 16、圆角 20、左右各距 16。
  * 播放条第二行显示当前歌词行（无歌词回落为「歌手 · 专辑」）。
  */
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { fmtTime, nextIndex, prevIndex, type LocalTrack } from '@shuyin/core'
 import { usePlayer } from '../lib/PlayerProvider'
 import { isOnlineTrack, qualityChoicesFor, qualityLabel } from '../lib/online'
@@ -867,13 +867,13 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
     window.localStorage.setItem('sy-q-sheet-h', String(d.h))
   }
 
-  const showToast = (text: string, undo?: () => void) => {
+  const showToast = useCallback((text: string, undo?: () => void) => {
     setToast({ text, undo })
     window.clearTimeout(toastTimer.current)
     toastTimer.current = window.setTimeout(() => setToast(null), 5000)
-  }
+  }, [])
 
-  const applyFlip = () => {
+  const applyFlip = useCallback(() => {
     const el = listRef.current
     if (!el) return
     const rows = Array.from(el.querySelectorAll<HTMLElement>('.q-row'))
@@ -892,7 +892,7 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
         })
       })
     })
-  }
+  }, [])
 
   const dragRef = useRef<{
     id: string
@@ -910,10 +910,17 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
     to: number
     /** 行元素（不含被拖那一行） */
     others: HTMLElement[]
+    /** 每一行「当前写进去的位移」，用来跳过多余的样式写入 */
+    shift: number[]
+    /** 列表在视口里的上下边界：拖动开始时量一次，逐帧再读就是强制重排 */
+    top: number
+    bottom: number
   } | null>(null)
   /** 手指最后停留的 y：自动滚动靠它判「贴到边缘了没有」 */
   const dragY = useRef(0)
   const autoRaf = useRef(0)
+  /** 逐帧合并绘制（见 schedulePaint） */
+  const paintRaf = useRef(0)
 
   /**
    * 按拖动中的位置重算落点，并让邻居**让位**。
@@ -940,16 +947,27 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
      * （2026-11-11 反馈）。
      */
     const center = d.tops[d.from] + d.rowH / 2 + (dragY.current - d.startY + d.scrolled)
-    let idx = 0
-    for (let i = 0; i < d.tops.length; i++) {
-      /* `>=`：手指正好走到「下一行的中心」时就算进去。用 `>` 的话要再多走一点才换位，
-         拖两行却只走一行（用户会觉得「拖了没反应」） */
-      if (center >= d.tops[i] + d.rowH / 2) idx = i + 1
+    /*
+     * 落点用**二分**找，不再从头扫一遍。
+     *
+     * `tops` 是各行的 offsetTop，天然升序：满足 `tops[i] + 行高/2 <= 中点` 的一定是
+     * 一段前缀，所以「插到第几行之前」= 这段前缀的长度 = 第一条越过的行。
+     * 以前逐帧线性扫全表（几百首就是几百次比较），再叠上下面那圈让位循环，
+     * 每帧光算账就是一两千次迭代——iPhone 上这部分要吃掉好几毫秒。
+     */
+    const half = d.rowH / 2
+    let lo = 0
+    let hi = d.tops.length
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (d.tops[mid] + half > center) hi = mid
+      else lo = mid + 1
     }
-    // idx 是「插到原顺序第 idx 行之前」，扣掉被拖那一行自己
-    let to = idx > d.from ? idx - 1 : idx
+    const prevTo = d.to
+    // idx 是「插到原顺序第 lo 行之前」，扣掉被拖那一行自己
+    let to = lo > d.from ? lo - 1 : lo
     to = Math.max(0, Math.min(d.others.length, to))
-    if (to === d.to) return
+    if (to === prevTo) return
     d.to = to
     /*
      * 让位的位移量：`tops` 是全量（含被拖那一行）的原始 offsetTop。
@@ -957,19 +975,43 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
      * `others[i]` 在原数组里的下标要跳过被拖那一行（`real`），
      * 它在新顺序里的位置是 `j`（插到第 `to` 位之前：前面的不动、后面的各退一格）。
      * 用同一个 `i` 直接当两边的下标会在「往上拖」时把位移算反。
+     *
+     * **只走「上回落点之间」那一小段**：区间外的行位移恒为 0（`shift` 里记着上次
+     * 写进去的值，等于 0 就直接跳过）。落点每次只挪一格时，这里真正碰到的行
+     * 也就是一两行——以前不管挪没挪都从第 0 行扫到最后一行，几百首的队列一跨行
+     * 就是几百次样式失效，iPhone 上必掉帧（用户 2026-11-29：「拖播放列表排序很卡」）。
      */
-    for (let i = 0; i < d.others.length; i++) {
+    const bandLo = Math.max(0, Math.min(d.from, prevTo, to) - 1)
+    const bandHi = Math.min(d.others.length - 1, Math.max(d.from, prevTo, to) + 1)
+    for (let i = bandLo; i <= bandHi; i++) {
       const real = i < d.from ? i : i + 1
       const j = i < to ? i : i + 1
       const dy = d.tops[j] - d.tops[real]
+      if (dy === d.shift[i]) continue
+      d.shift[i] = dy
       const r = d.others[i]
       if (dy) {
         r.style.transition = 'transform 160ms var(--sy-ease-soft)'
         r.style.transform = `translateY(${dy}px)`
       } else {
+        /* 过渡留着：让「退回原位」也是滑回去，不是瞬间跳 */
         r.style.transform = ''
       }
     }
+  }
+
+  /**
+   * 一帧只画一次。
+   *
+   * 120Hz 的设备上一帧内可能送来好几条 `pointermove`（还有合并事件），
+   * 逐条同步写样式 = 同一帧里白算好几遍；rAF 里再统一落一次，主线程只干一遍活。
+   */
+  const schedulePaint = () => {
+    if (paintRaf.current) return
+    paintRaf.current = requestAnimationFrame(() => {
+      paintRaf.current = 0
+      if (dragRef.current) paintDrag()
+    })
   }
 
   const paintDrag = () => {
@@ -985,8 +1027,12 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
      * 放大会被 `.q-list` 的横向裁剪吃掉两侧半个像素，视觉上就是「我手指推的那首歌
      * 往右边缩进了一点」——用户 2026-11-24 明确要求去掉这个动画，安卓 / iOS 两端
      * 用的是同一份样式，一起没。
+     *
+     * `translate3d` 而不是 `translateY`：给它自己一层合成层，iOS 上拖动期间就只是
+     * 移动这一层，不用把整段列表重新栅格化（这正是 iPhone 上拖起来发涩的主因）。
+     * 只有被拖的那一行这么写，别的行还是纯 2D 位移，不会一次冒出一堆合成层。
      */
-    d.row.style.transform = `translateY(${dy}px)`
+    d.row.style.transform = `translate3d(0, ${dy}px, 0)`
     applyShift()
   }
 
@@ -1001,12 +1047,17 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
     const d = dragRef.current
     const list = listRef.current
     if (!d || !list) return
-    const r = list.getBoundingClientRect()
-    const edge = Math.min(72, r.height * 0.22)
+    /*
+     * 用拖动开始时量好的上下边界，**不要在 rAF 里逐帧 `getBoundingClientRect`**。
+     * 那个调用会强制把上一帧攒下的样式改动全部结算一遍（读-写交错 = 每帧一次
+     * 强制重排），列表里几百行时这本身就是几十毫秒。拖动期间抽屉高度不变、
+     * 列表位置不变，量一次就够（滚动只改 scrollTop，不改位置）。
+     */
+    const edge = Math.min(72, (d.bottom - d.top) * 0.22)
     const y = dragY.current
     let step = 0
-    if (y < r.top + edge) step = -Math.min(16, (r.top + edge - y) / 4)
-    else if (y > r.bottom - edge) step = Math.min(16, (y - (r.bottom - edge)) / 4)
+    if (y < d.top + edge) step = -Math.min(16, (d.top + edge - y) / 4)
+    else if (y > d.bottom - edge) step = Math.min(16, (y - (d.bottom - edge)) / 4)
     if (step) {
       const before = list.scrollTop
       list.scrollTop = before + step
@@ -1045,10 +1096,14 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
     /* 让位用的几何量只在这里量一次：拖动期间每帧再读 offsetTop 就是强制重排 */
     const tops = rows.map(r => r.offsetTop)
     const rowH = row.offsetHeight || 44
+    const box = list.getBoundingClientRect()
+    const others = rows.filter(r => r !== row)
     dragRef.current = {
       id: row.dataset.id!, startY: e.clientY, row, moved: false, scrolled: 0,
       tops, rowH,
-      from, to: from, others: rows.filter(r => r !== row),
+      from, to: from, others,
+      shift: others.map(() => 0),
+      top: box.top, bottom: box.bottom,
     }
     dragY.current = e.clientY
     row.setPointerCapture?.(e.pointerId)
@@ -1065,9 +1120,18 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
       if (Math.abs(e.clientY - d.startY) < 4) return
       d.moved = true
       d.row.classList.add('is-dragging')
+      /*
+       * 拖行期间把抽屉那圈大半径投影摘掉（`data-rowdrag`）。
+       *
+       * 和「拖高度」那条一样（见 handoff.css 的 data-drag）：整块 sheet 的内容每帧
+       * 都在动，iOS 会把带着 48px 模糊投影的那一层跟着重栅格化；而外面本来就有
+       * `.q-scrim` 负责压暗，这圈影子在拖动中摘掉，肉眼完全看不出来。
+       */
+      const drawer = d.row.closest('.queue-drawer') as HTMLElement | null
+      if (drawer) drawer.dataset.rowdrag = '1'
       if (!autoRaf.current) autoRaf.current = requestAnimationFrame(autoScroll)
     }
-    paintDrag()
+    schedulePaint()
   }
 
   const onPointerUp = () => {
@@ -1075,9 +1139,21 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
     window.removeEventListener('pointerup', onPointerUp)
     window.removeEventListener('pointercancel', onPointerUp)
     if (autoRaf.current) { cancelAnimationFrame(autoRaf.current); autoRaf.current = 0 }
+    /*
+     * 还有一帧没画：先把它画完再算落点。
+     * 少了这一步，抬手瞬间的 `d.to` 还是上一帧的——用户看到的就是
+     * 「明明拖到这一行，松手却落在上一行」。
+     */
+    if (paintRaf.current) {
+      cancelAnimationFrame(paintRaf.current)
+      paintRaf.current = 0
+      if (dragRef.current) paintDrag()
+    }
     const d = dragRef.current
     dragRef.current = null
     if (!d) return
+    const drawer = d.row.closest('.queue-drawer') as HTMLElement | null
+    if (drawer) delete drawer.dataset.rowdrag
     const rows = listRef.current?.querySelectorAll<HTMLElement>('.q-row')
     rows?.forEach(r => r.classList.remove('is-dragging'))
     if (!d.moved) {
@@ -1109,7 +1185,7 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
     })
   }
 
-  const removeAt = (id: string) => {
+  const removeAt = useCallback((id: string) => {
     const idx = q.findIndex(t => t.id === id)
     if (idx < 0) return
     const snapshotTrack = q[idx]
@@ -1119,9 +1195,117 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
       p.addToQueue(snapshotTrack, 'end')
       setRemovedTop(m => { const n = new Map(m); n.delete(id); return n })
     })
-  }
+  }, [q, p.remove, p.addToQueue, showToast])
+
+  /*
+   * 行内动作的稳定引用。
+   *
+   * 队列行是 `useMemo` 出来的一整棵子树（见下面 `rowsNode`）：只要这几个回调
+   * 每帧都换新引用，缓存就永远失效、几百行照旧跟着重渲染。全部 `useCallback`
+   * 之后，行只会在「队列 / 当前曲 / 收藏 / 手机态 / 排序态」真的变了时重建。
+   */
+  const playAt = useCallback((i: number) => { void p.playList(q, i) }, [p.playList, q])
+  const nextAt = useCallback((t: LocalTrack) => {
+    p.addToQueue(t, 'next')
+    showToast('已设为下一首播放')
+  }, [p.addToQueue, showToast])
+  const favToggleOf = useCallback(async (t: LocalTrack) => {
+    const on = await favs.toggle(favRecOf(t))
+    showToast(on ? '已收藏' : '已取消收藏')
+  }, [favs.toggle, showToast])
 
   const total = q.reduce((n, t) => n + t.duration, 0)
+  const curId = cur?.id
+  const favIds = favs.ids
+
+  /*
+   * 队列行**整棵子树缓存起来**。
+   *
+   * 播放进度快照每 0.5 秒提交一次（见 PlayerProvider 的 `commitSnapshot`），
+   * 而 `usePlayer()` 返回的是同一个 context——抽屉开着的时候，下面几百行会跟着
+   * 一起重渲染。桌面上只是浪费，手机上（WKWebView）每次都是几十毫秒的主线程
+   * 占用，正好和拖动抢帧：用户 2026-11-29 反馈「拖动播放列表排序很卡」。
+   *
+   * 行里用到的动作全部是稳定引用（上面那几个 useCallback），所以这份元素树在
+   * 「队列 / 当前曲 / 收藏 / 手机态 / 排序态」不变时**原样复用**，React 直接
+   * 跳过整个子树的协调（元素引用相同就 bail out）。
+   */
+  const rowsNode = useMemo(() => q.map((t, i) => {
+    const isCur = curId === t.id
+    const favOn = favIds.has(t.id)
+    return (
+      <div
+        key={t.id} data-id={t.id}
+        className={'q-row' + (isCur ? ' current' : '')}
+        role="option" aria-selected={isCur} tabIndex={0}
+        /* 手机：长按一行弹出底部动作面板（和曲库的长按菜单同一套），
+           补发的 click 要吞掉，否则长按完顺手把这首播了。
+           排序态要关掉：那会儿长按是在拖行，弹面板等于把拖动打断 */
+        {...(phone && !sorting ? longPressProps(() => setSheet({ t, i })) : {})}
+        /* 手机非排序态不再走 pointerup 播放（那条路让给滚动），改用 click */
+        onClick={phone && !sorting ? e => { if (consumeLongPress()) return; playAt(i) } : undefined}
+        onKeyDown={e => {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); playAt(i) }
+          if (e.key === 'Delete') { e.preventDefault(); removeAt(t.id) }
+          if (e.key === 'ArrowDown' && e.altKey) { e.preventDefault(); p.reorder(i, Math.min(i + 1, q.length - 1)); applyFlip() }
+          if (e.key === 'ArrowUp' && e.altKey) { e.preventDefault(); p.reorder(i, Math.max(i - 1, 0)); applyFlip() }
+        }}
+      >
+        <span className="idx num">
+          {isCur
+            ? <span className="eq-mini" aria-hidden="true"><i /><i /><i /></span>
+            : String(i + 1).padStart(2, '0')}
+        </span>
+        <span className="grip" aria-hidden="true">
+          {phone ? <IconGrip width={20} height={20} /> : <IconGrip />}
+        </span>
+        <Cover track={t} size={28} radius={6} />
+        <span className="meta">
+          <span className="name">{t.title}</span>
+          {/* 设计稿 07 的副标题是「歌手 · 时长」一行，手机上不再单开时长列 */}
+          <span className="singer">
+            {t.artist}{phone && t.duration ? ` · ${fmtTime(t.duration)}` : ''}
+          </span>
+        </span>
+        <span className="dur num">{fmtTime(t.duration)}</span>
+        {/*
+          * 手机行尾三按钮（用户点名）：收藏 / 下一首播放 / 更多。
+          * 「更多」弹的是长按那套底部动作面板，不是多选工具条。
+          * 桌面保持原来的移除按钮 + 排序手柄不动。
+          */}
+        {phone ? (
+          <span className="q-acts" onClick={e => e.stopPropagation()}>
+            <button
+              className={'icon-btn' + (favOn ? ' on' : '')}
+              aria-label={(favOn ? '取消收藏 ' : '收藏 ') + t.title}
+              aria-pressed={favOn}
+              onClick={e => { e.stopPropagation(); void favToggleOf(t) }}
+            >
+              {favOn ? <IconHeartFilled width={16} height={16} /> : <IconHeart width={16} height={16} />}
+            </button>
+            <button
+              className="icon-btn"
+              aria-label={'下一首播放 ' + t.title}
+              onClick={e => { e.stopPropagation(); nextAt(t) }}
+            >
+              <IconNext width={16} height={16} />
+            </button>
+            <button
+              className="icon-btn"
+              aria-label={'更多操作：' + t.title}
+              onClick={e => { e.stopPropagation(); setSheet({ t, i }) }}
+            >
+              <IconMore width={16} height={16} />
+            </button>
+          </span>
+        ) : (
+          <button className="q-rm" aria-label={'移除 ' + t.title} onClick={e => { e.stopPropagation(); removeAt(t.id) }}>
+            <IconClose width={12} height={12} />
+          </button>
+        )}
+      </div>
+    )
+  }), [q, curId, phone, sorting, favIds, playAt, nextAt, favToggleOf, removeAt, applyFlip, p.reorder])
 
   /*
    * 打开抽屉就定位到当前曲目。
@@ -1211,82 +1395,7 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
 
       <div className="q-list" ref={listRef} role="listbox" aria-label="队列" onPointerDown={onPointerDown}>
         {q.length === 0 && <div className="q-empty">队列空了，去本地音乐里加一首</div>}
-        {q.map((t, i) => (
-          <div
-            key={t.id} data-id={t.id}
-            className={'q-row' + (cur?.id === t.id ? ' current' : '')}
-            role="option" aria-selected={cur?.id === t.id} tabIndex={0}
-            /* 手机：长按一行弹出底部动作面板（和曲库的长按菜单同一套），
-               补发的 click 要吞掉，否则长按完顺手把这首播了。
-               排序态要关掉：那会儿长按是在拖行，弹面板等于把拖动打断 */
-            {...(phone && !sorting ? longPressProps(() => setSheet({ t, i })) : {})}
-            /* 手机非排序态不再走 pointerup 播放（那条路让给滚动），改用 click */
-            onClick={phone && !sorting ? e => { if (consumeLongPress()) return; p.playList(q, i) } : undefined}
-            onKeyDown={e => {
-              if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); p.playList(q, i) }
-              if (e.key === 'Delete') { e.preventDefault(); removeAt(t.id) }
-              if (e.key === 'ArrowDown' && e.altKey) { e.preventDefault(); p.reorder(i, Math.min(i + 1, q.length - 1)); applyFlip() }
-              if (e.key === 'ArrowUp' && e.altKey) { e.preventDefault(); p.reorder(i, Math.max(i - 1, 0)); applyFlip() }
-            }}
-          >
-            <span className="idx num">
-              {cur?.id === t.id
-                ? <span className="eq-mini" aria-hidden="true"><i /><i /><i /></span>
-                : String(i + 1).padStart(2, '0')}
-            </span>
-            <span className="grip" aria-hidden="true">
-              {phone ? <IconGrip width={20} height={20} /> : <IconGrip />}
-            </span>
-            <Cover track={t} size={28} radius={6} />
-            <span className="meta">
-              <span className="name">{t.title}</span>
-              {/* 设计稿 07 的副标题是「歌手 · 时长」一行，手机上不再单开时长列 */}
-              <span className="singer">
-                {t.artist}{phone && t.duration ? ` · ${fmtTime(t.duration)}` : ''}
-              </span>
-            </span>
-            <span className="dur num">{fmtTime(t.duration)}</span>
-            {/*
-              * 手机行尾三按钮（用户点名）：收藏 / 下一首播放 / 更多。
-              * 「更多」弹的是长按那套底部动作面板，不是多选工具条。
-              * 桌面保持原来的移除按钮 + 排序手柄不动。
-              */}
-            {phone ? (
-              <span className="q-acts" onClick={e => e.stopPropagation()}>
-                <button
-                  className={'icon-btn' + (favs.has(t.id) ? ' on' : '')}
-                  aria-label={(favs.has(t.id) ? '取消收藏 ' : '收藏 ') + t.title}
-                  aria-pressed={favs.has(t.id)}
-                  onClick={async e => {
-                    e.stopPropagation()
-                    const on = await favs.toggle(favRecOf(t))
-                    showToast(on ? '已收藏' : '已取消收藏')
-                  }}
-                >
-                  {favs.has(t.id) ? <IconHeartFilled width={16} height={16} /> : <IconHeart width={16} height={16} />}
-                </button>
-                <button
-                  className="icon-btn"
-                  aria-label={'下一首播放 ' + t.title}
-                  onClick={e => { e.stopPropagation(); p.addToQueue(t, 'next'); showToast('已设为下一首播放') }}
-                >
-                  <IconNext width={16} height={16} />
-                </button>
-                <button
-                  className="icon-btn"
-                  aria-label={'更多操作：' + t.title}
-                  onClick={e => { e.stopPropagation(); setSheet({ t, i }) }}
-                >
-                  <IconMore width={16} height={16} />
-                </button>
-              </span>
-            ) : (
-              <button className="q-rm" aria-label={'移除 ' + t.title} onClick={e => { e.stopPropagation(); removeAt(t.id) }}>
-                <IconClose width={12} height={12} />
-              </button>
-            )}
-          </div>
-        ))}
+        {rowsNode}
       </div>
 
       <div className="q-sep" />

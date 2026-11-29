@@ -2384,11 +2384,11 @@ html.lyrics-mode #root { height: 100%; }
   padding: 0 8px 6px;
   border-radius: 14px;
   /*
-   * 评论是直接压在模糊封面上的：封面偏亮时，正文那档灰（#9B9EAE）
-   * 几乎糊在背景里，用户说的「看不清字」就是这个。垫一层半透明暗底，
-   * 只作用于评论面板，歌词那栏不受影响。
+   * 面板**不铺底色**：以前这里垫了一层 `rgba(6,7,11,0.52)`，右栏整块是一张
+   * 半透明黑卡，和左边歌词那栏（直接坐在封面糊图上）两种材质；用户 2026-11-29
+   * 要求评论页和播放页背景一致，于是把这层撤掉，评论也直接压在封面糊图上。
+   * 可读性交给 `.imm-scrim`（0.44→0.88 的竖向压深）和 `--sy-text-*`。
    */
-  background: rgba(6, 7, 11, 0.52);
   animation: cm-in 200ms var(--sy-ease-soft) both;
 }
 @keyframes cm-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
@@ -2399,20 +2399,24 @@ html.lyrics-mode #root { height: 100%; }
  * 那道渐变更像一块脏印子。现在拆成三档：
  *   · 数字放大加粗 —— 一眼看到量级；
  *   · 「条评论」用第二档灰 —— 说明文字，不抢数字；
- *   · 平台收进一枚小胶囊 —— 自带底色，滚动时正文从下面穿过去也不糊。 */
+ *   · 平台收进一枚小胶囊 —— 自带底色，滚动时正文从下面穿过去也不糊。
+ *
+ * 这一行**不再吸顶**（2026-11-29）。
+ *
+ * 面板已经不铺底色了，吸顶就必须自带一块背板才能盖住滚过去的正文：
+ * 写成实底 = 糊图上横一条黑带（正是用户要去掉的观感）；写成半透明渐变，
+ * 正文从缝里透出来，看着像「上面蒙了一层脏东西」。手机上连 `backdrop-filter`
+ * 都用不了——祖先 `.imm-mp-lyricbody` 带 mask，会把它隔离成独立的背板根，
+ * 采样不到页面（实测：开了和没开一模一样）。
+ * 所以干脆不吸顶，让它跟着列表滚走；计数是概览信息，不是常驻工具条。
+ */
 .cm-sum {
-  position: sticky;
-  top: 0;
-  z-index: 2;
   display: flex;
   align-items: baseline;
   gap: 6px;
   margin: 0 -8px 4px;
   padding: 9px 8px 10px;
   border-radius: 14px 14px 0 0;
-  background: rgba(6, 7, 11, 0.92);
-  border-bottom: 1px solid var(--sy-text-1-a07);
-  backdrop-filter: blur(10px);
 }
 .cm-count {
   font: 600 14px/1 var(--sy-font-num);

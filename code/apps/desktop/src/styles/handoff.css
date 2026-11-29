@@ -2392,6 +2392,30 @@ html[data-shell='phone'] .queue-drawer .q-clear { font-size: 13px; padding: 6px 
  */
 html[data-shell='phone'] .q-row.is-dragging {
   z-index: 3;
+  /*
+   * 拖动中的那一行自己一层（配合 JS 写的 `translate3d`）。
+   *
+   * 不提升的话，每次位移都是「把这一行连同它盖住的区域重画一遍」——iOS 上
+   * 滚动容器里的子元素重绘走的是整片 tile，几百行的队列一拖就掉帧。
+   * 提成合成层之后每帧只是移动这一层。只在拖动期间存在，抬手就撤销，
+   * 不会像常驻 `will-change` 那样在撤销那一刻引发整页重栅格化。
+   */
+  will-change: transform;
+  /* 手指压着行拖，别让 WKWebView 顺手起一个文字选择 / 长按菜单 */
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/*
+ * 拖行期间摘掉抽屉顶部那圈大半径投影。
+ *
+ * 和「拖高度」的 `[data-drag]` 同一条理由（见上面那段注释）：抽屉内容每帧都在动，
+ * 带 48px 模糊的阴影层会被一起重栅格化。压暗本来就是 `.q-scrim` 干的活，
+ * 这圈影子在拖动中摘掉，肉眼看不出来。
+ */
+html[data-shell='phone'] .queue-drawer[data-rowdrag='1'] {
+  box-shadow: none;
 }
 /* 落位框：78 高、accent/8% 底 + accent/38% 描边 */
 html[data-shell='phone'] .q-row.drop-before::before,
@@ -4066,21 +4090,14 @@ html[data-shell='phone'] .imm-mp-acts .imm-mact-dl .imm-mact-btn { padding: 0; }
 html[data-shell='phone'] .imm-mact.off { opacity: 0.4; }
 
 /* ---------- 歌词页 ---------- */
-/* 歌词页：横滑时它是「盖上来的那一层」，底下正好压着钉在原地的封面，
-   所以底色必须不透明（和 .imm 同一个底色），而且必须显式抬层级——
-   封面的 stage 带 z-index:1，不压住它就会穿到歌词页上面来（实测一整块
-   唱片浮在歌词上）。pad 下沿留 4px 给控制条。 */
+/* 歌词页：**不铺底色**，和封面页共用背景（`.imm-bg` 封面糊图 + `.imm-scrim`）。
+   以前这里是 `background: var(--hd-bg-base)`，整页是一块平涂近黑，翻到歌词页
+   时封面糊图整块消失，像「进了另一个页面」；用户 2026-11-29 要求去掉。
+   仍然保留 `position/z-index`：封面的 stage 带 z-index:1，抬一层才不会被
+   唱片的投影穿上来。pad 下沿留 4px 给控制条。 */
 html[data-shell='phone'] .imm-mp[data-p='lyric'] {
   padding-bottom: 4px;
-  /*
-   * 用 **--hd-bg-base**，不是 --sy-bg-base。
-   *
-   * 播放页永远是深色（见文件开头「浅色主题下把 --hd-* 换回深色那一套」），
-   * 歌词文字用的是 --hd-text-*；这里却取主题底色，浅色主题 / 纸感主题下
-   * 就成了「米白卡片 + 近白歌词」——用户截图里那句「主题不匹配、文字看不清」。
-   * --hd-bg-base 在 .imm 子树里恒为近黑，和播放页其它区域同一块底色。
-   */
-  background: var(--hd-bg-base);
+  background: transparent;
   position: relative;
   z-index: 2;
 }
@@ -4299,18 +4316,13 @@ html[data-shell='phone'] .imm-mp-lyricbody[data-panel='comments'] > .cm-wrap {
   -webkit-overflow-scrolling: touch;
 }
 /*
- * 吸顶的「2.8 万条评论 · 来自酷狗」那一条。
+ * 「2.8 万条评论 · 来自酷狗」那一条：手机上去掉左右内缩，通栏对齐 tab 行。
  *
- * 原来底色是 `color-mix(#06070b 92%, transparent)`，等于留了 8% 的透，
- * 列表滚到它下面时字会从缝里透出来——看着像「上面盖了一层遮罩」，
- * 用户还以为这条也点不动。手机上写死一个实底，边界干净。
- *
- * 实底走 `--hd-bg-elevated`：深色主题 #14161c、浅色主题白卡片。
- * 原来写死 #080a10，浅色主题下就是一条近黑带压在浅色播放页顶上。
+ * 底色**不铺**（也不再吸顶，见 immersive.css `.cm-sum` 的说明）：
+ * 面板自己就是透明的，这条若带背板就会在糊图上横一条黑带；
+ * 吸顶的话又必须带背板才能盖住滚过去的正文——两者只能二选一，选了「没有黑带」。
  */
 html[data-shell='phone'] .imm-mp-lyricbody[data-panel='comments'] .cm-sum {
-  background: var(--hd-bg-elevated);
-  border-bottom: 1px solid var(--hd-line-subtle);
   border-radius: 0;
   margin-left: 0;
   margin-right: 0;
@@ -4321,21 +4333,20 @@ html[data-shell='phone'] .imm-mp-lyricbody[data-panel='comments'] .cm-sum {
 /*
  * ---------- 评论面板 · 触屏配色 ----------
  *
- * immersive.css 里这一整套（面板底、来源胶囊、引用块、楼中楼竖线、图片占位）
+ * immersive.css 里这一整套（来源胶囊、引用块、楼中楼竖线、图片占位）
  * 都是用 `color-mix(in srgb, …)` 写的：桌面 WebView2 认，但这台真机是 Chrome 104，
- * 整条声明直接判无效——
- *   · `.cm-wrap` 的背景没了 → 评论直接压在封面糊图上，一片灰蒙蒙，
- *     深色文字半隐在里面，看着像「一个没做完的深色页」；
- *   · 用户名 / 分组 / 引用块的颜色也没了，全退回继承色。
- * 深色主题下靠封面糊图还能凑合看，浅色主题下就是「白页 + 灰块 + 糊字」。
- *
+ * 整条声明直接判无效——用户名 / 分组 / 引用块的颜色全退回继承色。
  * 这里按令牌重写一遍：--hd-* 在深色主题是白 4%~14% 的提亮，
  * 在浅色主题是黑 3.5%~14% 的压深，两套主题各自成立，也不用再写第二遍。
+ *
+ * 面板本身**不再铺底色**：以前是一块 `--hd-bg-elevated`（#14161c）的实底卡片
+ * 加一圈 1px 描边，等于在封面糊图上贴了一张黑卡；用户 2026-11-29 要求去掉，
+ * 和歌词页 / 封面页共用同一层背景。可读性由 `.imm-scrim` 和文字色保证。
  */
 html[data-shell='phone'] .imm-mp-lyricbody[data-panel='comments'] .cm-wrap,
 html[data-shell='tablet'] .imm-mp-lyricbody[data-panel='comments'] .cm-wrap {
-  background: var(--hd-bg-elevated);
-  box-shadow: inset 0 0 0 1px var(--hd-line-subtle);
+  background: transparent;
+  box-shadow: none;
 }
 html[data-shell='phone'] .imm-mp-lyricbody[data-panel='comments'] .cm-ava,
 html[data-shell='tablet'] .imm-mp-lyricbody[data-panel='comments'] .cm-ava {
