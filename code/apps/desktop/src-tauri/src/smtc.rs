@@ -1098,7 +1098,8 @@ mod apple {
              * 清掉后由接管播放的路径重立，行为一致。
              */
             clear_now_playing();
-            crate::player::log("smtc: startup cleared stale now playing card");
+            /* 不用 player::log：这一刻 LOG_DIR 还没就绪，会静默落进 eprintln */
+            crate::append_log(app, "smtc: startup cleared stale now playing card");
         }
 
         unsafe {

@@ -1290,6 +1290,13 @@ impl Player {
                                 /* 换歌：把「声卡位置」也归到起点，否则新歌开头会先报上一首的位置 */
                                 *sh.played.lock().unwrap_or_else(|e| e.into_inner()) = (start, Instant::now());
                                 if autoplay {
+                                    /* iOS：上一轮暂停把 AudioUnit 停了，起播先拉回来（幂等） */
+                                    #[cfg(target_os = "ios")]
+                                    {
+                                        if let Err(e) = stream.play_stream() {
+                                            log_line(&format!("play: start audio unit FAILED: {e}"));
+                                        }
+                                    }
                                     s.play();
                                     *sh.started_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                                     sh.playing.store(true, Ordering::SeqCst);
@@ -1297,6 +1304,17 @@ impl Player {
                                     *sh.started_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                     sh.playing.store(false, Ordering::SeqCst);
                                     sh.spectrum.clear();
+                                    /*
+                                     * iOS：「启动恢复队列不自动播」这条路 load 完是
+                                     * 停着的——但 cpal 流在跑静音，系统照样认为
+                                     * App 在出声（灵动岛按钮停在 ⏸ 的另一处来源，
+                                     * 2026-11-29「刚打开应用岛显示播放态」）。
+                                     * 停掉硬件，保持与卡片 playing=false 一致。
+                                     */
+                                    #[cfg(target_os = "ios")]
+                                    {
+                                        let _ = stream.pause_stream();
+                                    }
                                 }
                                 sink = Some(s);
                                 sh.has_sink.store(true, Ordering::SeqCst);
@@ -1362,8 +1380,36 @@ impl Player {
                         *sh.started_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         sh.playing.store(false, Ordering::SeqCst);
                         sh.spectrum.clear();
+                        /*
+                         * iOS：把输出流（AudioUnit）**真停掉**。
+                         *
+                         * `sink.pause()` 只是停止向 mixer 消费，cpal 流还在跑、
+                         * AURemoteIO 还在渲染静音——系统判定「App 正在出声」，
+                         * 锁屏 / 灵动岛的播放暂停按钮就不翻（按钮看的是真实音频
+                         * 输出，不是 nowPlayingInfo 里的 rate；SFBAudioEngine#344
+                         * 同款问题，2026-11-29 实锤：rate=0 推了三条、卡上进度
+                         * 冻着、按钮仍画 ⏸）。停掉硬件系统才认。resume 时
+                         * `play_stream` 把 AudioUnit 拉起来，秒级恢复、无需重建。
+                         */
+                        #[cfg(target_os = "ios")]
+                        {
+                            if let Err(e) = stream.pause_stream() {
+                                log_line(&format!("pause: stop audio unit FAILED: {e}"));
+                            }
+                        }
                     }
                     Ok(Cmd::Resume) => {
+                        /*
+                         * iOS：先把 AudioUnit 拉起来再放 sink（顺序无硬要求，
+                         * 但先有输出硬件、sink 再吐样本，起播那一帧不丢）。
+                         * 已在跑时 cpal 内部幂等（`if !stream.playing`）。
+                         */
+                        #[cfg(target_os = "ios")]
+                        {
+                            if let Err(e) = stream.play_stream() {
+                                log_line(&format!("resume: start audio unit FAILED: {e}"));
+                            }
+                        }
                         if let Some(s) = sink.as_ref() {
                             s.play();
                             *sh.started_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
@@ -1444,6 +1490,10 @@ impl Player {
                                         *sh.played.lock().unwrap_or_else(|e| e.into_inner()) =
                                             (at, Instant::now());
                                         if resume {
+                                            /* iOS：新流是开出来的（在跑），对齐旧状态；
+                                               resume=false 的对应分支停在下面 */
+                                            #[cfg(target_os = "ios")]
+                                            let _ = stream.play_stream();
                                             s.play();
                                             *sh.started_at.lock().unwrap_or_else(|e| e.into_inner()) =
                                                 Some(Instant::now());
@@ -1451,6 +1501,9 @@ impl Player {
                                         } else {
                                             *sh.started_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                             sh.playing.store(false, Ordering::SeqCst);
+                                            /* iOS：恢复到「停着」就把硬件也停住（同 Cmd::Pause） */
+                                            #[cfg(target_os = "ios")]
+                                            let _ = stream.pause_stream();
                                         }
                                         sink = Some(s);
                                         sh.has_sink.store(true, Ordering::SeqCst);
@@ -1494,6 +1547,9 @@ impl Player {
                         sh.relayed.store(-1, Ordering::SeqCst);
                         sh.seeking.store(false, Ordering::SeqCst);
                         sh.spectrum.clear();
+                        /* iOS：停了就别再渲染静音（卡片已撤，但系统仍会认定「在出声」） */
+                        #[cfg(target_os = "ios")]
+                        let _ = stream.pause_stream();
                     }
                     Ok(Cmd::Seek(secs)) => {
                         // 计时：拖动/点进度条到出声之间到底花了多久，日志里能直接看到
@@ -1660,6 +1716,14 @@ impl Player {
                         ));
                         sh.playing.store(false, Ordering::SeqCst);
                         sh.spectrum.clear();
+                        /*
+                         * iOS：曲终 sink 已空、流还在跑静音——若不停硬件，
+                         * 接歌的间隙（relay 1~3s）和「播完就停」的收尾里，
+                         * 系统仍认定 App 在出声，灵动岛/锁屏按钮停在 ⏸。
+                         * 后面无论接哪首（Cmd::Play）都会先把 AudioUnit 拉回来。
+                         */
+                        #[cfg(target_os = "ios")]
+                        let _ = stream.pause_stream();
                         let dur = *sh.duration.lock().unwrap_or_else(|e| e.into_inner());
                         *sh.position_base.lock().unwrap_or_else(|e| e.into_inner()) = dur;
                         *sh.played.lock().unwrap_or_else(|e| e.into_inner()) = (dur, Instant::now());

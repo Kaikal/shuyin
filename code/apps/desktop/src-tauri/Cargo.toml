@@ -41,8 +41,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 # 播放：原生解码与输出（不经 WebView <audio>）
 # 0.21 起 Decoder::builder 支持带 byte_len 构造：symphonia 的 isomp4 初始化
 # 必须知道流总长度，rodio 0.20 的包装层恒报 None，M4A/MP4 一律 panic（稻香翻车的根因）
-rodio = "0.21.1"
-# 频谱可视化：对解码后的采样做实时 FFT
+rodio = "0.21.1"# 频谱可视化：对解码后的采样做实时 FFT
 rustfft = "6"
 # rodio 内部已依赖 symphonia；这里只为启用全部格式 feature
 symphonia = { version = "0.5", default-features = false, features = ["aac", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav"] }
@@ -111,6 +110,14 @@ tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 objc2 = "0.6"
 block2 = "0.6"
+
+# rodio 本地补丁：OutputStream 暴露 pause_stream/play_stream（透传 cpal 的
+# AudioOutputUnitStop/Start）。iOS 上 Sink::pause 只是静音标志、AudioUnit 仍
+# 在渲染静音，系统「正在播放」卡的按钮看的是**真实音频输出**——不停硬件，
+# 灵动岛/锁屏的按钮永远停在 ⏸（SFBAudioEngine#344 同款问题，2026-11-29 实报）。
+# 补丁只有两个方法，行为与 crates.io 的 0.21.1 完全一致；升级 rodio 时照搬。
+[patch.crates-io]
+rodio = { path = "vendor/rodio" }
 
 [profile.release]
 # 保留 unwind：单个解码/元数据异常不应杀掉整个进程（声音线程内部另有 catch_unwind）
