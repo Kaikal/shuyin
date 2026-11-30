@@ -483,6 +483,24 @@ html[data-dark='false'] .glass .on-glass { text-shadow: none; }
 .slider {
   -webkit-appearance: none;
   appearance: none;
+  /*
+   * 输入框本体加高到 12px、轨道画在伪元素上——**轨道必须显式声明**。
+   *
+   * 以前把轨道画在 input 自己的 background 上（height:4px），thumb 靠
+   * `margin-top:-4px` 硬提。实测（Edge headless + 150% DPI 像素测量）：
+   * Chromium 对**未显式声明的** runnable-track 保留 UA 默认高度的定位盒，
+   * thumb 是对着那个看不见的盒居中的，margin-top 只能补救一部分——
+   * 圆钮中心比轨道中心高出约 2px（150% DPI 下 3 物理px），播放条音量
+   * 看着就是「歪的、圆球挂在线上方」。
+   * 改成显式画轨道后几何关系全部确定：track 4px + thumb 12px + 偏移
+   * (4−12)/2 = −4px，实测偏差 0。播放页 .imm-vol 本来就是这个写法。
+   */
+  height: 12px;
+  background: transparent;
+  cursor: pointer;
+  outline-offset: 4px;
+}
+.slider::-webkit-slider-runnable-track {
   height: 4px;
   border-radius: 2px;
   /*
@@ -492,8 +510,6 @@ html[data-dark='false'] .glass .on-glass { text-shadow: none; }
    * 中性灰在明暗两套主题下都看得见，也不必跟主题变量走。
    */
   background: rgba(128, 128, 128, 0.32);
-  cursor: pointer;
-  outline-offset: 4px;
 }
 .slider::-webkit-slider-thumb {
   -webkit-appearance: none;
@@ -504,14 +520,7 @@ html[data-dark='false'] .glass .on-glass { text-shadow: none; }
   background: var(--sy-text-1);
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.4);
   transition: transform var(--sy-dur-fast) var(--sy-ease-soft);
-  /*
-   * 滑块头必须自己往上提半个差值，Chromium **不会**自动居中。
-   *
-   * 规范里 thumb 是「相对轨道盒顶边」定位的：轨道 4px、thumb 12px 时，
-   * 圆点的顶边贴着轨道顶边，圆心整整低 4px——看上去就是「滑杆是歪的、
-   * 圆球挂在线的下方」。`(轨道 4 − 圆点 12) / 2 = −4`，这一行就是全部原因。
-   * 所有用到 `.slider` 的地方（播放条音量 / 播放页音量 / 设置页各条）共用。
-   */
+  /* (轨道 4 − 圆点 12) / 2 = −4：轨道已显式声明，这个偏移现在是精确居中 */
   margin-top: -4px;
 }
 .slider:hover::-webkit-slider-thumb { transform: scale(1.15); }
