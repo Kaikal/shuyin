@@ -770,6 +770,30 @@ html[data-shell='phone'] .playbar {
  * 容器那一侧（`.plp-list` / `.q-list`）已经有 contain，隔离足够。
  */
 
+/*
+ * iOS 滚动修复候选（1.0.1.iosfix1，修好后再收窄）。
+ *
+ * 用户 iPhone（iOS 18.7）反馈：洛雪导入歌单（.plp-list，约 300 行）
+ * 「手指往下拉不动（看前面的歌）、往上推正常、位置不固定；全选后两个方向
+ * 都滑不动」。静态排查清掉了 JS 手势层与布局链，剩两个候选机制都在
+ * WebKit 合成滚动这一侧：
+ *   · 容器带 `contain: layout paint`：WebKit 对 paint 隔离的滚动容器有
+ *     一类「滚动状态失同步」的已知问题——布局变化（全选把 300 行的封面
+ *     列整列 display:none）之后死到反向拨一下才恢复，和反馈的形态吻合；
+ *   · 滚动容器没显式声明 `-webkit-overflow-scrolling: touch`：老机制，
+ *     iOS 13+ 理论上默认惯性，但部分 WKWebView 组合下缺它的容器走的是
+ *     非合成滚动路径，方向相关的怪行为正是那条路径的症状。
+ * 两条都是手机端覆盖、只放宽不收紧：paint 隔离在滚动容器上本来就和
+ * overflow 裁切重复，丢掉的只是重绘隔离（桌面不动，避免无谓回归）。
+ */
+html[data-shell='phone'] .plp-list,
+html[data-shell='phone'] .q-list,
+html[data-shell='phone'] .sr-list,
+html[data-shell='phone'] .lib-table {
+  -webkit-overflow-scrolling: touch;
+  contain: layout;
+}
+
 @media (prefers-reduced-motion: reduce) {
   html[data-shell='phone'] .page-keep.push:not([hidden]) { animation: none; }
 }

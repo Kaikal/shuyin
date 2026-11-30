@@ -55,6 +55,73 @@ export function LocalPlaylistPage({ id, onBack, onOpenDetail }: Props) {
   const [headMenu, setHeadMenu] = useState<{ x: number; y: number } | null>(null)
   const [addTo, setAddTo] = useState<string[] | null>(null)
 
+  /*
+   * iOS 滚动诊断（1.0.1.iosfix1 临时埋点，修好就撤）。
+   *
+   * 用户反馈：洛雪导入歌单（.plp-list，约 300 行）上「手指往下拉不动（想看
+   * 列表前面的歌）、往上推正常、位置不固定；全选后两个方向都滑不动」。
+   * 静态排查已清掉 JS 手势层（pageSwipe / edgeBack / longPress 对纵向全部
+   * 放行）与布局链（.pl-detail 是 flex 列、.plp-list 是唯一滚动容器）。
+   * 剩下两个候选机制，靠这份日志分辨：
+   *   · touch frames>0 但 scroll 一条不发 → 手势被 WebKit 判给了别的容器（吞手势）；
+   *   · scroll 在发、top 在变 → 滚动本体是好的，是绘制/合成没跟上（滚了没画）。
+   * scroll 节流 400ms（一段惯性滚动只落几条），touch 按一次按压汇总一条。
+   */
+  const listRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!isCoarsePointer) return
+    const list = listRef.current
+    if (!list) return
+    let lastScrollTrace = 0
+    const onScroll = () => {
+      const now = Date.now()
+      if (now - lastScrollTrace < 400) return
+      lastScrollTrace = now
+      void bridge.trace(`plp scroll top=${Math.round(list.scrollTop)} sh=${list.scrollHeight} ch=${list.clientHeight}`)
+    }
+    list.addEventListener('scroll', onScroll, { passive: true })
+    let sx = 0
+    let sy = 0
+    let lx = 0
+    let ly = 0
+    let frames = 0
+    let t0 = 0
+    let live = false
+    const ts = (e: TouchEvent) => {
+      const t = e.touches[0]
+      if (!t || !(e.target as HTMLElement | null)?.closest?.('.plp-list')) { live = false; return }
+      live = true
+      sx = lx = t.clientX
+      sy = ly = t.clientY
+      frames = 0
+      t0 = Date.now()
+    }
+    const tm = (e: TouchEvent) => {
+      if (!live) return
+      const t = e.touches[0]
+      if (!t) return
+      frames++
+      lx = t.clientX
+      ly = t.clientY
+    }
+    const te = () => {
+      if (!live || !frames) return
+      live = false
+      void bridge.trace(`plp touch ${Date.now() - t0}ms frames=${frames} dx=${Math.round(lx - sx)} dy=${Math.round(ly - sy)} top=${Math.round(list.scrollTop)}`)
+    }
+    window.addEventListener('touchstart', ts, { capture: true, passive: true })
+    window.addEventListener('touchmove', tm, { capture: true, passive: true })
+    window.addEventListener('touchend', te, { capture: true, passive: true })
+    window.addEventListener('touchcancel', te, { capture: true, passive: true })
+    return () => {
+      list.removeEventListener('scroll', onScroll)
+      window.removeEventListener('touchstart', ts, true)
+      window.removeEventListener('touchmove', tm, true)
+      window.removeEventListener('touchend', te, true)
+      window.removeEventListener('touchcancel', te, true)
+    }
+  }, [])
+
   const tracks = useMemo(() => (list ? pl.tracksOf(list, p.library) : []), [list, pl, p.library])
   const total = tracks.reduce((n, t) => n + t.duration, 0)
   const mosaic = useMemo(() => mosaicOf(tracks, 4), [tracks])
@@ -338,7 +405,7 @@ export function LocalPlaylistPage({ id, onBack, onOpenDetail }: Props) {
             <span className="plp-dur">时长</span>
             <span className="plp-rmcol" />
           </div>
-          <div className="plp-list" data-selecting={sel.size > 0 ? 'true' : undefined}>
+          <div className="plp-list" ref={listRef} data-selecting={sel.size > 0 ? 'true' : undefined}>
             {tracks.map((t, i) => {
               const live = p.current?.id === t.id
               const on = sel.has(t.id)
