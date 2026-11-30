@@ -403,7 +403,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   /** 队列长度镜像：定时器回来时要判「整队都试过了没」，闭包里读 state 是旧值 */
   const queueLenRef = useRef(0)
   /** `next` 的镜像：定时器在 startLoad 之后才定义，靠它拿最新的那个 */
-  const skipToNext = useRef<(() => void) | null>(null)
+  const skipToNext = useRef<((from?: number) => void) | null>(null)
   /** 当前正在加载的曲目 + 下标：试听重试要用它再走一遍 startLoad */
   const curLoad = useRef<{ track: LocalTrack; index: number } | null>(null)
   /**
@@ -967,7 +967,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             skipTimer.current = window.setTimeout(() => {
               skipTimer.current = 0
               void bridge.trace(`skipfail ep=${ep} idx=${index} pull=${pullFail.current}`)
-              skipToNext.current?.()
+              skipToNext.current?.(index)
             }, 3000)
           }
         })
@@ -2075,6 +2075,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       /* 迟迟没兑现（取链失败 / 原生没认）：作废，别把对齐永久挡死 */
       pendingIndex.current = null
     }
+    /*
+     * 取链失败的「3 秒后自动切下一首」倒计时还挂着：谁也别对齐。
+     *
+     * 2026-11-30 app.log：用户点「月亮照山川」(23) 取链失败，撤牌之后状态帧
+     * 还在报恢复态的旧下标（19「梁家姑娘」，原生确实装着它但没在播）——
+     * 帧兜底对齐照单全收，把队列拽回 19，3 秒后 skipfail 又从 19 算「下一首」
+     * → 跳到 20「青春」，一首**已经听过的歌**。这 3 秒窗口里 skip 马上会立
+     * 新牌（带失败那首的下标），中间的帧全是旧账，对齐只会让界面来回跳。
+     */
+    if (skipTimer.current != null && skipTimer.current !== 0) return
     const q = queueRef.current
     const a = typeof st.auto === 'number' ? st.auto : -1
     const r = typeof st.relayed === 'number' ? st.relayed : -1
@@ -2887,13 +2897,26 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     void bridge.trace(`切歌前对齐 idx=${q.index}->${i} (原生)`)
   }, [])
 
-  const next = useCallback(() => {
+  const next = useCallback((from?: number) => {
     /* 用户按了「下一首」= 想听：解开暂停锁 */
     resumeIntent()
     void (async () => {
-      /* 下标可能落后于原生（窗口收起时不收状态帧）：先对齐，再算「下一首」 */
-      await adoptNativeIndex()
-      const st = skipNext(queueRef.current)
+      let q = queueRef.current
+      if (typeof from === 'number' && from >= 0 && from < q.queue.length) {
+        /*
+         * 取链失败后的自动跳（2026-11-30 app.log）：必须以**没播成的那首**为
+         * 基准算「下一首」。原生此刻装着的还是更早的旧歌（恢复态 / 上一首），
+         * `adoptNativeIndex` 会把基准拽回前面——用户点「月亮照山川」(23) 失败，
+         * 结果跳到 20「青春」这种**已经听过的歌**，就是这么来的。
+         * 失败那首没播成，队列高亮不跟着它走，这里只借它的位置。
+         */
+        q = { ...q, index: from }
+      } else {
+        /* 下标可能落后于原生（窗口收起时不收状态帧）：先对齐，再算「下一首」 */
+        await adoptNativeIndex()
+        q = queueRef.current
+      }
+      const st = skipNext(q)
       if (!st) return
       const { event: _e, ...rest } = st
       const t = rest.queue[rest.index]
