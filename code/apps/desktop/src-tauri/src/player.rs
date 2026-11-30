@@ -2140,32 +2140,48 @@ pub fn log(line: &str) {
     log_line(line);
 }
 
-/// 曲终从预告表里取下一首（**只有表还算数时才取**）。
+/// 曲终从预告表里取下一首（**表还算数时才取**）。
 ///
 /// 表是「从递表那一刻的下标往后」算的，而它是 FIFO：原生曲终只认队头。
-/// 用户连点几下「下一首」之后，队列已经跑到第 8 首，表还停在从第 5 首算的
-/// `[6,7,8,9]`——队头一取，唱的就是**前面**那首（2026-11-24 反馈
-/// 「自动切换切到前面的歌」）。所以先对起点 `pf_base`：
-/// 对不上就整表作废（交给 relay 按原料链往下接），对得上才吃队头。
+/// `pf_base` 对不上「正在放的下标」有两种可能，处理完全不同：
+///
+/// - **起点落后于进度**（2026-11-30 实锤：`cur=16 base=15 表=[16,17,18]`——JS
+///   刚睡醒、下标还没对齐就把表补上了）：表里明明有 `cur+1`，整表作废就是
+///   白扔三条直链，曲终只好走 relay 现场取链，一撞上 iOS 挂起就是「放完停摆」。
+///   这种情况应该**摘掉过期队头接着用**。
+/// - **用户连点「下一首」跳过了整张表**（2026-11-24「自动切到前面的歌」）：
+///   表里连 `cur+1` 都没有，才整表作废交给 relay。
+///
+/// 单曲循环是特例：表里每一项都是 `cur` 自己，队头==cur 时照原语义吃队头。
 fn take_next_prefetch(sh: &Shared) -> Option<PrefetchItem> {
     let cur = sh.index.load(Ordering::SeqCst);
     let base = sh.pf_base.load(Ordering::SeqCst);
+    let mut q = sh.prefetch.lock().ok()?;
     if base != cur {
-        let dropped = sh
-            .prefetch
-            .lock()
-            .map(|mut q| {
-                let n = q.len();
-                q.clear();
-                n
-            })
-            .unwrap_or(0);
-        if dropped > 0 {
-            log_line(&format!("pf stale cur={cur} base={base} drop={dropped} -> relay"));
+        let has_next = q.iter().any(|p| p.index == cur + 1);
+        let front_is_cur = q.front().map(|p| p.index) == Some(cur);
+        if !has_next && !front_is_cur {
+            let dropped = q.len();
+            q.clear();
+            if dropped > 0 {
+                log_line(&format!("pf stale cur={cur} base={base} drop={dropped} -> relay"));
+            }
+            return None;
         }
-        return None;
+        if has_next {
+            let before = q.len();
+            q.retain(|p| p.index > cur);
+            let removed = before - q.len();
+            if removed > 0 {
+                log_line(&format!(
+                    "pf skip cur={cur} base={base} removed={removed} keep={}",
+                    q.len()
+                ));
+            }
+            sh.pf_base.store(cur, Ordering::SeqCst);
+        }
     }
-    let item = sh.prefetch.lock().ok().and_then(|mut q| q.pop_front());
+    let item = q.pop_front();
     if let Some(n) = &item {
         /* 吃掉一项之后，这张表的「起点」就跟着往前挪一首 */
         sh.pf_base.store(n.index, Ordering::SeqCst);
@@ -2526,6 +2542,13 @@ fn spawn_ahead(sh: &Arc<Shared>, tx: &Sender<Cmd>) {
          * 现在失败就等 30 秒重试（表被前台补上 / 换歌 / 停播即退出），
          * 并把每轮失败**报出来**——「表为什么一直空」以前完全没法取证。
          */
+        /*
+         * 试听片段**换源还有救**（2026-11-30 实锤：ahead 对「红尘误此生」只拿到
+         * 11s 试听就放弃，同一首用户手动点的时候前台拿到了 235s 整曲——各脚本
+         * 返回的源不一样，第一个源是试听不代表源全是）。连着 3 个源都只给试听
+         * 才认命：这是这首歌在这批脚本里的固有待遇，重试也不会变。
+         */
+        let mut trial_skips = 0u32;
         for attempt in 0..8u32 {
             std::thread::sleep(Duration::from_millis(if attempt == 0 { 6_000 } else { 30_000 }));
             {
@@ -2568,13 +2591,22 @@ fn spawn_ahead(sh: &Arc<Shared>, tx: &Sender<Cmd>) {
              */
             let dur = match crate::net::probe_audio(&url) {
                 Ok(p) if p.got >= 8 * 1024 => {
-                    /* 试听片段不进预告表（后台曲终直接接它、没人再校正） */
+                    /* 试听片段不进预告表（后台曲终直接接它、没人再校正）；
+                     * 但别立刻躺平——换一轮源还有救，见 trial_skips 注释 */
                     if is_trial_clip(p.duration, item.duration) {
+                        trial_skips += 1;
+                        if trial_skips >= 3 {
+                            log_line(&format!(
+                                "ahead 试听片段不进表 idx={} \"{}\" ({:.0}s/{:.0}s) 连{}个源都是试听，放弃",
+                                item.index, item.title, p.duration, item.duration, trial_skips
+                            ));
+                            return;
+                        }
                         log_line(&format!(
-                            "ahead 试听片段不进表 idx={} \"{}\" ({:.0}s/{:.0}s)",
-                            item.index, item.title, p.duration, item.duration
+                            "ahead 试听片段 idx={} \"{}\" ({:.0}s/{:.0}s) 换源重试({}/{})",
+                            item.index, item.title, p.duration, item.duration, trial_skips, 3
                         ));
-                        return;
+                        continue;
                     }
                     if p.duration > 0.0 { p.duration } else { item.duration }
                 }
@@ -2897,6 +2929,21 @@ mod tests {
         assert!(take_next_prefetch(&sh).is_none());
         /* 整表已作废，交给 relay */
         assert_eq!(sh.prefetch.lock().unwrap().len(), 0);
+    }
+
+    /// **起点落后但表还有效**（2026-11-30 app.log 实锤：`cur=16 base=15
+    /// 表=[16,17,18]`——JS 刚睡醒补的表，下标还没对齐）。旧逻辑整表作废，
+    /// 三条直链白扔、曲终去撞 relay；新逻辑摘掉过期队头接着吃 17。
+    #[test]
+    fn prefetch_kept_when_base_lags_behind() {
+        let sh = Shared::default();
+        sh.index.store(16, Ordering::SeqCst);
+        seed(&sh, vec![pf(16), pf(17), pf(18)], 15);
+        assert_eq!(take_next_prefetch(&sh).map(|i| i.index), Some(17));
+        /* 16 被摘掉，17 之后照常续 */
+        assert_eq!(sh.prefetch.lock().unwrap().len(), 1);
+        sh.index.store(17, Ordering::SeqCst);
+        assert_eq!(take_next_prefetch(&sh).map(|i| i.index), Some(18));
     }
 
     /// 单曲循环：表里每一项都是当前这首，起点一路跟着。
