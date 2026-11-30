@@ -1311,6 +1311,10 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
    * 打开抽屉就定位到当前曲目。
    * 队列经常几百首，打开后停在第 1 首等于每次都让用户自己找「现在放到哪了」。
    * 抽屉刚 open 时容器高度还在过渡（clientHeight 可能还是 0），所以等一帧再滚。
+   *
+   * 只在**打开的那一刻**定位一次，不跟 `cur?.id`（2026-11-30 用户反馈：
+   * 点播放列表里的歌，列表会自己滚动把点击的那首拽到屏幕中心——他只是想
+   * 换个高亮，浏览位置不该被打断）。切歌后列表保持原地。
    */
   useEffect(() => {
     if (!open) return
@@ -1324,7 +1328,7 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
     jump()
     const raf = requestAnimationFrame(jump)
     return () => cancelAnimationFrame(raf)
-  }, [open, cur?.id])
+  }, [open])
 
   return (
     <>
