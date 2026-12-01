@@ -320,11 +320,22 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    * 把对齐永久挡死（iOS 后台接歌全靠它）。
    */
   const pendingIndex = useRef<number | null>(null)
-  /** 挡箭牌立起的时间（见 `pendingIndex`） */
+  /** 挡箭牌立起的时间（见 `pendingIndex`）。**墙钟**：挂起期间照走，识别冻结残值全靠它 */
   const pendingAt = useRef(0)
+  /**
+   * 本轮加载起点的墙钟（Date.now()）。
+   *
+   * `loadAt`（performance.now）跨 iOS 挂起走不走没有保证；判断「冻结残值」必须用
+   * 墙钟——挂起的十几分钟照样计入。取链整轮 ≤11s（online.ts 预算封顶），墙钟超
+   * 20s 还挂着的 loadingRef / pendingIndex 一律是冻结前留下的残值。
+   * 2026-12-01 两起事故同根：锁屏时点歌、确认帧没到 JS 就冻住，醒来残值还在——
+   * next 拿旧下标算（98 错跳回 89）、对齐被永久挡死（卡片与声音分家 24 秒）。
+   */
+  const loadAtWall = useRef(0)
   const startLoading = useCallback((immediate = false) => {
     loadingRef.current = true
     loadAt.current = performance.now()
+    loadAtWall.current = Date.now()
     window.clearTimeout(loadingTimer.current)
     /*
      * 本地文件几十毫秒就出声，220ms 后再亮转圈（闪一下反而像卡了）。
@@ -662,7 +673,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     loadIndex.current = index
     /* 点名：这一首没被原生认账之前，谁都不许把下标对齐回旧歌（见 pendingIndex） */
     pendingIndex.current = index
-    pendingAt.current = performance.now()
+    pendingAt.current = Date.now()
     startLoading(online)
     /*
      * **换歌立刻把进度条拉回起点。**
@@ -966,6 +977,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             window.clearTimeout(skipTimer.current)
             skipTimer.current = window.setTimeout(() => {
               skipTimer.current = 0
+              /*
+               * 迟到的失败不再往下推：3 秒里当前这首已经被对齐/换走了
+               * （冻结残值的 resolve 醒来才报错，而对齐已经把下标拽回正在响
+               * 的那首）——这时候从失败下标算「下一首」会跳过正在听的歌的
+               * 天然接续。响着的那首到点会自己接下一首（预告表/relay 现取）。
+               */
+              if (queueRef.current.index !== index) {
+                void bridge.trace(`skipfail 撤：残值失败 idx=${index}，当前已在 ${queueRef.current.index}`)
+                return
+              }
               void bridge.trace(`skipfail ep=${ep} idx=${index} pull=${pullFail.current}`)
               skipToNext.current?.(index)
             }, 3000)
@@ -1620,6 +1641,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       const live = lastKnownPlayerState() as { index?: number; playing?: boolean } | null
       if (live && live.playing === true && live.index === queueState.index) return
       /*
+       * 上一轮加载还在飞 / 用户点名还没被原生认账时，别再叠一枚 why=queue。
+       *
+       * 2026-12-01：原生对齐（112）与用户 next（113）同拍竞速——对齐先改了
+       * state，next 的 commit 紧跟着又改一次，两次渲染各触发本 effect 一回，
+       * 发出「重载正在播的 112」和「跟 next 那枚抢跑的 113」两枚重复加载，
+       * 卡片和声音就此分家（用户报的「歌名大天蓬、音频一路向北」）。
+       * 加载中不补刀：真需要换的，等这轮落地后队列再变时自然会有下一次。
+       */
+      if (loadingRef.current || pendingIndex.current != null) return
+      /*
        * 队列被编辑（删歌、拖排序）导致「当前曲」换了一首时，**别替用户按播放**。
        * 他要是正暂停着，就静默把这一首准备好；`autoCancel` 此刻正是「用户在暂停」
        * 的真值（按播放时会被清掉）。
@@ -2062,7 +2093,17 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      * 下标即使是对的，用户点歌成功后 `play_url` 会清掉 auto/relayed 并给出真值；
      * 万一这轮加载失败，失败分支会自己处理，不需要这里的对齐来兜。
      */
-    if (loadingRef.current) return
+    if (loadingRef.current) {
+      /*
+       * 冻结残值放行：挂起前点歌、确认帧没到就锁屏，醒来 loadingRef 还挂着，
+       * 对齐被永久挡死——「歌名和声音分家」就是这条造成的（2026-12-01：
+       * next 后取链冻在网络里 16 分钟，醒来卡片大天蓬、声音还是一路向北的尾巴）。
+       * 取链整轮 ≤11s，墙钟 20s 还在加载的一定是残值，stopLoading 收掉；
+       * 真还在飞的（<20s）照旧挡——那正是用户刚点名、原生没认账的窗口。
+       */
+      if (Date.now() - loadAtWall.current <= 20_000) return
+      stopLoading()
+    }
     /*
      * 用户点的那一首还在路上（见 `pendingIndex`）。
      *
@@ -2071,7 +2112,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      * 它自己跳回来」就是这么来的。等原生真的报出那个下标（事件回流里撤牌）再说。
      */
     if (pendingIndex.current != null) {
-      if (performance.now() - pendingAt.current < 20000) return
+      /* 墙钟（Date.now）：挂起期间照走。performance.now 冻结期间可能停在原地，
+         36 分钟挂起醒来它像刚立牌一样——2026-12-01「next 错跳回 89」的帮凶 */
+      if (Date.now() - pendingAt.current < 20000) return
       /* 迟迟没兑现（取链失败 / 原生没认）：作废，别把对齐永久挡死 */
       pendingIndex.current = null
     }
@@ -2877,6 +2920,21 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    * 正在取链（`pendingIndex`）时不问：那正是用户刚点名、原生还没认账的窗口。
    */
   const adoptNativeIndex = useCallback(async () => {
+    /*
+     * 冻结残值先清：挂起前点歌、确认帧没到就锁屏（可能一挂几十分钟），醒来
+     * 第一次按键（next/prev）先到这里——pendingIndex/loadingRef 还挂着冻结前
+     * 那首的旧账，直接 return 的话这次对账就被**静默跳过**，接着拿 JS 旧下标
+     * 算「下一首」＝错跳回听过的歌（2026-12-01 实锤：JS 停在 88、原生在 98，
+     * next 加载了 89「童话」）。取链 ≤11s，墙钟 20s 以上的都是残值；
+     * 20s 内的照旧挡（真在飞的那一轮）。
+     */
+    if (pendingIndex.current != null && Date.now() - pendingAt.current > 20_000) {
+      pendingIndex.current = null
+    }
+    if (loadingRef.current) {
+      if (Date.now() - loadAtWall.current <= 20_000) return
+      stopLoading()
+    }
     if (loadingRef.current || pendingIndex.current != null) return
     /* 问原生这一下要等一轮 IPC：回来时**下标已经被别的动作改掉**就不能再采纳它，
        否则连点两下「下一首」会被第一次问到的旧下标拽回去 */
