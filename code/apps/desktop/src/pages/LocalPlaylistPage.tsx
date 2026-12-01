@@ -17,6 +17,7 @@ import { ContextMenu, type MenuItem } from '../components/ContextMenu'
 import { AddToPlaylistDialog } from '../components/AddToPlaylistDialog'
 import { toast } from '../lib/toast'
 import { queueToast } from '../lib/queueToast'
+import { addFavs } from '../lib/favTracks'
 import { confirm } from '../lib/confirm'
 import { consumeLongPress, longPressProps } from '../lib/longPress'
 import { isCoarsePointer } from '../lib/shellMode'
@@ -54,6 +55,8 @@ export function LocalPlaylistPage({ id, onBack, onOpenDetail }: Props) {
    */
   const [headMenu, setHeadMenu] = useState<{ x: number; y: number } | null>(null)
   const [addTo, setAddTo] = useState<string[] | null>(null)
+  /** 加入歌单弹窗的迁移模式：true = 目标收好后把这几首从本歌单移除 */
+  const [moveMode, setMoveMode] = useState(false)
 
   /*
    * iOS 滚动诊断（1.0.1.iosfix1 临时埋点，修好就撤）。
@@ -181,6 +184,23 @@ export function LocalPlaylistPage({ id, onBack, onOpenDetail }: Props) {
     // 已在多选状态时，单击改成「只选这一首」，避免误触直接切歌
     if (sel.size > 0) { setSel(new Set([t.id])); anchor.current = i; return }
     p.playList(tracks, i)
+  }
+
+  /*
+   * 批量收藏 / 迁移（用户 2026-12-01）：
+   *   · 「收藏」= 收进「我喜欢的音乐」——批量多选以前到不了那里（favTracks 不在
+   *     `pl.lists` 里，加入歌单弹窗选不到它）；
+   *   · 「迁移到歌单」= 目标收好后自动从本歌单移除，整理歌单不再要「加入 + 移除」两步。
+   * 复制信息从批量条撤掉（用户原话「批量选的时候复制歌曲信息那个就不要了」），
+   * 单曲右键菜单里那份保留。
+   */
+  const favSel = () => {
+    const n = selTracks.length
+    if (!n) return
+    void addFavs(selTracks).then(k => {
+      toast(k ? `已收藏 ${k} 首到「我喜欢的音乐」` : '这些歌都已经收藏过了', { ok: k > 0 })
+      if (k) clearSel()
+    })
   }
 
   const removeSel = async () => {
@@ -358,14 +378,14 @@ export function LocalPlaylistPage({ id, onBack, onOpenDetail }: Props) {
             <button className="bb-btn" onClick={() => { queueToast(selTracks, p.queueState.queue, 'end'); p.addManyToQueue(selTracks, 'end') }}>
               <IconPlus width={12} height={12} /> 加入播放列表
             </button>
-            <button className="bb-btn" onClick={() => setAddTo(selTracks.map(t => t.id))}>
+            <button className="bb-btn" onClick={() => { setMoveMode(false); setAddTo(selTracks.map(t => t.id)) }}>
               <IconMusicNote width={12} height={12} /> 加入其它歌单
             </button>
-            <button className="bb-btn" onClick={() => {
-              void navigator.clipboard?.writeText(selTracks.map(t => `${t.title} - ${t.artist}`).join('\n'))
-              toast(`已复制 ${selTracks.length} 首的歌名`)
-            }}>
-              <IconLyric width={12} height={12} /> 复制信息
+            <button className="bb-btn" onClick={() => { setMoveMode(true); setAddTo(selTracks.map(t => t.id)) }}>
+              <IconMusicNote width={12} height={12} /> 迁移到歌单
+            </button>
+            <button className="bb-btn" onClick={favSel}>
+              <IconPlus width={12} height={12} /> 收藏
             </button>
             <button className="bb-btn danger" onClick={removeSel}>
               <IconTrash width={12} height={12} /> 从歌单移除
@@ -571,7 +591,10 @@ export function LocalPlaylistPage({ id, onBack, onOpenDetail }: Props) {
       <AddToPlaylistDialog
         open={!!addTo}
         trackIds={addTo ?? []}
-        onClose={() => setAddTo(null)}
+        /* 迁移模式把整批曲目带上：弹窗里「收藏到我喜欢」要拿元数据建记录 */
+        tracks={addTo ? tracks.filter(t => addTo.includes(t.id)) : undefined}
+        moveFrom={moveMode && list ? { id: list.id, name: list.name } : undefined}
+        onClose={() => { setAddTo(null); setMoveMode(false) }}
         onDone={text => toast(text, { ok: true })}
       />
     </div>

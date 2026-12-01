@@ -91,6 +91,29 @@ export async function isFav(id: string): Promise<boolean> {
 }
 
 /**
+ * 批量加入收藏（「我喜欢的音乐」）。
+ *
+ * 只**新增**、不取消：批量多选的语义是「这批歌都收了」，已经收过的静默跳过
+ * （提示里报实收数目，用户不会以为点了反而把已有的顶掉了）。
+ * 单曲的切换语义仍走 `toggleFav`。
+ */
+export async function addFavs(tracks: LocalTrack[]): Promise<number> {
+  if (!tracks.length) return 0
+  const cur = [...(await load())]
+  const have = new Set(cur.map(x => x.id))
+  const now = Date.now()
+  let n = 0
+  for (const t of tracks) {
+    if (have.has(t.id)) continue
+    have.add(t.id)
+    cur.push({ ...favRecOf(t), at: now + n })
+    n++
+  }
+  if (n) publish(cur)
+  return n
+}
+
+/**
  * LocalTrack → 收藏记录。
  *
  * 在线曲目的 id 形如 `online:wy:123456`，把来源抠出来存着：

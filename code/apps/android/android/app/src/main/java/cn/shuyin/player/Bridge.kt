@@ -711,7 +711,39 @@ class Bridge(private val web: WebView) {
         "list_source_scripts" -> Sources.list()
         "import_source_text" -> Sources.importText(a.optString("name"), a.optString("code"))
         "import_source_url" -> Sources.importUrl(a.optString("url"), a.optString("name"))
-        "import_source_files" -> throw IllegalStateException("安卓端请用「粘贴脚本」或「从链接导入」")
+        /*
+         * 选择脚本文件（可多选在安卓 SAF 里没有，一次一个）：拉起系统文件选择器，
+         * 读出文本（content:// 与普通路径都认，见 readAnyBytes）后走 importText 落清单。
+         * 以前这里直接抛「请用粘贴脚本或从链接导入」——设置页那颗「选择脚本文件」
+         * 按下去只弹一行错误，文件选择器根本不出现（用户 2026-12-01）。
+         */
+        "import_source_files" -> {
+            val latch = java.util.concurrent.CountDownLatch(1)
+            val picked = arrayOfNulls<String>(2)  // [uri, name]
+            web.post {
+                (web.context as? MainActivity)?.pickSourceFile { uri, name ->
+                    picked[0] = uri
+                    picked[1] = name
+                    latch.countDown()
+                } ?: latch.countDown()
+            }
+            latch.await(15, java.util.concurrent.TimeUnit.SECONDS)
+            val uri = picked[0]
+            if (uri == null) {
+                /* 用户取消：回空数组，前端 `if (!names.length) return` 静默收场 */
+                org.json.JSONArray()
+            } else {
+                val bytes = readAnyBytes(uri)
+                if (bytes.size > 8 * 1024 * 1024) throw IllegalStateException("文件超过 8MB，不像音源脚本")
+                /* 名字去掉扩展名（和「其他应用打开」那条 importFile 的命名一致）；
+                   编码兜底也照抄：UTF-8 解出来带替换符就当 GB18030（老脚本常见） */
+                val rawName = (picked[1] ?: "source.js").substringBeforeLast('.')
+                val utf8 = String(bytes, Charsets.UTF_8)
+                val code = if (utf8.contains('\uFFFD')) String(bytes, charset("GB18030")) else utf8
+                val real = Sources.importText(rawName, code)
+                org.json.JSONArray().put(real)
+            }
+        }
         "delete_source_script" -> { Sources.delete(a.optString("path")); null }
 
         /* ---- 下载 ----

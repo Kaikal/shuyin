@@ -120,6 +120,24 @@
                 <data android:mimeType="audio/mpegurl" />
                 <data android:mimeType="application/vnd.apple.mpegurl" />
             </intent-filter>
+            <!--
+              `.lxmc` 本质是 gzip 压缩的 JSON——不少文件管理器（小米/华为自带）
+              按真实文件头把它上报成 gzip / zip 而不是未知类型；txt/csv 导出的歌单
+              是 text/*。不认这几条，这些 ROM 上「用其他应用打开」列表里没有疏音
+              （用户 2026-12-01：安卓端打开洛雪文件导入歌单用不了）。误触由
+              前端的按扩展名分流 + 音源导入确认框兜住。
+            -->
+            <intent-filter android:label="@string/app_name">
+                <action android:name="android.intent.action.VIEW" />
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/gzip" />
+                <data android:mimeType="application/x-gzip" />
+                <data android:mimeType="application/zip" />
+                <data android:mimeType="application/x-zip-compressed" />
+                <data android:mimeType="text/plain" />
+                <data android:mimeType="text/csv" />
+            </intent-filter>
         </activity>
 
         <!--

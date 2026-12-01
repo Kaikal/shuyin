@@ -12,6 +12,7 @@ import { bridge, type ScanProgressPayload } from '../lib/bridge'
 import { KEYS, settings } from '../lib/settings'
 import { toast } from '../lib/toast'
 import { queueToast } from '../lib/queueToast'
+import { addFavs } from '../lib/favTracks'
 import { consumeLongPress, longPressProps } from '../lib/longPress'
 import { isCoarsePointer, useShell } from '../lib/shellMode'
 import { confirm } from '../lib/confirm'
@@ -195,9 +196,17 @@ export function LibraryPage({
 
   /* ---------- 批量操作 ---------- */
 
-  const copySelected = () => {
-    const text = selectedTracks.map(t => `${t.title} - ${t.artist}`).join('\n')
-    void navigator.clipboard?.writeText(text)
+  /* 批量收藏（用户 2026-12-01）：多选的歌一键收进「我喜欢的音乐」。
+   * 收藏列表不在 `pl.lists` 里，以前批量条根本给不出这个落点。
+   * 「复制信息」从批量条撤掉了（用户原话「批量选的时候复制歌曲信息那个就不要了」），
+   * 单曲右键/长按菜单里那份保留。 */
+  const favSelected = () => {
+    const n = selectedTracks.length
+    if (!n) return
+    void addFavs(selectedTracks).then(k => {
+      toast(k ? `已收藏 ${k} 首到「我喜欢的音乐」` : '这些歌都已经收藏过了', { ok: k > 0 })
+      if (k) clearSel()
+    })
   }
 
   const removeSelected = async () => {
@@ -353,8 +362,8 @@ export function LibraryPage({
             <button className="bb-btn" onClick={() => setAddTo(selectedTracks.map(t => t.id))}>
               <IconMusicNote width={12} height={12} /> 加入歌单
             </button>
-            <button className="bb-btn phone-hide" onClick={copySelected}>
-              <IconLyric width={12} height={12} /> 复制信息
+            <button className="bb-btn" onClick={favSelected}>
+              <IconPlus width={12} height={12} /> 收藏
             </button>
             <button className="bb-btn danger" onClick={() => void removeSelected()}>
               <IconTrash width={12} height={12} /> 从曲库移除
@@ -473,6 +482,7 @@ export function LibraryPage({
       <AddToPlaylistDialog
         open={!!addTo}
         trackIds={addTo ?? []}
+        tracks={addTo ? selectedTracks.filter(t => addTo.includes(t.id)) : undefined}
         onClose={() => setAddTo(null)}
         onDone={text => toast(text, { ok: true })}
       />

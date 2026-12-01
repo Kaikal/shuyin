@@ -126,6 +126,12 @@ class MainActivity : Activity() {
     /** SAF 选文件的等待者：pick_playlist_file 是同步命令模型，安卓的选文件是异步回调，中间靠这个搭桥 */
     private var pickResolve: ((String?) -> Unit)? = null
 
+    /**
+     * SAF 选**音源脚本**的等待者（`import_source_files`，设置 → 音源 → 选择脚本文件）。
+     * 回调两个参数：`content://` URI 与原始文件名（音源清单要拿它当名字）。
+     */
+    private var srcResolve: ((String?, String?) -> Unit)? = null
+
     /** 下载目录选择器的等待者（`ACTION_OPEN_DOCUMENT_TREE`） */
     private var dirResolve: ((String?) -> Unit)? = null
 
@@ -312,6 +318,33 @@ class MainActivity : Activity() {
         } catch (e: Exception) {
             pickResolve = null
             cb(null)
+        }
+    }
+
+    /**
+     * 打开系统文件选择器（音源脚本导入）。
+     *
+     * 为什么不能复用桌面那条 `import_source_files`：Tauri 的对话框插件在安卓壳里
+     * 根本没接（Bridge 收到这条命令以前直接抛「请用粘贴脚本」——用户看到的是
+     * 「按钮打不开」）。现在走和歌单导入同一套 SAF：`ACTION_OPEN_DOCUMENT`，
+     * MIME 放宽（js 常被各 ROM 报成 text 系、octet-stream、甚至 application/zip），
+     * 结果在 onActivityResult(4104) 里交给 `srcResolve`。
+     */
+    fun pickSourceFile(cb: (String?, String?) -> Unit) {
+        srcResolve = cb
+        val intent = android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(android.content.Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(android.content.Intent.EXTRA_MIME_TYPES, arrayOf(
+                "application/javascript", "text/javascript", "application/x-javascript",
+                "text/plain", "application/octet-stream", "*/*",
+            ))
+        }
+        try {
+            startActivityForResult(intent, 4104)
+        } catch (e: Exception) {
+            srcResolve = null
+            cb(null, null)
         }
     }
 
@@ -540,6 +573,29 @@ class MainActivity : Activity() {
             val cb = dirResolve
             dirResolve = null
             cb?.invoke(uri?.toString())
+            return
+        }
+        if (requestCode == 4104) {
+            val cb = srcResolve
+            srcResolve = null
+            if (cb == null) return
+            if (resultCode != RESULT_OK || data?.data == null) {
+                cb(null, null)
+                return
+            }
+            val uri = data.data!!
+            /* 文件名从 DocumentsProvider 查 DISPLAY_NAME：音源清单用它当名字，
+               拿不到就退回 lastPathSegment（和 stageIncoming 同一套兜底） */
+            var name = ""
+            try {
+                contentResolver.query(
+                    uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null,
+                )?.use { c -> if (c.moveToFirst() && !c.isNull(0)) name = c.getString(0) ?: "" }
+            } catch (_: Exception) { /* 查不到名字不影响导入 */ }
+            if (name.isBlank()) {
+                name = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "source.js"
+            }
+            cb(uri.toString(), name)
             return
         }
         if (requestCode != 4101) return

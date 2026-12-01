@@ -18,8 +18,9 @@ import { useFavs, favTracksOf } from '../lib/favTracks'
 import { longPressProps } from '../lib/longPress'
 import { toast } from '../lib/toast'
 import { queueToast } from '../lib/queueToast'
+import { AddToPlaylistDialog } from '../components/AddToPlaylistDialog'
 import {
-  IconCheck, IconClose, IconNext, IconPlay, IconPlus, IconTrash,
+  IconCheck, IconClose, IconMusicNote, IconNext, IconPlay, IconPlus, IconTrash,
 } from '../components/icons'
 
 interface Props {
@@ -31,6 +32,8 @@ export function FavPage({ onBack }: Props) {
   const favs = useFavs()
   /** 多选：长按一行进入，和歌单详情是同一套手感 */
   const [sel, setSel] = useState<Set<string>>(() => new Set())
+  /** 批量加入本地歌单（反向：收藏的歌也能整理进歌单） */
+  const [addTo, setAddTo] = useState<LocalTrack[] | null>(null)
 
   /* 收藏记录 → 可播放的曲目（本地优先用曲库那份，在线用记录重建；最新收藏在最前） */
   const tracks = useMemo<LocalTrack[]>(() => favTracksOf(favs.list, p.library), [favs.list, p.library])
@@ -91,6 +94,9 @@ export function FavPage({ onBack }: Props) {
             </button>
             <button className="bb-btn" onClick={() => { queueToast(selTracks, p.queueState.queue, 'end'); p.addManyToQueue(selTracks, 'end') }}>
               <IconPlus width={12} height={12} /> 加入播放列表
+            </button>
+            <button className="bb-btn" onClick={() => setAddTo(selTracks)}>
+              <IconMusicNote width={12} height={12} /> 加入歌单
             </button>
             <button className="bb-btn" onClick={removeSel}>
               <IconTrash width={12} height={12} /> 取消收藏
@@ -163,6 +169,14 @@ export function FavPage({ onBack }: Props) {
           })}
         </div>
       )}
+
+      <AddToPlaylistDialog
+        open={!!addTo}
+        trackIds={addTo?.map(t => t.id) ?? []}
+        tracks={addTo ?? undefined}
+        onClose={() => setAddTo(null)}
+        onDone={text => toast(text, { ok: true })}
+      />
     </div>
   )
 }
