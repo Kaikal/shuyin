@@ -1323,7 +1323,20 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
     const jump = () => {
       const row = el.querySelector<HTMLElement>('.q-row.current')
       if (!row) return
-      el.scrollTop = Math.max(0, row.offsetTop - el.clientHeight / 2 + row.offsetHeight / 2)
+      let top = row.offsetTop - el.clientHeight / 2 + row.offsetHeight / 2
+      /*
+       * 手机端把 scrollTop 对齐到整行边界，替代已移除的 scroll-snap。
+       *
+       * 吸附（scroll-snap-type: y proximity）以前负责「最上面那行封面不被切一半」，
+       * 但它在 iOS WKWebView 上会把快速滑动截断——手指一甩只走几首就停
+       * （用户 2026-12-02：滑动不丝滑）。对齐放在这次定位里做，效果相同、
+       * 滚动过程却完全交给系统惯性。行高从 DOM 量，横屏 58 / 竖屏 76 都对。
+       */
+      if (phone) {
+        const h = row.offsetHeight || 76
+        top = Math.round(top / h) * h
+      }
+      el.scrollTop = Math.max(0, top)
     }
     jump()
     const raf = requestAnimationFrame(jump)

@@ -15,7 +15,7 @@ import { useMemo, useState } from 'react'
 import { fmtTime, type LocalTrack } from '@shuyin/core'
 import { usePlayer } from '../lib/PlayerProvider'
 import { useFavs, favTracksOf } from '../lib/favTracks'
-import { longPressProps } from '../lib/longPress'
+import { consumeLongPress, longPressProps } from '../lib/longPress'
 import { toast } from '../lib/toast'
 import { queueToast } from '../lib/queueToast'
 import { AddToPlaylistDialog } from '../components/AddToPlaylistDialog'
@@ -124,8 +124,13 @@ export function FavPage({ onBack }: Props) {
                 key={t.id}
                 className={'sr-row' + (live ? ' live' : '') + (on ? ' selected' : '')}
                 title="点击播放 · 长按多选"
-                onClick={() => { if (sel.size > 0) { toggleOne(t.id); return } p.playOne(t) }}
-                {...longPressProps(() => { if (!on) setSel(new Set([t.id])) })}
+                onClick={() => {
+                  /* 长按进多选后浏览器会补一个 click——不吞掉的话刚勾上的这首立刻被取消 */
+                  if (consumeLongPress()) return
+                  if (sel.size > 0) { toggleOne(t.id); return }
+                  p.playOne(t)
+                }}
+                {...longPressProps(() => { if (!on) toggleOne(t.id) })}
               >
                 <button
                   className={'cbx sr-cbx' + (on ? ' on' : '')}

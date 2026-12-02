@@ -711,6 +711,9 @@ class Bridge(private val web: WebView) {
         "list_source_scripts" -> Sources.list()
         "import_source_text" -> Sources.importText(a.optString("name"), a.optString("code"))
         "import_source_url" -> Sources.importUrl(a.optString("url"), a.optString("name"))
+        /* GitHub / Gitee 仓库目录：先列（预览），确认后再批量导入 */
+        "source_repo_list" -> Sources.listRepo(a.optString("url"))
+        "source_repo_import" -> Sources.importRepo(a.optString("url"))
         /*
          * 选择脚本文件（可多选在安卓 SAF 里没有，一次一个）：拉起系统文件选择器，
          * 读出文本（content:// 与普通路径都认，见 readAnyBytes）后走 importText 落清单。

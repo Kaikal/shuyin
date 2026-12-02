@@ -11,11 +11,14 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.1.batch1";
+pub const BUILD_TAG: &str = "1.0.1.batch2";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
 pub mod ios_openurl;
+/// iOS 平台账号登录（Swift WKWebView 登录页 ↔ Rust dlsym 桥）
+#[cfg(target_os = "ios")]
+pub mod ios_platform_login;
 pub mod ios_media;
 pub mod lyrics_pip;
 pub mod island;
@@ -1875,6 +1878,233 @@ async fn import_source_url(app: AppHandle, url: String, name: Option<String>) ->
     write_script(&sources_dir(&app), name.as_deref().unwrap_or(&fallback), &code)
 }
 
+/* ---- 从 GitHub / Gitee 仓库目录批量导入音源 ---- */
+
+/// 目录里筛出来的一个脚本。给前端预览，也是真正下载的入口。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceRepoItem {
+    name: String,
+    url: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceRepoListing {
+    /// github / gitee，前端显示用
+    host: String,
+    /// owner/repo，前端显示用
+    repo: String,
+    items: Vec<SourceRepoItem>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceRepoImportResult {
+    names: Vec<String>,
+    errors: Vec<String>,
+}
+
+/// 分支名里的非安全字符做百分号编码，避免带中文/空格的分支把 API 打挂。
+fn repo_query_escape(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// 把用户给的仓库网页链接 / contents API 链接换成统一的 contents API 地址。
+/// 返回 (平台, owner/repo, API 地址)。只支持 GitHub / Gitee，其它域名一律拒绝。
+fn repo_api_url(raw: &str) -> Result<(String, String, String), String> {
+    let s = raw.trim();
+    let (scheme, rest) = s.split_once("://")
+        .ok_or_else(|| "请输入 http(s) 开头的仓库链接".to_string())?;
+    if scheme != "http" && scheme != "https" {
+        return Err("请输入 http(s) 开头的仓库链接".to_string());
+    }
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let (path_all, query) = match rest.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (rest, ""),
+    };
+    let (host, path) = path_all.split_once('/')
+        .ok_or_else(|| "链接里没有仓库路径".to_string())?;
+    let seg: Vec<&str> = path.split('/').filter(|x| !x.is_empty()).collect();
+    let with_query = |api: String, q: &str| -> String {
+        if q.is_empty() { api } else { format!("{api}?{q}") }
+    };
+    match host.to_ascii_lowercase().as_str() {
+        "github.com" | "www.github.com" => {
+            if seg.len() < 2 {
+                return Err("请给出 GitHub 仓库链接，例如 https://github.com/用户名/仓库名".to_string());
+            }
+            let (owner, repo) = (seg[0], seg[1]);
+            let mut rf: Option<&str> = None;
+            let mut sub: &[&str] = &[];
+            if seg.len() > 2 {
+                if matches!(seg[2], "tree" | "blob") {
+                    if seg.len() > 3 { rf = Some(seg[3]); sub = &seg[4..] }
+                } else {
+                    sub = &seg[2..]
+                }
+            }
+            let api = format!(
+                "https://api.github.com/repos/{owner}/{repo}/contents/{}",
+                sub.join("/")
+            );
+            let api = if let Some(r) = rf {
+                let q = if query.is_empty() { repo_query_escape(r) } else { query.to_string() };
+                format!("{api}?ref={q}")
+            } else {
+                with_query(api, query)
+            };
+            Ok(("github".into(), format!("{owner}/{repo}"), api))
+        }
+        "api.github.com" => {
+            if seg.len() < 4 || seg[0] != "repos" || seg[3] != "contents" {
+                return Err("这不像 GitHub contents API 链接".to_string());
+            }
+            let (owner, repo) = (seg[1], seg[2]);
+            let api = format!(
+                "https://api.github.com/repos/{owner}/{repo}/contents/{}",
+                seg[4..].join("/")
+            );
+            Ok(("github".into(), format!("{owner}/{repo}"), with_query(api, query)))
+        }
+        "gitee.com" | "www.gitee.com" => {
+            if seg.first() == Some(&"api") && seg.get(1) == Some(&"v5") {
+                if seg.len() < 6 || seg[2] != "repos" || seg[5] != "contents" {
+                    return Err("这不像 Gitee contents API 链接".to_string());
+                }
+                let (owner, repo) = (seg[3], seg[4]);
+                let api = format!(
+                    "https://gitee.com/api/v5/repos/{owner}/{repo}/contents/{}",
+                    seg[6..].join("/")
+                );
+                return Ok(("gitee".into(), format!("{owner}/{repo}"), with_query(api, query)));
+            }
+            if seg.len() < 2 {
+                return Err("请给出 Gitee 仓库链接，例如 https://gitee.com/用户名/仓库名".to_string());
+            }
+            let (owner, repo) = (seg[0], seg[1]);
+            let mut rf: Option<&str> = None;
+            let mut sub: &[&str] = &[];
+            if seg.len() > 2 {
+                if matches!(seg[2], "tree" | "blob") {
+                    if seg.len() > 3 { rf = Some(seg[3]); sub = &seg[4..] }
+                } else {
+                    sub = &seg[2..]
+                }
+            }
+            let api = format!(
+                "https://gitee.com/api/v5/repos/{owner}/{repo}/contents/{}",
+                sub.join("/")
+            );
+            let api = if let Some(r) = rf {
+                let q = if query.is_empty() { repo_query_escape(r) } else { query.to_string() };
+                format!("{api}?ref={q}")
+            } else {
+                with_query(api, query)
+            };
+            Ok(("gitee".into(), format!("{owner}/{repo}"), api))
+        }
+        _ => Err("目前只支持 GitHub / Gitee 仓库链接".to_string()),
+    }
+}
+
+/// 列目录：只收 .js 文件，最多 30 个。
+fn fetch_repo_items(api: &str, host: &str) -> Result<Vec<SourceRepoItem>, String> {
+    let mut headers = std::collections::HashMap::new();
+    headers.insert("User-Agent".to_string(), "shuyin/0.2".to_string());
+    headers.insert(
+        "Accept".to_string(),
+        if host == "github" { "application/vnd.github+json" } else { "application/json" }.to_string(),
+    );
+    let r = net::request("GET", api, &headers, None, None, false, 20_000)
+        .map_err(|e| format!("读取仓库目录失败：{e}"))?;
+    if !(200..300).contains(&r.status) {
+        return Err(format!(
+            "读取仓库目录失败：HTTP {}（仓库需要是公开的，链接也可能写错了）",
+            r.status
+        ));
+    }
+    let v: serde_json::Value = serde_json::from_str(&r.body)
+        .map_err(|e| format!("仓库目录返回的不是合法 JSON：{e}"))?;
+    let entries = v.as_array().ok_or_else(|| {
+        let msg = v.get("message").and_then(|x| x.as_str()).unwrap_or("未知错误");
+        format!("仓库目录读取失败：{msg}")
+    })?;
+    let mut out = Vec::new();
+    for e in entries {
+        if e.get("type").and_then(|x| x.as_str()) != Some("file") { continue }
+        let name = e.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        if !name.to_ascii_lowercase().ends_with(".js") { continue }
+        let url = e.get("download_url").and_then(|x| x.as_str())
+            .or_else(|| e.get("raw_link").and_then(|x| x.as_str()))
+            .unwrap_or("").trim().to_string();
+        if !url.starts_with("http://") && !url.starts_with("https://") { continue }
+        out.push(SourceRepoItem { name, url });
+        if out.len() >= 30 { break }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+async fn source_repo_list(url: String) -> Result<SourceRepoListing, String> {
+    let (host, repo, api) = repo_api_url(&url)?;
+    let fetch_host = host.clone();
+    let items = tauri::async_runtime::spawn_blocking(move || fetch_repo_items(&api, &fetch_host))
+        .await
+        .map_err(|e| format!("读取线程异常：{e}"))??;
+    Ok(SourceRepoListing { host, repo, items })
+}
+
+#[tauri::command]
+async fn source_repo_import(app: AppHandle, url: String) -> Result<SourceRepoImportResult, String> {
+    let (host, _repo, api) = repo_api_url(&url)?;
+    let dir = sources_dir(&app);
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<SourceRepoImportResult, String> {
+        let items = fetch_repo_items(&api, &host)?;
+        if items.is_empty() {
+            return Err("这个仓库目录里没有 .js 音源脚本".to_string());
+        }
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("User-Agent".to_string(), "shuyin/0.2".to_string());
+        let mut names = Vec::new();
+        let mut errors = Vec::new();
+        for it in items {
+            let code = match net::request("GET", &it.url, &headers, None, None, false, 20_000) {
+                Ok(r) if (200..300).contains(&r.status) => {
+                    if r.body.len() > 2 * 1024 * 1024 {
+                        errors.push(format!("{}：脚本超过 2MB", it.name));
+                        continue;
+                    }
+                    r.body
+                }
+                Ok(r) => { errors.push(format!("{}：HTTP {}", it.name, r.status)); continue }
+                Err(e) => { errors.push(format!("{}：{e}", it.name)); continue }
+            };
+            // write_script 自带洛雪脚本校验 + 同名覆盖；返回合成地址，这里只留名字给前端显示
+            match write_script(&dir, &it.name, &code) {
+                Ok(addr) => names.push(addr.rsplit('#').next().unwrap_or(&addr).to_string()),
+                Err(e) => errors.push(format!("{}：{e}", it.name)),
+            }
+        }
+        if names.is_empty() && !errors.is_empty() {
+            return Err(format!("全部导入失败：{}", errors.join("；")));
+        }
+        Ok(SourceRepoImportResult { names, errors })
+    })
+    .await
+    .map_err(|e| format!("导入线程异常：{e}"))??;
+    Ok(result)
+}
+
 /* ---- 「其他应用打开」送进来的文件 ---- */
 
 /// 文件名清洗：外部来源的名字可能带斜杠 / 引号，落盘前换成下划线。
@@ -3017,7 +3247,16 @@ fn desk_lock_exit(app: AppHandle) -> Result<(), String> {
 async fn platform_login(app: AppHandle, source: String) -> Result<(), String> {
     #[cfg(desktop)]
     return platform_login::open(&app, &source);
-    #[cfg(mobile)]
+    /*
+     * iOS：走 Swift 内嵌的官方登录页（WKWebView），和桌面同一条
+     * `platform://login` 事件回结果。命令立刻返回，不能挂在这里等人登录。
+     */
+    #[cfg(target_os = "ios")]
+    {
+        let _ = &app;
+        return ios_platform_login::open(&source);
+    }
+    #[cfg(all(mobile, not(target_os = "ios")))]
     {
         let _ = (app, source);
         Err("移动端暂不支持平台账号网页登录".to_string())
@@ -3540,6 +3779,10 @@ pub fn run() {
             /* iOS 媒体原生桥：系统卡状态对账 + 桌面歌词心跳（仅 iOS 有实际动作）。 */
             ios_media::init(app.handle());
 
+            /* iOS 平台账号登录桥：存 AppHandle + dlsym 点亮 Swift 的 @_cdecl 符号。 */
+            #[cfg(target_os = "ios")]
+            ios_platform_login::init(app.handle());
+
             /*
              * iOS 的系统媒体会话：音频会话 + 锁屏「正在播放」卡片 + 远控命令。
              *
@@ -4040,6 +4283,8 @@ pub fn run() {
             import_source_files,
             import_source_text,
             import_source_url,
+            source_repo_list,
+            source_repo_import,
             import_source_staged,
             take_open_file,
             delete_source_script,

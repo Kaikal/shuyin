@@ -484,6 +484,7 @@ export function App() {
       + ' .sr-card-wrap, .pl-card, .cm-row, .pb-left, .lib-chip, .plat-chip, .imm-act,'
       + ' .imm-tag, .imm-pagedot, .chip'
     let cur: HTMLElement | null = null
+    let startX = 0, startY = 0
     const clear = () => {
       if (!cur) return
       cur.classList.remove('press')
@@ -496,13 +497,38 @@ export function App() {
       cur = el
       el.classList.add('press')
     }
+    /*
+     * 滑动时不能留着按压高亮：手指按下会挂 .press，但 iOS WKWebView / 安卓
+     * WebView 在滚动手势接管后**常常不发 pointercancel**，只靠 pointerup 摘，
+     * 就会出现「滑列表时手指按住那一行一直亮着 / 变背景」——用户 2026-12-02
+     * 在 iPhone 上多次复现。touchmove 是滚动期间唯一还在持续发货的信号
+     * （见 lib/longPress.ts 的同一结论），位移超过 slop 就当滑动、立即摘掉。
+     * passive + capture，不拦浏览器滚动。
+     */
+    const ts = (e: TouchEvent) => {
+      const t = e.touches[0]
+      if (!t) return
+      startX = t.clientX
+      startY = t.clientY
+    }
+    const tm = (e: TouchEvent) => {
+      if (!cur) return
+      const t = e.touches[0]
+      if (!t) return
+      const dx = t.clientX - startX, dy = t.clientY - startY
+      if (dx * dx + dy * dy > 12 * 12) clear()
+    }
     document.addEventListener('pointerdown', down, true)
     document.addEventListener('pointerup', clear, true)
     document.addEventListener('pointercancel', clear, true)
+    document.addEventListener('touchstart', ts, { capture: true, passive: true })
+    document.addEventListener('touchmove', tm, { capture: true, passive: true })
     return () => {
       document.removeEventListener('pointerdown', down, true)
       document.removeEventListener('pointerup', clear, true)
       document.removeEventListener('pointercancel', clear, true)
+      document.removeEventListener('touchstart', ts, true)
+      document.removeEventListener('touchmove', tm, true)
       clear()
     }
   }, [])
@@ -540,6 +566,7 @@ export function App() {
    */
   useGlobalHotkeys({
     playpause: () => pRef.current.togglePlay(),
+    play: () => pRef.current.play(),
     next: () => pRef.current.next(),
     prev: () => pRef.current.prev(),
     fav: () => {

@@ -20,7 +20,7 @@ import { isIOS } from './shellMode'
 import { KEYS, settings } from './settings'
 
 export type HotkeyAction =
-  | 'playpause' | 'next' | 'prev' | 'fav'
+  | 'playpause' | 'play' | 'next' | 'prev' | 'fav'
   | 'volumeUp' | 'volumeDown' | 'mute'
   | 'seekBack' | 'seekFwd'
   | 'toggleLyrics' | 'openSearch' | 'toggleWindow' | 'musicLock'
@@ -210,6 +210,8 @@ export function prettyAccel(accel: string): string {
 
 export interface HotkeyHandlers {
   playpause(): void
+  /** 明确的「播放」（媒体键 play / 系统卡 play）：取链中也不当成暂停 */
+  play(): void
   next(): void
   prev(): void
   /** 收藏当前曲目（安卓通知栏的收藏键走这条通道；不进热键表，无需注册） */
@@ -280,6 +282,7 @@ export function useGlobalHotkeys(h: HotkeyHandlers) {
     if (source === 'smtc' && !isAndroid && !isIOS && !mediaOn.current) return
     switch (id) {
       case 'playpause': fn.playpause(); break
+      case 'play': fn.play(); break
       case 'next': fn.next(); break
       case 'prev': fn.prev(); break
       case 'fav': fn.fav(); break

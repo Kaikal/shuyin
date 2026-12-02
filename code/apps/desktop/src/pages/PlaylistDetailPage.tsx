@@ -522,8 +522,12 @@ export function PlaylistDetailPage({ source, id, name, backLabel = '返回搜索
                    * （看详情 / 复制链接）时，不必先取消选择再长按，也不用去找行尾那颗 ⋯。
                    */
                   if (on) { setMenu({ x: at.x, y: at.y, song: sg }); return }
-                  setSel(new Set([key]))
-                  anchor.current = i
+                  /*
+                   * 多选态里长按另一首是「再加一首」，不是「只留这一首」。
+                   * 旧写法 setSel(new Set([key])) 会清掉之前勾的，和单击那次
+                   * 是同一个 bug（用户 2026-12-02：每次只能选一条）。
+                   */
+                  toggleOne(key, i)
                   /* 长按一定进多选；之后把勾选全取消也不会自己退出去 */
                   setSelecting(true)
                 })}

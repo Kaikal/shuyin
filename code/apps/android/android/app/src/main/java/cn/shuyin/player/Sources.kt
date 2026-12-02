@@ -141,4 +141,163 @@ object Sources {
         val m = Regex("@name\\s+(.+)").find(code.take(2000)) ?: return null
         return m.groupValues[1].trim().take(40)
     }
+
+    /* ---- 从 GitHub / Gitee 仓库目录批量导入 ---- */
+
+    private data class RepoTarget(val host: String, val repo: String, val api: String)
+
+    /** 分支名百分号编码，和桌面 Rust 端 repo_query_escape 一致 */
+    private fun queryEscape(s: String): String {
+        val out = StringBuilder()
+        for (b in s.toByteArray(Charsets.UTF_8)) {
+            val c = b.toInt() and 0xFF
+            if (c in 48..57 || c in 65..90 || c in 97..122 || c == 45 || c == 95 || c == 46 || c == 126) {
+                out.append(c.toChar())
+            } else {
+                out.append('%').append(String.format("%02X", c))
+            }
+        }
+        return out.toString()
+    }
+
+    /** 网页链接 / contents API 链接 → (平台, owner/repo, API 地址) */
+    private fun parseRepoUrl(raw: String): RepoTarget {
+        val s = raw.trim()
+        val i = s.indexOf("://")
+        if (i < 0) throw IllegalStateException("请输入 http(s) 开头的仓库链接")
+        val scheme = s.substring(0, i).lowercase()
+        if (scheme != "http" && scheme != "https") throw IllegalStateException("请输入 http(s) 开头的仓库链接")
+        val rest0 = s.substring(i + 3).substringBefore('#')
+        val q = rest0.substringAfter('?', "")
+        val rest = rest0.substringBefore('?')
+        val slash = rest.indexOf('/')
+        if (slash < 0) throw IllegalStateException("链接里没有仓库路径")
+        val host = rest.substring(0, slash).lowercase()
+        val seg = rest.substring(slash + 1).split('/').filter { it.isNotEmpty() }
+
+        fun build(hostName: String, repoName: String, sub: List<String>, ref: String?): RepoTarget {
+            val base = if (hostName == "github") {
+                "https://api.github.com/repos/$repoName/contents/"
+            } else {
+                "https://gitee.com/api/v5/repos/$repoName/contents/"
+            }
+            val a = base + sub.joinToString("/")
+            val url = when {
+                !ref.isNullOrBlank() -> "$a?ref=${queryEscape(ref)}"
+                q.isNotBlank() -> "$a?$q"
+                else -> a
+            }
+            return RepoTarget(hostName, repoName, url)
+        }
+
+        when (host) {
+            "github.com", "www.github.com" -> {
+                if (seg.size < 2) throw IllegalStateException("请给出 GitHub 仓库链接，例如 https://github.com/用户名/仓库名")
+                val repoName = "${seg[0]}/${seg[1]}"
+                var ref: String? = null
+                var sub = emptyList<String>()
+                if (seg.size > 2) {
+                    if (seg[2] == "tree" || seg[2] == "blob") {
+                        if (seg.size > 3) { ref = seg[3]; sub = seg.drop(4) }
+                    } else {
+                        sub = seg.drop(2)
+                    }
+                }
+                return build("github", repoName, sub, ref)
+            }
+            "api.github.com" -> {
+                if (seg.size < 4 || seg[0] != "repos" || seg[3] != "contents") {
+                    throw IllegalStateException("这不像 GitHub contents API 链接")
+                }
+                return build("github", "${seg[1]}/${seg[2]}", seg.drop(4), null)
+            }
+            "gitee.com", "www.gitee.com" -> {
+                if (seg.firstOrNull() == "api" && seg.getOrNull(1) == "v5") {
+                    if (seg.size < 6 || seg[2] != "repos" || seg[5] != "contents") {
+                        throw IllegalStateException("这不像 Gitee contents API 链接")
+                    }
+                    return build("gitee", "${seg[3]}/${seg[4]}", seg.drop(6), null)
+                }
+                if (seg.size < 2) throw IllegalStateException("请给出 Gitee 仓库链接，例如 https://gitee.com/用户名/仓库名")
+                val repoName = "${seg[0]}/${seg[1]}"
+                var ref: String? = null
+                var sub = emptyList<String>()
+                if (seg.size > 2) {
+                    if (seg[2] == "tree" || seg[2] == "blob") {
+                        if (seg.size > 3) { ref = seg[3]; sub = seg.drop(4) }
+                    } else {
+                        sub = seg.drop(2)
+                    }
+                }
+                return build("gitee", repoName, sub, ref)
+            }
+            else -> throw IllegalStateException("目前只支持 GitHub / Gitee 仓库链接")
+        }
+    }
+
+    /** 列目录：只收 .js 文件，最多 30 个。返回 {host, repo, items:[{name,url}]} */
+    fun listRepo(url: String): JSONObject {
+        val t = parseRepoUrl(url)
+        val headers = mapOf(
+            "User-Agent" to "shuyin/0.2",
+            "Accept" to if (t.host == "github") "application/vnd.github+json" else "application/json"
+        )
+        val res = Http.request(t.api, headers = headers, timeoutMs = 20_000)
+        val status = res.optInt("status")
+        if (status !in 200..299) {
+            throw IllegalStateException("读取仓库目录失败：HTTP $status（仓库需要是公开的，链接也可能写错了）")
+        }
+        val body = res.optString("body")
+        val entries = try {
+            JSONArray(body)
+        } catch (_: Exception) {
+            val msg = try { JSONObject(body).optString("message") } catch (_: Exception) { "" }
+            throw IllegalStateException("仓库目录读取失败：${msg.ifBlank { "返回的不是合法目录列表" }}")
+        }
+        val items = JSONArray()
+        for (i in 0 until entries.length()) {
+            val o = entries.optJSONObject(i) ?: continue
+            if (o.optString("type") != "file") continue
+            val name = o.optString("name").trim()
+            if (!name.lowercase().endsWith(".js")) continue
+            val dl = o.optString("download_url").ifBlank { o.optString("raw_link") }.trim()
+            if (!dl.startsWith("http://") && !dl.startsWith("https://")) continue
+            items.put(JSONObject().put("name", name).put("url", dl))
+            if (items.length() >= 30) break
+        }
+        return JSONObject().put("host", t.host).put("repo", t.repo).put("items", items)
+    }
+
+    /** 批量下载入库。返回 {names:[...], errors:[...]}，部分失败照样报成功那几个。 */
+    fun importRepo(url: String): JSONObject {
+        val items = listRepo(url).optJSONArray("items") ?: JSONArray()
+        if (items.length() == 0) throw IllegalStateException("这个仓库目录里没有 .js 音源脚本")
+        val names = JSONArray()
+        val errors = JSONArray()
+        for (i in 0 until items.length()) {
+            val it = items.optJSONObject(i) ?: continue
+            val name = it.optString("name")
+            val src = it.optString("url")
+            try {
+                val res = Http.request(src, timeoutMs = 20_000)
+                val status = res.optInt("status")
+                if (status !in 200..299) { errors.put("$name：HTTP $status"); continue }
+                val code = res.optString("body")
+                if (code.length > 2 * 1024 * 1024) { errors.put("$name：脚本超过 2MB"); continue }
+                if (!code.contains("lx.") && !code.contains("EVENT_NAMES")) {
+                    errors.put("$name：这不像洛雪音源脚本")
+                    continue
+                }
+                names.put(importText(name.substringBeforeLast('.'), code))
+            } catch (e: Exception) {
+                val why = e.message ?: "未知错误"
+                errors.put("$name：$why")
+            }
+        }
+        if (names.length() == 0 && errors.length() > 0) {
+            val all = (0 until errors.length()).joinToString("；") { errors.optString(it) }
+            throw IllegalStateException("全部导入失败：$all")
+        }
+        return JSONObject().put("names", names).put("errors", errors)
+    }
 }

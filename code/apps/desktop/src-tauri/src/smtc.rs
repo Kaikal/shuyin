@@ -898,7 +898,30 @@ mod apple {
             .unwrap_or(false)
             || s.track_url.as_deref().map(|t| !t.is_empty()).unwrap_or(false);
         if !has {
-            crate::append_log(app, &format!("smtc.cmd ignored ({cmd}): no track"));
+            /*
+             * 没 track 不等于「用户按了也没用」。
+             *
+             * 2026-12-02 app.log：耳机暂停 → 耳机下一曲 → 前端正在给新歌取链
+             * （原生还没有播放器 / sh.track 为空），这时用户按耳机 play，
+             * 以前这里打一行 `no track` 就 return——意图没到前端，链取回来后
+             * 也没人起播，用户听到的是「下一曲之后就放不出音乐了」。
+             *
+             * 安卓的 setPlayingInService 在「没有播放器 / 还没 prepared」时是
+             * 把意图落账再交给前端走完整链路，不会吞。这里照做：play / playpause
+             * 转成一条明确的 `hotkey://action → play` 交给前端（play 与 togglePlay
+             * 分开：取链中不能再被当成「取消」）。pause 保持原样——本来就没在响。
+             *
+             * 桌面 SMTC 与 iOS 系统卡共用这个 dispatch，两端一起受益。
+             */
+            if matches!(cmd, "play" | "playpause") {
+                crate::append_log(app, &format!("smtc.cmd {cmd} no track -> forward play"));
+                let _ = app.emit(
+                    "hotkey://action",
+                    serde_json::json!({ "id": "play", "source": "smtc" }),
+                );
+            } else {
+                crate::append_log(app, &format!("smtc.cmd ignored ({cmd}): no track"));
+            }
             return;
         }
         match cmd {

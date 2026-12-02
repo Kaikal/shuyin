@@ -26,6 +26,7 @@ require 'fileutils'
 FILES = %w[
   ShuyinLyricsPiP.swift
   ShuyinIsland.swift
+  ShuyinPlatformLogin.swift
   IslandAttributes.swift
 ].freeze
 

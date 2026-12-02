@@ -446,6 +446,21 @@ export const bridge = {
   async importSourceUrl(url: string, name?: string): Promise<string> {
     return invoke<string>('import_source_url', { url, name: name ?? null })
   },
+  /**
+   * GitHub / Gitee 仓库目录：列出目录里的 .js（导入前给用户看一眼）。
+   * 只列公开仓库，最多 30 个；单脚本直链仍走 importSourceUrl。
+   */
+  async sourceRepoList(url: string): Promise<{
+    host: string
+    repo: string
+    items: Array<{ name: string; url: string }>
+  }> {
+    return invoke('source_repo_list', { url })
+  },
+  /** GitHub / Gitee 仓库目录：确认后批量下载并写入音源清单 */
+  async sourceRepoImport(url: string): Promise<{ names: string[]; errors: string[] }> {
+    return invoke('source_repo_import', { url })
+  },
   async deleteSourceScript(path: string): Promise<void> {
     return invoke('delete_source_script', { path })
   },

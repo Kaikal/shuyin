@@ -33,6 +33,27 @@ import { confirm } from '../lib/confirm'
 
 const FALLBACK_QUALITY = ['128k', '320k', 'flac']
 
+/**
+ * 这个链接像不像「仓库目录」而不是「单个脚本直链」。
+ *
+ * 只认 GitHub / Gitee 的主站与 API；raw.githubusercontent.com、`/raw/`、
+ * 以 .js 结尾的地址都按单脚本处理——它们本来就该走原来那条一步导入。
+ * 解析失败（用户还在敲）一律当单脚本，交给后端报错。
+ */
+function looksLikeRepo(raw: string): boolean {
+  try {
+    const u = new URL(raw)
+    const host = u.hostname.toLowerCase()
+    if (host === 'raw.githubusercontent.com') return false
+    if (!['github.com', 'www.github.com', 'gitee.com', 'www.gitee.com', 'api.github.com'].includes(host)) return false
+    if (/\.js$/i.test(u.pathname)) return false
+    if (u.pathname.includes('/raw/')) return false
+    return true
+  } catch {
+    return false
+  }
+}
+
 export function SourcesSection() {
   /** 应用数据目录（音源清单就在它的 sources 子目录里，固定，不让用户改） */
   const [dataDir, setDataDir] = useState('')
@@ -47,6 +68,9 @@ export function SourcesSection() {
   const [importName, setImportName] = useState('')
   const [importCode, setImportCode] = useState('')
   const [importing, setImporting] = useState(false)
+  /** 仓库目录预检结果：非空时弹窗切到「确认导入」这一步 */
+  const [repoItems, setRepoItems] = useState<Array<{ name: string; url: string }> | null>(null)
+  const [repoLabel, setRepoLabel] = useState('')
 
   /* 数据目录 / 禁用列表：从存档或应用目录来（音质已挪到「播放」页，见 QualitySection） */
   useEffect(() => {
@@ -110,25 +134,89 @@ export function SourcesSection() {
     }
   }, [afterImport])
 
+  /** 关弹窗时把「预览到一半」的状态一起清掉，下次打开不会残留上一批 */
+  const closeImport = useCallback(() => {
+    setImportMode(null)
+    setImportUrl('')
+    setImportName('')
+    setImportCode('')
+    setRepoItems(null)
+    setRepoLabel('')
+  }, [])
+
   const doImport = useCallback(async () => {
     if (importing) return
-    setImporting(true)
-    try {
-      if (importMode === 'url') {
-        const p = await bridge.importSourceUrl(importUrl.trim(), importName.trim() || undefined)
-        setImportMode(null); setImportUrl(''); setImportName('')
-        await afterImport(p.split(/[\\/#]/).pop() ?? '音源', '')
-      } else if (importMode === 'code') {
-        const p = await bridge.importSourceText(importName.trim() || '导入的音源', importCode)
-        setImportMode(null); setImportCode(''); setImportName('')
-        await afterImport(p.split(/[\\/#]/).pop() ?? '音源', '')
+    const url = importUrl.trim()
+
+    if (importMode === 'url') {
+      /*
+       * 两步走：
+       *   1. 仓库目录链接先列出来给用户看一眼（最多 30 个 .js），确认后才下载；
+       *   2. 单脚本直链保持原来的一步导入，不多一次网络往返。
+       * 脚本能主动外联，批量导入不打招呼就落盘不合适——预览是这条链路的刹车。
+       */
+      if (!repoItems) {
+        if (/\/blob\//.test(url)) {
+          setMsg({ text: '这是文件页面，请改用该文件的 raw / 原始内容直链', bad: true })
+          return
+        }
+        if (looksLikeRepo(url)) {
+          setImporting(true)
+          try {
+            const r = await bridge.sourceRepoList(url)
+            if (!r.items.length) {
+              setMsg({ text: '这个目录里没有 .js 音源脚本', bad: true })
+              return
+            }
+            setRepoItems(r.items)
+            setRepoLabel(`${r.host === 'github' ? 'GitHub' : 'Gitee'} · ${r.repo}`)
+          } catch (e) {
+            setMsg({ text: e instanceof Error ? e.message : String(e), bad: true })
+          } finally {
+            setImporting(false)
+          }
+          return
+        }
       }
-    } catch (e) {
-      setMsg({ text: e instanceof Error ? e.message : String(e), bad: true })
-    } finally {
-      setImporting(false)
+
+      setImporting(true)
+      try {
+        if (repoItems) {
+          const r = await bridge.sourceRepoImport(url)
+          closeImport()
+          await afterImport(r.names, '')
+          if (r.errors.length) {
+            setMsg({
+              text: `已导入 ${r.names.length} 个，${r.errors.length} 个失败：${r.errors.slice(0, 3).join('；')}`,
+              bad: true,
+            })
+          }
+        } else {
+          const p = await bridge.importSourceUrl(url, importName.trim() || undefined)
+          closeImport()
+          await afterImport(p.split(/[\\/#]/).pop() ?? '音源', '')
+        }
+      } catch (e) {
+        setMsg({ text: e instanceof Error ? e.message : String(e), bad: true })
+      } finally {
+        setImporting(false)
+      }
+      return
     }
-  }, [importMode, importUrl, importName, importCode, importing, afterImport])
+
+    if (importMode === 'code') {
+      setImporting(true)
+      try {
+        const p = await bridge.importSourceText(importName.trim() || '导入的音源', importCode)
+        closeImport()
+        await afterImport(p.split(/[\\/#]/).pop() ?? '音源', '')
+      } catch (e) {
+        setMsg({ text: e instanceof Error ? e.message : String(e), bad: true })
+      } finally {
+        setImporting(false)
+      }
+    }
+  }, [importMode, importUrl, importName, importCode, importing, repoItems, afterImport, closeImport])
 
   const remove = useCallback(async (s: LoadedSource) => {
     const ok = await confirm({
@@ -314,52 +402,67 @@ export function SourcesSection() {
       {/* ---- 导入弹窗 ---- */}
       <Modal
         open={importMode !== null}
-        title={importMode === 'url' ? '从链接导入音源' : '粘贴音源代码'}
-        hint={importMode === 'url'
-          ? '填 GitHub raw / Gist / 任意能直接返回脚本文本的地址'
-          : '把洛雪音源脚本（js）的全部内容粘进来'}
-        onClose={() => setImportMode(null)}
+        title={repoItems ? '确认要导入的音源' : importMode === 'url' ? '从链接导入音源' : '粘贴音源代码'}
+        hint={repoItems
+          ? `${repoLabel} · 共 ${repoItems.length} 个脚本，同名会覆盖旧版本`
+          : importMode === 'url'
+            ? '支持脚本直链，也支持 GitHub / Gitee 仓库目录链接（只导入目录里的 .js）'
+            : '把洛雪音源脚本（js）的全部内容粘进来'}
+        onClose={closeImport}
         footer={
           <>
-            <button className="ghost-btn" onClick={() => setImportMode(null)}>取消</button>
+            <button className="ghost-btn" onClick={closeImport}>取消</button>
             <button
               className="primary-btn"
               disabled={importing
                 || (importMode === 'url' ? !importUrl.trim() : !importCode.trim())}
               onClick={() => void doImport()}
             >
-              {importing ? '导入中…' : '导入'}
+              {importing
+                ? (repoItems ? '导入中…' : '处理中…')
+                : repoItems ? `导入这 ${repoItems.length} 个` : '导入'}
             </button>
           </>
         }
       >
         <div className="src-import">
-          <label className="src-field">
-            <span>音源名称（可留空，默认用文件名）</span>
-            <input
-              className="text-input" value={importName} spellCheck={false}
-              placeholder="例如：某音源"
-              onChange={e => setImportName(e.target.value)}
-            />
-          </label>
-          {importMode === 'url' ? (
-            <label className="src-field">
-              <span>脚本地址</span>
-              <input
-                className="text-input" value={importUrl} spellCheck={false}
-                placeholder="https://raw.githubusercontent.com/.../source.js"
-                onChange={e => setImportUrl(e.target.value)}
-              />
-            </label>
+          {repoItems ? (
+            <>
+              <ul className="src-repo-list">
+                {repoItems.map(it => <li key={it.url}>{it.name}</li>)}
+              </ul>
+              <p className="src-repo-note">只导入这个目录第一层的 .js；导入后可在音源列表里逐个停用或删除。</p>
+            </>
           ) : (
-            <label className="src-field">
-              <span>脚本文本</span>
-              <textarea
-                className="text-input src-code" value={importCode} spellCheck={false}
-                placeholder={'/* lx-music source */\nconst { EVENT_NAMES, request, on, send } = globalThis.lx\n…'}
-                onChange={e => setImportCode(e.target.value)}
-              />
-            </label>
+            <>
+              <label className="src-field">
+                <span>音源名称（可留空，默认用文件名）</span>
+                <input
+                  className="text-input" value={importName} spellCheck={false}
+                  placeholder="例如：某音源"
+                  onChange={e => setImportName(e.target.value)}
+                />
+              </label>
+              {importMode === 'url' ? (
+                <label className="src-field">
+                  <span>脚本地址</span>
+                  <input
+                    className="text-input" value={importUrl} spellCheck={false}
+                    placeholder="https://raw.githubusercontent.com/.../source.js"
+                    onChange={e => setImportUrl(e.target.value)}
+                  />
+                </label>
+              ) : (
+                <label className="src-field">
+                  <span>脚本文本</span>
+                  <textarea
+                    className="text-input src-code" value={importCode} spellCheck={false}
+                    placeholder={'/* lx-music source */\nconst { EVENT_NAMES, request, on, send } = globalThis.lx\n…'}
+                    onChange={e => setImportCode(e.target.value)}
+                  />
+                </label>
+              )}
+            </>
           )}
         </div>
       </Modal>

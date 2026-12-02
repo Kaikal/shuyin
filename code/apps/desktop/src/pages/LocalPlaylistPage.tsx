@@ -71,6 +71,8 @@ export function LocalPlaylistPage({ id, onBack, onOpenDetail }: Props) {
    * scroll 节流 400ms（一段惯性滚动只落几条），touch 按一次按压汇总一条。
    */
   const listRef = useRef<HTMLDivElement>(null)
+  /** 触摸起始时刻：长按补发的 contextmenu 不能当成桌面右键去重置选择 */
+  const touchAt = useRef(0)
   useEffect(() => {
     if (!isCoarsePointer) return
     const list = listRef.current
@@ -181,8 +183,13 @@ export function LocalPlaylistPage({ id, onBack, onOpenDetail }: Props) {
   const onRowClick = (t: LocalTrack, i: number, e: React.MouseEvent) => {
     if (e.shiftKey && anchor.current >= 0) { selectRange(anchor.current, i, e.ctrlKey || e.metaKey); return }
     if (e.ctrlKey || e.metaKey) { toggleOne(t.id, i); return }
-    // 已在多选状态时，单击改成「只选这一首」，避免误触直接切歌
-    if (sel.size > 0) { setSel(new Set([t.id])); anchor.current = i; return }
+    /*
+     * 多选态下单击 = 勾选/取消这一首，不是「只留这一首」。
+     * 旧写法 setSel(new Set([t.id])) 会把前面勾的全清掉——手机上想选三首，
+     * 点第二首第一首就没了，用户看到的就是「每次只能选一条」。
+     * 与 PlaylistDetailPage 的同类修复对齐（文件管理器手感）。
+     */
+    if (sel.size > 0) { toggleOne(t.id, i); return }
     p.playList(tracks, i)
   }
 
@@ -439,9 +446,12 @@ export function LocalPlaylistPage({ id, onBack, onOpenDetail }: Props) {
                     toggleOne(t.id, i)
                   })}
                   onClick={e => { if (consumeLongPress()) return; onRowClick(t, i, e) }}
+                  onTouchStart={() => { touchAt.current = Date.now() }}
                   onDoubleClick={isCoarsePointer ? undefined : () => onOpenDetail(t)}
                   onContextMenu={e => {
                     e.preventDefault()
+                    /* 触摸长按补发的 contextmenu：长按那一下已经勾上了，别再重置/弹菜单 */
+                    if (Date.now() - touchAt.current < 1000) return
                     // 右键一行要是没在多选里，先把选择切成这一行——跟资源管理器一致
                     if (!on) { setSel(new Set([t.id])); anchor.current = i }
                     setMenu({ x: e.clientX, y: e.clientY, track: t, index: i })

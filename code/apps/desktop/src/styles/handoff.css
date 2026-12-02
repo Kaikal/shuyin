@@ -2280,21 +2280,20 @@ html[data-shell='phone'] .queue-drawer .q-label {
   color: var(--hd-text-3);
 }
 /*
- * 滚动吸附到整行。
+ * 手机队列行：这里**不用** scroll-snap。
  *
- * 队列打开时会自动滚到「正在播放」那一首，落在列表最底部（scrollTop 不是
- * 76 的整数倍），于是最上面那行只露出小半截——封面被横着切掉一半，
- * 用户看到的就是「播放队列的专辑封面只会显示一部分」。
- * 吸附之后每次停手都对齐行边界，顶部要么是完整一行，要么是干净的分隔线。
- * 用 `proximity` 而不是 `mandatory`：拖拽排序时 mandatory 会把手指的位移
- * 强行拽回去。
+ * 曾经用 `scroll-snap-type: y proximity` + 每行 `scroll-snap-align: start`
+ * 来解决「打开时最上面那行封面被切一半」：每次停手都吸附回整行边界。
+ * 代价是 iOS WKWebView 上快速滑动被吸附截断——手指一甩只走几首就停，
+ * 用户 2026-12-02 的原话「滑动不够丝滑，快速滑动也只能滑几首歌」。
+ * 吸附对惯性滚动的干扰在 Safari/WKWebView 上尤其明显，proximity 也躲不掉。
+ *
+ * 现在改为：打开定位时由 JS 把 scrollTop 对齐到整行（见 Shell.tsx 的 jump），
+ * 同样不会有半截封面，但滚动过程完全交给系统惯性，不再被吸附打断。
+ * 排序态里原本还要专门 `scroll-snap-type: none` 兜底，一并删掉。
  */
 html[data-shell='phone'] .queue-drawer .q-list {
   padding: 0 12px;
-  scroll-snap-type: y proximity;
-}
-html[data-shell='phone'] .queue-drawer .q-row {
-  scroll-snap-align: start;
 }
 
 /* 行：封面 48、标题 16、副标题 12、行高 76（设计稿 07） */
@@ -2436,15 +2435,15 @@ html[data-shell='phone'] .q-row.drop-end::after {
 }
 
 /*
- * 排序态（手机）：把「浏览器抢手势」和「滚动吸附」这两件事按住。
+ * 排序态（手机）：把「浏览器抢手势」按住。
  *
- * 1. 拖行是纵向的，浏览器默认按「滚列表」处理，拖到一半发 pointercancel，
- *    行会瞬间弹回原位 —— 用户看到的就是「排序拖不动」。手柄上 touch-action:none，
- *    从手柄起手的那次拖动不会被抢（JS 那边也只在手柄上接拖动）；
- * 2. `.q-list` 有 `scroll-snap-type: y proximity`，松手那一刻会把列表吸回整行边界，
- *    刚拖到的位置被吸走一格 —— 一并关掉。
+ * 拖行是纵向的，浏览器默认按「滚列表」处理，拖到一半发 pointercancel，
+ * 行会瞬间弹回原位 —— 用户看到的就是「排序拖不动」。手柄上 touch-action:none，
+ * 从手柄起手的那次拖动不会被抢（JS 那边也只在手柄上接拖动）。
+ *
+ * 以前这里还有一条 `scroll-snap-type: none`：那是给普通态的吸附兜底的。
+ * 吸附已从上一段整体移除，这条也就没有存在意义了。
  */
-html[data-shell='phone'] .queue-drawer.sorting .q-list { scroll-snap-type: none; }
 html[data-shell='phone'] .queue-drawer.sorting .q-row .grip {
   touch-action: none;
   /* 拖动时手指就压在手柄上，别让浏览器再叠一层「长按选中文字」 */
@@ -5465,22 +5464,67 @@ html[data-shell='phone'] .imm-tool:hover {
   background: var(--sy-text-1-a05);
 }
 
-/* 列表行：触摸上「点过的那一行」会留一条底 */
-html[data-shell='phone'] .track-row:hover:not(.selected):not(.playing),
+/*
+ * 列表行：触摸上手指按住 / 划过的那一行不许变样（用户 2026-12-02 多次复现）。
+ *
+ * 以前的写法用 `:not(.selected):not(.playing):not(.current)…` 把**状态行排除**，
+ * 以为「状态色不是悬停色就不该动」。结果恰恰相反：被排除的行落回各自的
+ * `.xxx:hover` 规则——多选里的 `.track-row.selected:hover` 会把底色从 a13
+ * 加深到 a19，手指一滑那行就变深，正是用户报的「进入多选状态滑动就变样」。
+ *
+ * 正确做法：所有行一视同仁，hover 一律**写回它自己的基态色**，而不是抹成
+ * transparent（那样会让斑马纹、选中、播放中、live 行在滑动时掉色、更扎眼）。
+ * 下面分两组：无底色的写回透明，有底色的写回各自的令牌值。
+ * `html[data-shell=…]` 前缀保证权重压过原规则，不用 !important。
+ */
+/* 1) 基态本来就是透明的：hover 抹回透明 */
+html[data-shell='phone'] .track-row:hover:not(.selected):not(.playing):not(.zebra),
 html[data-shell='phone'] .q-row:hover:not(.current),
 html[data-shell='phone'] .cm-row:hover,
 html[data-shell='phone'] .pl-row:hover:not(.miss),
 html[data-shell='phone'] .pl-recent-row:hover,
-html[data-shell='phone'] .dlp-row:hover,
-html[data-shell='phone'] .plp-row:hover:not(.live),
+html[data-shell='phone'] .plp-row:hover:not(.live):not(.selected),
 html[data-shell='phone'] .atp-row:hover,
-html[data-shell='phone'] .atp-pickrow:hover:not(.on),
 html[data-shell='phone'] .ctx-item:hover,
-html[data-shell='tablet'] .track-row:hover:not(.selected):not(.playing),
+html[data-shell='phone'] .sr-row:hover:not(.selected),
+html[data-shell='tablet'] .track-row:hover:not(.selected):not(.playing):not(.zebra),
 html[data-shell='tablet'] .q-row:hover:not(.current),
-html[data-shell='tablet'] .cm-row:hover {
+html[data-shell='tablet'] .cm-row:hover,
+html[data-shell='tablet'] .plp-row:hover:not(.live):not(.selected),
+html[data-shell='tablet'] .sr-row:hover:not(.selected) {
   background: transparent;
 }
+
+/* 2) 有底色的状态行：hover 必须写回基态色，不能加深 / 不能抹掉 */
+/* 斑马纹 */
+html[data-shell='phone'] .track-row.zebra:hover:not(.selected):not(.playing),
+html[data-shell='tablet'] .track-row.zebra:hover:not(.selected):not(.playing),
+html[data-shell='car'] .track-row.zebra:hover:not(.selected):not(.playing) {
+  background: var(--sy-zebra);
+}
+/* 多选选中行：原来 pages.css 的 hover 会加深到 a19 */
+html[data-shell='phone'] .track-row.selected:hover,
+html[data-shell='tablet'] .track-row.selected:hover,
+html[data-shell='car'] .track-row.selected:hover {
+  background: var(--sy-accent-a13);
+}
+/* 播放中行（车机基态是 a08，手机/平板靠斑马纹或透明） */
+html[data-shell='car'] .track-row.playing:hover { background: var(--sy-accent-a08); }
+/* 队列当前行：手机 a08、平板/车机 a09 */
+html[data-shell='phone'] .q-row.current:hover { background: var(--sy-accent-a08); }
+html[data-shell='tablet'] .q-row.current:hover,
+html[data-shell='car'] .q-row.current:hover { background: var(--sy-accent-a09); }
+/* 本地歌单：live 行 a10、选中行 a13（原来被 :not(.live) 漏掉，选中行 hover 掉色成透明） */
+html[data-shell='phone'] .plp-row.live:hover,
+html[data-shell='tablet'] .plp-row.live:hover { background: var(--sy-accent-a10); }
+html[data-shell='phone'] .plp-row.selected:hover,
+html[data-shell='tablet'] .plp-row.selected:hover { background: var(--sy-accent-a13); }
+/* 加曲目标记行 on 态 a10 */
+html[data-shell='phone'] .atp-pickrow.on:hover,
+html[data-shell='tablet'] .atp-pickrow.on:hover { background: var(--sy-accent-a10); }
+/* 搜索结果多选选中行 a14 */
+html[data-shell='phone'] .sr-row.selected:hover,
+html[data-shell='tablet'] .sr-row.selected:hover { background: var(--sy-accent-a14); }
 /*
  * 队列行 hover：桌面会把序号藏起来换成抓手，所以这里在 hover 时翻回来。
  *
@@ -5509,6 +5553,59 @@ html[data-shell='tablet'] .home-band:hover,
 html[data-shell='tablet'] .theme-card:hover {
   transform: none;
 }
+/*
+ * 卡片的 hover 除了抬升（transform，上面已抹），还会改 border-color /
+ * box-shadow：桌面是「鼠标来了才描边」，触摸上手指一按就常驻，滑过一排卡片
+ * 每张都短暂亮一下边框。写回基态色；`.active` 是「当前选中的音效/主题」，
+ * 属于状态色，用 `:not(.active)` 排除，别把选中指示抹掉。
+ */
+html[data-shell='phone'] .spec-card:hover:not(.active),
+html[data-shell='tablet'] .spec-card:hover:not(.active),
+html[data-shell='tablet'] .pos-card:hover:not(.active),
+html[data-shell='phone'] .fx-card:hover:not(.active),
+html[data-shell='tablet'] .fx-card:hover:not(.active),
+html[data-shell='phone'] .lc-card:hover:not(.active),
+html[data-shell='tablet'] .lc-card:hover:not(.active),
+html[data-shell='car'] .fx-card:hover:not(.active),
+html[data-shell='car'] .spec-card:hover:not(.active),
+html[data-shell='car'] .pos-card:hover:not(.active),
+html[data-shell='car'] .lc-card:hover:not(.active) {
+  border-color: var(--sy-surface-border);
+}
+/*
+ * 频谱位置卡在触摸端被 4732 重写过基色（--hd-line-strong），不是通用的
+ * --sy-surface-border；上面那条通用写回会把它错刷成更淡的 0.06。这里补回
+ * 它自己的基色，实测 CDP 才能 hover 前后一致。
+ */
+html[data-shell='phone'] .pos-card:hover:not(.active),
+html[data-shell='car'] .pos-card:hover:not(.active) {
+  border-color: var(--hd-line-strong);
+}
+/*
+ * 上一轮还漏了四处「hover 才变」：
+ *   · 播放中的行：第一组用 :not(.playing) 排除了它，第二组只补了车机，
+ *     手机按住播放行仍会掉成 --sy-row-hover（基态是 a08）；
+ *   · 队列行的抓手 / 删除键：shell.css 写的是 `.q-row:hover` 才 display:grid，
+ *     手机上滑过一行会突然多出两颗按钮（手指粘住 hover 后就一直挂着）；
+ *   · 多选复选框：hover 把透明度 0.45 提到 1，多选态下滑动最显眼；
+ *   · 搜索结果复选框：同理，0.5 → 1。
+ * 这里逐项写回基态，桌面的 :hover 完全不受影响。
+ */
+html[data-shell='phone'] .track-row.playing:hover { background: var(--sy-accent-a08); }
+html[data-shell='tablet'] .track-row.playing:hover { background: transparent; }
+html[data-shell='phone'] .q-row:hover .grip,
+html[data-shell='phone'] .q-row:hover .q-rm { display: none; }
+html[data-shell='phone'] .q-row:hover .name { color: var(--hd-text-1); }
+html[data-shell='phone'] .q-row.current:hover .name { color: var(--hd-accent-text); }
+html[data-shell='phone'] .plp-row:hover:not(.selected) .plp-cbx { opacity: 0.45; }
+html[data-shell='phone'] .sr-row:hover:not(.selected) .sr-cbx,
+html[data-shell='tablet'] .sr-row:hover:not(.selected) .sr-cbx { opacity: 0.5; }
+/* 主题卡 hover 的卡片阴影：选中态（.active）的强调环是状态，保留 */
+html[data-shell='phone'] .theme-card:hover:not(.active),
+html[data-shell='tablet'] .theme-card:hover:not(.active) {
+  box-shadow: none;
+}
+
 /* 封面在卡片 hover 时放大：手机上点过一张封面它就一直略大一圈 */
 html[data-shell='phone'] .sq-art:hover img,
 html[data-shell='phone'] .sq-rank:hover .sq-rank-art img { transform: none; }

@@ -185,12 +185,11 @@ export function LibraryPage({
       toggleOne(t.id, i)
       return
     }
-    // 已在多选状态时，单击变成「只选这一首」，避免误触直接切歌
-    if (selected.size > 0) {
-      setSelected(new Set([t.id]))
-      anchorRef.current = i
-      return
-    }
+    /*
+     * 多选态下的行点击由 TrackRow 外层的 `selected.size > 0 ? toggleOne : onRowClick`
+     * 直接接管——以前这里还有一句 `if (selected.size > 0) setSelected(new Set([t.id]))`，
+     * 会把之前勾的全清掉（用户 2026-12-02：每次只能选一条）。现在统一由外层累加。
+     */
     p.playList(filtered, i)
   }
 

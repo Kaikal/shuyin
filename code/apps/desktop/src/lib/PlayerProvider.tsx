@@ -92,6 +92,8 @@ interface PlayerCtx {
   next(): void
   prev(): void
   togglePlay(): void
+  /** 明确「我要听」（媒体键 play / 系统卡 play）：即便正在取链也要出声，与 togglePlay 的「切换」语义不同 */
+  play(): void
   seek(secs: number): void
   setVolume(v: number): void
   /**
@@ -528,7 +530,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    * 就是用户 2026-11-24 报的：歌在响、锁屏卡片也对，**App 里的封面标题停在
    * 上一首**——因为只有事件流那条路会对齐下标，而它没在跑。
    */
-  const syncNativeIndexRef = useRef<(st: { auto?: unknown; relayed?: unknown; index?: unknown }) => void>(() => {})
+  const syncNativeIndexRef = useRef<(st: { auto?: unknown; relayed?: unknown; index?: unknown; playing?: unknown; position?: unknown; duration?: unknown }) => void>(() => {})
   /**
    * 「我刚刚点的那一下」——播放态的操作意图。
    *
@@ -2142,7 +2144,25 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      * 加载不在飞行中时它和 auto 一样可信；停播时原生 index 是 usize::MAX，
      * 越界守卫天然挡掉。
      */
-    const nat = typeof st.index === 'number' ? st.index : -1
+    /*
+     * 帧 index 兜底（见上面 2135 行）只在**原生确实在播**时才可信。
+     *
+     * 2026-12-02 app.log：11:08 end idx=158「等」→ 原生 relay 现场取下一首的链
+     * （card idx=159「可能」art=ok playing=false），取链要几十秒。这期间原生
+     * playing=false、position 停在 213.7（=上一首 duration）、index 还是 158。
+     * 11:09 看门狗这一帧拿 nat=158 兜底，把前端已经推进到 159 的队列**拽回 158**，
+     * 同时 loadedRef 写成 158 的 key、curLoad 也指回 158 → 前端以为「已经加载」，
+     * 原生 relay 取到链后报的却是 159，两边对不上，从此静音到 11:14 用户手动
+     * 点 next 才恢复。
+     *
+     * 判据：停播 + 进度已到/超末尾（cap 在 duration 上）。这个状态下 index
+     * 是「刚播完那首」，不是「正在播那首」；relay 取链中的空窗也满足，正好挡住。
+     * 用户在歌曲中间暂停（position < duration）不受影响，那条 index 是有效的。
+     */
+    const atTail = st.playing === false
+      && typeof st.duration === 'number' && st.duration > 0
+      && typeof st.position === 'number' && st.position >= st.duration - 1.5
+    const nat = !atTail && typeof st.index === 'number' ? st.index : -1
     const auto = Math.max(a, r, nat >= 0 && nat < q.queue.length ? nat : -1)
     if (auto < 0) return
     if (q.index === auto) return
@@ -3250,6 +3270,58 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, [snapshot.duration, queueState, bumpEpoch, resumeIntent])
 
   /**
+   * 明确「我要听」——媒体键 play / 锁屏卡 play 走这里，与 togglePlay 分开。
+   *
+   * 2026-12-02 app.log：11:21:28 耳机暂停、11:21:32 耳机下一曲（startLoad 在线
+   * 取链中、原生还没有 track），11:21:44 用户按耳机播放，Rust 的 smtcmd 判
+   * 「no track」直接 return——意图没到前端，从此静音到 11:24。安卓的
+   * setPlayingInService 在「没有播放器 / 还没 prepared」时是把意图落账再交给
+   * 前端走完整链路，不会吞。Rust 侧改成分发给前端（见 smtc.rs dispatch），
+   * 前端用这条**明确播放**接住。
+   *
+   * 和 togglePlay 的关键区别：**取链中不能被当成「取消」**。
+   * togglePlay 的 `!nowPlaying && loadingRef` 分支是触屏点播放键的语义修正
+   * （那种场景用户多半是想暂停）；媒体键的 play 是明确的「要出声」，这里只
+   * 解开暂停锁，让在飞的那轮加载落地时出声，而不是把它 pause 掉。
+   */
+  const play = useCallback(() => {
+    const ep = bumpEpoch()
+    resumeIntent()                       // 清 autoCancel：这一轮要出声
+    const t = currentTrack(queueState)
+    if (!t) return
+    const live = lastKnownPlayerState() as LiveProbe | null
+    const onNative = !!live && live.index === queueState.index && hasNativeSource(live)
+
+    if (loadingRef.current) {
+      /* 取链在飞：不 pause、不重新加载（那会顶掉正在回来的链），解开锁即可 */
+      playWant.current = { want: true, until: performance.now() + 1200 }
+      setSnapshot(s => (s.playing ? s : { ...s, playing: true }))
+      return
+    }
+    if (onNative && !snapRef.current.playing) {
+      /* 原生有这首、只是停着：一个 resume 就够，落空再重载 */
+      playWant.current = { want: true, until: performance.now() + 800 }
+      setSnapshot(s => ({ ...s, playing: true }))
+      void bridge.resume(ep, 'play:native').then(alive => {
+        if (alive) { armResumeGuard(t, queueState.index); return }
+        void bridge.trace(`play: resume 落空 idx=${queueState.index} -> 重载`)
+        lastPlayedIndex.current = queueState.index
+        startLoad(t, queueState.index, { autoplay: true, why: 'play:reload-dead' })
+      })
+      return
+    }
+    if (snapRef.current.playing) return
+    /* 原生没有这首 / 从未加载：从当前曲目重新起（恢复的进度优先） */
+    lastPlayedIndex.current = queueState.index
+    setSnapshot(s => ({ ...s, playing: true }))
+    startLoad(t, queueState.index, {
+      startAt: resumePos.current || undefined,
+      autoplay: true,
+      why: 'play:reload',
+    })
+  }, [queueState, bumpEpoch, resumeIntent, startLoad, armResumeGuard])
+
+  /**
    * `alreadyApplied`：原生**已经**跳过这一次了，这里只把界面跟上（见下面
    * `media://seek` 那条监听）。不传就照常下发 `bridge.seek`。
    */
@@ -3631,7 +3703,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     retryCurrent,
     changeQuality,
     library, libraryVersion, lastScanAt, lastRoots, lastSkipped, lastTruncated, scanScope,
-    playList, playOne, next, prev, togglePlay, seek, setVolume, cycleMode,
+    playList, playOne, next, prev, togglePlay, play, seek, setVolume, cycleMode,
     muted, toggleMute, nudgeVolume,
     setScrubbing: (b: boolean) => { scrubRef.current = b },
     addToQueue, addManyToQueue, reorder, remove, removeTracks, clear, refreshLibrary, scan, rescan, removeTrack,
@@ -3641,7 +3713,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     lastSkipped, lastTruncated, scanScope, loading,
     onlineBusy, onlineSource, onlineQuality, onlineVia, onlineActual, onlineNotice,
     switchSource, changeQuality, retryCurrent,
-    playList, playOne, next, prev, togglePlay, seek, setVolume, cycleMode,
+    playList, playOne, next, prev, togglePlay, play, seek, setVolume, cycleMode,
     muted, toggleMute, nudgeVolume,
     addToQueue, addManyToQueue, reorder, remove,
     removeTracks, clear,

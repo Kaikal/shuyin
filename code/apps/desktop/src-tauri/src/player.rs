@@ -1178,6 +1178,23 @@ impl Player {
             };
             // stream 必须活在线程内；drop 日志别往 stderr 刷（后台应用看着像出错）
             stream.log_on_drop(false);
+            /*
+             * iOS 冷启动：rodio 的 `open_default_stream()` 内部会立刻 `stream.play()`，
+             * cpal 的 iOS host 建流时又把 `playing` 标成 true——哪怕 mixer 里一帧样本
+             * 都没有，AudioUnit 仍在实际渲染静音。系统「正在播放」卡的按钮看的是
+             * **真实音频输出**（SFBAudioEngine#344 同款），于是用户刚打开应用、还没
+             * 点播放，灵动岛就画成 ⏸「正在播放」（2026-12-02 实报）。
+             *
+             * 建完流立刻停掉硬件；后面要 seek / 起播的各条路径已经全部显式
+             * `play_stream()`（见 Cmd::Play / Resume / RebuildStream / Seek）。
+             * 只停 iOS：桌面端没有这些显式拉起点，误停会导致 WASAPI 永远不出声。
+             */
+            #[cfg(target_os = "ios")]
+            {
+                if let Err(e) = stream.pause_stream() {
+                    eprintln!("[audio] 启动时停住 AudioUnit 失败：{e}");
+                }
+            }
             // 输出配置写日志：远程桌面/虚拟声卡下出现杂音时，先看这里的采样率/声道/缓冲
             {
                 let c = stream.config();
@@ -1373,6 +1390,13 @@ impl Player {
                             if auto_chain && relay_next(&sh, &tx_self) {
                                 *sh.error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             }
+                            /*
+                             * 这一支在前面为了 `try_seek` 已经把 AudioUnit 拉起来了；
+                             * 加载失败时 sink 没落地，不停回去就等于「没歌却在出声」，
+                             * 系统卡又停在 ⏸（和冷启动同一类问题）。
+                             */
+                            #[cfg(target_os = "ios")]
+                            let _ = stream.pause_stream();
                         }
                         /*
                          * 起唱之后顺手把**下一首**的直链先取好。
@@ -1486,6 +1510,9 @@ impl Player {
                                     // 打断时还没加载任何曲目：流重建好即可，不 load
                                     None => {
                                         sh.audio_interrupted.store(false, Ordering::SeqCst);
+                                        /* 新流是开出来就跑的；没有曲目就别让 AudioUnit 空转 */
+                                        #[cfg(target_os = "ios")]
+                                        let _ = stream.pause_stream();
                                         log_line("rebuild stream: no current track, done");
                                         continue;
                                     }
@@ -1536,10 +1563,14 @@ impl Player {
                                     Ok(Err(e)) => {
                                         *sh.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
                                         sh.audio_interrupted.store(false, Ordering::SeqCst);
+                                        #[cfg(target_os = "ios")]
+                                        let _ = stream.pause_stream();
                                         log_line(&format!("rebuild stream: reload failed: {e}"));
                                     }
                                     Err(_) => {
                                         sh.audio_interrupted.store(false, Ordering::SeqCst);
+                                        #[cfg(target_os = "ios")]
+                                        let _ = stream.pause_stream();
                                         log_line("rebuild stream: decoder panicked");
                                     }
                                 }
