@@ -683,12 +683,31 @@ export const bridge = {
 
   /** 订阅播放状态事件 */
   onPlayerEvent(cb: (e: { event: string; payload: unknown }) => void): () => void {
+    /*
+     * **处理一帧状态时抛异常，不能把整条事件流带走。**
+     *
+     * `player://state` 是播放器唯一的真相来源：`playing` / 位置 / 时长 / 曲终 /
+     * 错误全从这儿来。回调里任何一处意料之外的异常（某一帧字段是 null、
+     * 上游数组越界）以前会一路抛到宿主的事件分发里 —— 轻则这一帧丢了，
+     * 重则监听被解除，之后**再也没有任何状态帧**：界面冻在最后一帧，
+     * 歌还在响，点暂停却像没反应。音乐播放器不能因为一次渲染逻辑出错就失联。
+     *
+     * 这里兜住：记一笔，继续听下一帧。真正的错误处理（重试 / 跳下一首）
+     * 在 PlayerProvider 里，不依赖异常传播。
+     */
+    const safe = (e: { event: string; payload: unknown }) => {
+      try {
+        cb(e)
+      } catch (err) {
+        console.error('[player event] 状态帧处理异常，已忽略并继续接收', err)
+      }
+    }
     if (isAndroid) {
       // 首帧先补一条「当前真实状态」：原生每 250ms 才推一次，
       // 界面刚起来那一瞬若拿到空状态，恢复出来的曲目会被判成「没在播」。
       const first = lastKnownPlayerState()
-      if (first) cb({ event: 'player://state', payload: first })
-      return onNative('player://state', payload => cb({ event: 'player://state', payload }))
+      if (first) safe({ event: 'player://state', payload: first })
+      return onNative('player://state', payload => safe({ event: 'player://state', payload }))
     }
     if (!isTauri) {
       const t = setInterval(() => {
@@ -696,7 +715,7 @@ export const bridge = {
           mockPos += 1
           if (mockPos >= 246) mockPos = 0
         }
-        cb({ event: 'player://state', payload: { playing: mockPlaying, position: mockPos, duration: 246, volume: mockVolume, trackPath: null, index: -1 } })
+        safe({ event: 'player://state', payload: { playing: mockPlaying, position: mockPos, duration: 246, volume: mockVolume, trackPath: null, index: -1 } })
       }, 1000)
       return () => clearInterval(t)
     }
@@ -704,7 +723,7 @@ export const bridge = {
     let disposed = false
     import('@tauri-apps/api/event').then(({ listen }) => {
       if (disposed) return
-      listen('player://state', (e) => cb({ event: 'player://state', payload: e.payload })).then(u => {
+      listen('player://state', (e) => safe({ event: 'player://state', payload: e.payload })).then(u => {
         if (disposed) u(); else unlisten = u
       })
     })

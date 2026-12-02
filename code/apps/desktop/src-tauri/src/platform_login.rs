@@ -102,6 +102,15 @@ const HOOK_JS: &str = r#"(function () {
   if (window.__syLoginHooked) return;
   window.__syLoginHooked = true;
 
+  /* Alt+← / Alt+→：桌面这个窗口只有系统标题栏，没有导航栏。
+     登录页跳去「忘记密码」「换个登录方式」之后没有返回入口，
+     手机上给了顶栏按钮（iOS / 安卓），桌面按浏览器习惯来。 */
+  window.addEventListener('keydown', function (e) {
+    if (!e.altKey) return;
+    if (e.key === 'ArrowLeft') { e.preventDefault(); history.back(); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); history.forward(); }
+  });
+
   /* 窗口比页面小，留着滚动条就是「一个网页」的样子，得藏掉。
      注意必须**在页面加载完之后**再挂：脚本第一次 eval 时文档可能还是
      about:blank，那时插的 <style> 会随导航一起消失（实测酷狗/酷我的

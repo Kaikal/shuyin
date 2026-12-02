@@ -13,6 +13,7 @@ import {
   IconCheck, IconDownload, IconFolder, IconGitee, IconGithub, IconGlobe, IconMusicNote, IconTrash, IconUpload,
 } from '../components/icons'
 import { bridge } from '../lib/bridge'
+import { onNative } from '../lib/native/android'
 import { useShell, isIOS } from '../lib/shellMode'
 import { SPECTRUM_STYLES, useSpectrumStyle, type SpectrumStyle } from '../lib/spectrumStyle'
 import {
@@ -126,10 +127,14 @@ interface LockState {
   bgPopupNeed?: boolean
   /** 这项权限**本身**缺着（不含「上次被拦」的旧账）——只有它为真才挡开关 */
   bgPopupMissing?: boolean
+  /** 这项权限**读不到**（华为/荣耀没有 10021）：只提示、不挡开关 */
+  bgPopupUnknown?: boolean
   /** 这次 toggle 因为缺权限被原生按下了（原生已带 Toast + 跳授权页） */
   needPermission?: boolean
   /** 缺哪一项权限：`overlay`=显示在其他应用上层，`bgpopup`=后台弹出界面 */
   need?: 'overlay' | 'bgpopup' | ''
+  /** 系统授权页**真的发出去了**没有（false = 所有入口都打不开，只能手动去） */
+  permOpened?: boolean
 }
 
 export interface SettingsPageProps {
@@ -189,48 +194,106 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
    * 压锁屏，不提示的话用户只会看到「解锁之后才冒出来」这个莫名其妙的现象。
    */
   const [lockState, setLockState] = useState<LockState | null>(null)
-  const refreshLockState = () => {
-    if (!bridge.isAndroid) return
-    void bridge.invoke<LockState>('lock_state').then(setLockState).catch(() => { /* 老版本没有这条命令 */ })
+  /**
+   * 「开启锁屏播放页需要两项权限」那张弹窗。
+   *
+   * 用户 2026-12-02：「点击开关以后在弹窗中显示，不要直接显示，他也不会去点」——
+   * 以前缺权限是常驻两行文字 + 两颗「去设置」，没人会去点。现在改成点开关才弹，
+   * 弹窗里逐项列清楚缺什么、点一下就跳到系统页，回来自动复检、齐了自动开。
+   */
+  const [permOpen, setPermOpen] = useState(false)
+  /** 弹窗开着的真值（effect 里的闭包只认 ref，避免拿到旧 state） */
+  const permOpenRef = useRef(false)
+  const setPermDialog = (v: boolean) => {
+    permOpenRef.current = v
+    setPermOpen(v)
+  }
+  const refreshLockState = async (): Promise<LockState | null> => {
+    if (!bridge.isAndroid) return null
+    try {
+      const s = await bridge.invoke<LockState>('lock_state')
+      setLockState(s)
+      return s
+    } catch {
+      return null /* 老版本没有这条命令 */
+    }
   }
   useEffect(() => {
-    refreshLockState()
+    void refreshLockState()
     refreshBattery()
     if (!bridge.isAndroid) return
     /*
-     * 从系统「权限管理」页退回来时刷一次。
+     * 从系统授权页回来时刷一次，并**把开关补上**。
      *
-     * 用户点「去开启」会被甩到小米的权限页，开完开关再回来——不刷的话
-     * 这里仍然写着「没打开」，用户会以为没生效、再去开一遍。
-     * WebView 里 useFocusEffect 不可靠，`visibilitychange` 是稳的。
+     * 两条通道都要挂：
+     * · `visibilitychange` —— 浏览器预览 / 桌面窗口切回来；
+     * · `app://resume` —— **安卓真机靠这个**。主 Activity 的 WebView 为了不让
+     *   JS 停摆，把 `onWindowVisibilityChanged` 恒写成 VISIBLE（见 MainActivity），
+     *   Chromium 认为文档一直可见 → `document.hidden` 永远是 false →
+     *   visibilitychange **一次都不触发**。用户从系统权限页回来时界面纹丝不动，
+     *   「授权成功、开关还是关的」就是这么来的（2026-12-02 真机实测）。
      */
-    const onVis = () => { if (!document.hidden) { refreshLockState(); refreshBattery() } }
-    document.addEventListener('visibilitychange', onVis)
-    return () => document.removeEventListener('visibilitychange', onVis)
+    const syncFromSystem = async () => {
+      const s = await refreshLockState()
+      refreshBattery()
+      if (!s || !permOpenRef.current) return
+      if (s.on) {
+        setPermDialog(false)
+        toast('锁屏播放页已开启')
+        return
+      }
+      /* 两项都齐了但开关还没开（prefOn 之前被关过）→ 直接补一把 */
+      if (s.saw !== false && !s.bgPopupMissing) {
+        try {
+          const r = await bridge.invoke<LockState>('lock_toggle')
+          setLockState(r)
+          if (r?.on) {
+            setPermDialog(false)
+            toast('锁屏播放页已开启')
+          }
+        } catch { /* 命令没了就保持现状 */ }
+      }
+    }
+    const onVisible = () => {
+      if (document.hidden) return
+      void syncFromSystem()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    const offResume = onNative('app://resume', () => { void syncFromSystem() })
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible)
+      offResume()
+    }
   }, [])
   const lockOn = !!lockState?.on
   /*
    * 缺「后台弹出界面」时**不许开**（用户 2026-11-29：没这个权限就别让锁屏开关打开）。
    *
    * 这项权限和悬浮窗一样是跨应用熄屏拉起的前置条件，缺了以后开关只是「假装开着」，
-   * 真熄屏时锁屏页会被系统拦掉 —— 比开不了更糟。所以开关变灰、点了只报缺哪一项，
-   * 下面常驻一行「去设置」给他入口（原生 lock_toggle 同样会拒，两边都不放行）。
+   * 真熄屏时锁屏页会被系统拦掉 —— 比开不了更糟。
+   *
+   * 注意 `bgPopupMissing` 只在 **MIUI 明确 deny** 时为真；华为/荣耀读不到这项
+   * （没有 10021），以前按「缺」处理导致开关永远打不开，现在只提示不拦。
    */
   const lockBlocked = lockState?.saw === false || !!lockState?.bgPopupMissing
   const toggleLockPage = async () => {
     try {
       const r = await bridge.invoke<LockState>('lock_toggle')
       setLockState(r)
-      /*
-       * 缺权限时不自动跳系统页（用户 2026-11-23：别帮我开，告诉我缺哪个）。
-       * 只在下面常驻一行「缺少权限：…」，他自己去系统设置里点。
-       */
-      if (r?.needPermission) {
-        toast(r.need === 'bgpopup'
-          ? '缺少「后台弹出界面」权限，开关保持关闭'
-          : '缺少「显示在其他应用上层」权限，开关保持关闭')
-      }
+      /* 缺权限：弹窗列清楚，别在设置页里常驻（用户 2026-12-02） */
+      if (r?.needPermission) setPermDialog(true)
     } catch { /* 命令不存在：保持不变 */ }
+  }
+  /** 弹窗里的「重新检测」：权限补齐就开，没补齐就留着弹窗把缺项标出来 */
+  const retryLock = async () => {
+    try {
+      const r = await bridge.invoke<LockState>('lock_toggle')
+      setLockState(r)
+      if (r?.on) {
+        setPermDialog(false)
+        toast('锁屏播放页已开启')
+      }
+    } catch { /* 保持现状 */ }
   }
   const openLockPerm = async () => {
     try {
@@ -240,13 +303,16 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
   /** 跳系统「显示在其他应用上层」授权页（锁屏页跨应用拉起的前置条件） */
   const openOverlayPerm = async () => {
     try {
-      await bridge.invoke('overlay_perm_open')
+      const r = await bridge.invoke<{ ok?: boolean }>('overlay_perm_open')
+      /* 原生三级兜底全灭才会是 false：明确告诉用户手动路径，别让他以为是点了没反应 */
+      if (r && r.ok === false) toast('没能打开系统页，请去 设置 → 应用 → 疏音 → 权限 里开启')
     } catch { /* 老包没有这条命令：让用户自己去系统设置 */ }
   }
   /** 跳「后台弹出界面」权限页（MIUI 权限编辑器 / 华为·荣耀应用启动管理 / 其他=应用详情） */
   const openBgPopupPerm = async () => {
     try {
-      await bridge.invoke('bgpopup_perm_open')
+      const r = await bridge.invoke<{ ok?: boolean }>('bgpopup_perm_open')
+      if (r && r.ok === false) toast('没能打开系统页，请去 设置 → 应用 → 疏音 → 权限 里开启')
     } catch { /* 老包没有这条命令：让用户自己去系统设置 */ }
   }
 
@@ -582,6 +648,7 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
        * 用户的意思是「我锁屏了以后再跳」，不是「我点开关你就跳」。
        */}
       {bridge.isAndroid && !isCar && (
+        <>
         <section className="set-group" data-pane="shell" data-sec="lock">
           <h3>锁屏</h3>
           <div className="set-row">
@@ -597,40 +664,68 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
             </button>
           </div>
           {/*
-           * 缺哪一项权限就直说哪一项（用户 2026-11-23：别帮我开，告诉我缺哪个我自己开）。
-           * 开关本身已经是关的（原生 `on` 里含权限），这里只负责把名字念出来。
+           * 缺权限**不在这一页常驻、也不写说明**（用户 2026-12-02：常驻行他也不会点，
+           * 开关下面那行小字也删掉——「他知道是什么」）。点开关才弹权限窗。
            */}
-          {lockState?.saw === false && (
-            <div className="set-row">
-              <span className="set-label">缺少权限：显示在其他应用上层</span>
-              <span className="set-ctl">
-                <button className="ghost-btn" onClick={() => void openOverlayPerm()}>去设置</button>
-              </span>
-            </div>
-          )}
-          {/* 「后台弹出界面」——锁屏的第二道闸（用户 2026-11-29 定案：锁屏两项 =
-              悬浮窗 + 后台弹窗，不是电池优化）。MIUI 读到 deny、华为读不到（默认拦）、
-              上次真被系统拦过（bgBlocked），都摆这一行给他入口。
-              **不再挂在 `lockOn` 上**：缺这项时开关根本打不开，挂在开关上就永远不出现，
-              用户连「去设置」的入口都没有。 */}
-          {lockState?.bgPopupNeed && (
-            <div className="set-row">
-              <span className="set-label">缺少权限：后台弹出界面</span>
-              <span className="set-ctl">
-                <button className="ghost-btn" onClick={() => void openBgPopupPerm()}>去设置</button>
-              </span>
-            </div>
-          )}
-          {/* 小米自己那道「显示在锁屏上」（10020）：原生绕不过去时才需要用户动手 */}
-          {lockOn && lockState?.miui && !lockState.bypass && lockState.allowed !== 'allow' && (
-            <div className="set-row">
-              <span className="set-label">缺少权限：显示在锁屏上</span>
-              <span className="set-ctl">
-                <button className="ghost-btn" onClick={() => void openLockPerm()}>去设置</button>
-              </span>
-            </div>
-          )}
         </section>
+
+        {/*
+         * 权限弹窗：点开关才出现（用户 2026-12-02）。
+         *
+         * 每项自带「去开启」——直接跳系统页，不用用户自己找；
+         * 从系统页回来时 `app://resume` 会重新检测，两项齐了就自动把开关打开、
+         * 这个窗自己关掉，用户不用再回来按一次。
+         */}
+        <Modal
+          open={permOpen}
+          title="开启锁屏播放页需要权限"
+          hint="跨应用熄屏时，锁屏页要盖在别的应用上面才打得开"
+          onClose={() => setPermDialog(false)}
+          footer={
+            <>
+              <button className="ghost-btn" onClick={() => setPermDialog(false)}>稍后</button>
+              <button className="primary-btn" onClick={() => void retryLock()}>已开启，重新检测</button>
+            </>
+          }
+        >
+          <div className="lock-perm">
+            <div className="lock-perm-row">
+              <div className="lock-perm-txt">
+                <b>显示在其他应用上层</b>
+                <span>让锁屏歌词能盖在微信、浏览器等应用之上</span>
+              </div>
+              {lockState?.saw
+                ? <span className="lock-perm-ok">已开启</span>
+                : <button className="ghost-btn" onClick={() => void openOverlayPerm()}>去开启</button>}
+            </div>
+            <div className="lock-perm-row">
+              <div className="lock-perm-txt">
+                <b>{lockState?.bgPopupUnknown ? '后台活动（应用启动管理）' : '后台弹出界面'}</b>
+                <span>
+                  {lockState?.bgPopupUnknown
+                    ? '华为 / 荣耀：应用启动管理里把疏音设为手动管理，允许后台活动'
+                    : '允许熄屏时从后台把锁屏页拉起来'}
+                </span>
+              </div>
+              {lockState?.bgPopupMissing
+                ? <button className="ghost-btn" onClick={() => void openBgPopupPerm()}>去开启</button>
+                : lockState?.bgPopupUnknown
+                  ? <button className="ghost-btn" onClick={() => void openBgPopupPerm()}>去查看</button>
+                  : <span className="lock-perm-ok">已开启</span>}
+            </div>
+            {/* 小米自己那道「显示在锁屏上」（10020）：原生绕不过去时才需要用户动手 */}
+            {lockState?.miui && !lockState.bypass && lockState.allowed !== 'allow' && (
+              <div className="lock-perm-row">
+                <div className="lock-perm-txt">
+                  <b>显示在锁屏上</b>
+                  <span>小米单独拦了这一项，需要在权限编辑器里允许</span>
+                </div>
+                <button className="ghost-btn" onClick={() => void openLockPerm()}>去开启</button>
+              </div>
+            )}
+          </div>
+        </Modal>
+        </>
       )}
 
       {/*

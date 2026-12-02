@@ -354,6 +354,8 @@ class PlatformLoginActivity : Activity() {
     private var qrPinAt = 0L
     /** 当前是不是 QQ 音乐的登录页（只有它需要钉码） */
     private var isQq = false
+    /** 顶栏「返回」：网页有历史时才能点（和 iOS 那颗按钮对齐） */
+    private var backView: TextView? = null
     private var spec: Spec? = null
     /** 打开时的 cookie 快照：判「变了」的基线 */
     private var baseline: Map<String, String> = emptyMap()
@@ -433,6 +435,29 @@ class PlatformLoginActivity : Activity() {
             maxLines = 3
             ellipsize = android.text.TextUtils.TruncateAt.END
         }.also { hintView = it; lastHint = sp.hint })
+        /*
+         * 返回上一页。
+         *
+         * 登录流程里经常要跳出去：网易云的「忘记密码」、酷我的「换个登录方式」、
+         * QQ 的授权页。以前这里只有「刷新」和「关闭」，跳进去之后退不回来，
+         * 只能把整个登录窗关掉从头再来（用户报的就是这个）。
+         * 系统返回键和这颗按钮走同一条逻辑，见 `onBackPressed`。
+         */
+        backView = TextView(this).apply {
+            text = "‹ 返回"
+            setTextColor(Color.parseColor("#4A4E57"))
+            textSize = 14f
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            isEnabled = false
+            setOnClickListener {
+                if (::web.isInitialized && web.canGoBack()) {
+                    web.goBack()
+                } else {
+                    finishWith(cancel = true)
+                }
+            }
+        }
+        bar.addView(backView)
         bar.addView(titleBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         /*
          * 重新加载。
@@ -528,10 +553,12 @@ class PlatformLoginActivity : Activity() {
                 super.onPageStarted(view, url, favicon)
                 unpinQr()
                 spec?.let { setHint(it.hint) }
+                syncBackView()
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                syncBackView()
                 // 页面每次导航都会换文档，注入的钩子跟着没了 → 每轮补一次
                 hookLoginButton()
                 /*
@@ -1207,7 +1234,27 @@ class PlatformLoginActivity : Activity() {
         finish()
     }
 
+    /** 顶栏「返回」的可点状态，只认网页历史。页面开始/结束时各同步一次。 */
+    private fun syncBackView() {
+        val b = backView ?: return
+        val can = ::web.isInitialized && web.canGoBack()
+        if (b.isEnabled == can) return
+        b.isEnabled = can
+        b.setTextColor(Color.parseColor(if (can) "#8C93A0" else "#4A4E57"))
+    }
+
     override fun onBackPressed() {
+        /*
+         * 先回网页历史，退到头了才关登录窗。
+         *
+         * 登录流程里经常要跳出去：网易云的「忘记密码」、QQ 的授权页、酷我的
+         * 「换个登录方式」。以前按返回是直接 finishWith，整个登录窗关掉，
+         * 用户只能从头再点一次登录（iOS 那边同样的毛病，两边一起改的）。
+         */
+        if (::web.isInitialized && web.canGoBack()) {
+            web.goBack()
+            return
+        }
         finishWith(cancel = true)
     }
 

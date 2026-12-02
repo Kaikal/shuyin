@@ -1150,6 +1150,16 @@ mod apple {
                     // 不需要 Rust 侧再持引用（block2 0.6 已移除 Block::new）
                     let block = block2::StackBlock::new(
                         move |_e: std::ptr::NonNull<AnyObject>| -> i64 {
+                            /*
+                             * 记一行「这条命令是从 MPRemoteCommandCenter 来的」。
+                             *
+                             * `dispatch` 只打 `smtc.cmd pause`，分不清是系统卡、
+                             * 耳机线控，还是别处转进来的（route 变化 / 中断）。
+                             * 2026-12-02 22:00 那次「自动接歌后 12 秒被暂停」，
+                             * 日志里只有 `smtc.cmd pause` 一行，查不出源头——
+                             * 有了这一行，下次至少能确定是系统媒体命令。
+                             */
+                            crate::append_log(&app2, &format!("smtc.rcc {act}"));
                             dispatch(&app2, act, None);
                             0
                         },

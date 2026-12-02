@@ -66,16 +66,9 @@ jobs:
           yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
           "$SDKMGR" "platforms;android-34" "build-tools;34.0.0" "platform-tools"
 
-      - name: Create debug keystore
-        run: |
-          mkdir -p "$HOME/.android"
-          if [ ! -f "$HOME/.android/debug.keystore" ]; then
-            keytool -genkeypair -v \
-              -keystore "$HOME/.android/debug.keystore" \
-              -storepass android -alias androiddebugkey -keypass android \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
-          fi
+      # 签名不再现场生成：仓库里 `app/keystore/debug.keystore` 是固定的交付密钥，
+      # build.gradle 优先用它。以前每次 runner 新生成一把，导致 CI 包与本地包
+      # 签名不同、互相覆盖安装失败（用户只能卸载重装）。
 
       # 注意用 bash 调而不是 ./gradlew：仓库里 gradlew 的模式是 100644
       # （没有执行位，Windows 上 git 不会保留），直接 ./gradlew 会 Permission denied。

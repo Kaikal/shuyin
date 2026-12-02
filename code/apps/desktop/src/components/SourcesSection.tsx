@@ -65,7 +65,6 @@ export function SourcesSection() {
   /** 导入弹窗：'url' 粘贴链接 / 'code' 粘贴代码 */
   const [importMode, setImportMode] = useState<'url' | 'code' | null>(null)
   const [importUrl, setImportUrl] = useState('')
-  const [importName, setImportName] = useState('')
   const [importCode, setImportCode] = useState('')
   const [importing, setImporting] = useState(false)
   /** 仓库目录预检结果：非空时弹窗切到「确认导入」这一步 */
@@ -138,7 +137,6 @@ export function SourcesSection() {
   const closeImport = useCallback(() => {
     setImportMode(null)
     setImportUrl('')
-    setImportName('')
     setImportCode('')
     setRepoItems(null)
     setRepoLabel('')
@@ -192,7 +190,8 @@ export function SourcesSection() {
             })
           }
         } else {
-          const p = await bridge.importSourceUrl(url, importName.trim() || undefined)
+          /* 名字交给脚本自己（URL 末段 / 脚本头 @name），不再让用户填 */
+          const p = await bridge.importSourceUrl(url)
           closeImport()
           await afterImport(p.split(/[\\/#]/).pop() ?? '音源', '')
         }
@@ -207,7 +206,9 @@ export function SourcesSection() {
     if (importMode === 'code') {
       setImporting(true)
       try {
-        const p = await bridge.importSourceText(importName.trim() || '导入的音源', importCode)
+        /* 名字取脚本头部的 @name（洛雪音源的通用约定），取不到才用兜底名 */
+        const nm = /@name\s+([^\n*]+)/.exec(importCode)?.[1]?.trim()
+        const p = await bridge.importSourceText(nm || '导入的音源', importCode)
         closeImport()
         await afterImport(p.split(/[\\/#]/).pop() ?? '音源', '')
       } catch (e) {
@@ -216,7 +217,7 @@ export function SourcesSection() {
         setImporting(false)
       }
     }
-  }, [importMode, importUrl, importName, importCode, importing, repoItems, afterImport, closeImport])
+  }, [importMode, importUrl, importCode, importing, repoItems, afterImport, closeImport])
 
   const remove = useCallback(async (s: LoadedSource) => {
     const ok = await confirm({
@@ -317,10 +318,10 @@ export function SourcesSection() {
           <button className="primary-btn" onClick={() => void importFiles()}>
             <IconImport width={13} height={13} /> 选择脚本文件
           </button>
-          <button className="ghost-btn" onClick={() => { setImportName(''); setImportUrl(''); setImportMode('url') }}>
+          <button className="ghost-btn" onClick={() => { setImportUrl(''); setImportMode('url') }}>
             从链接导入
           </button>
-          <button className="ghost-btn" onClick={() => { setImportName(''); setImportCode(''); setImportMode('code') }}>
+          <button className="ghost-btn" onClick={() => { setImportCode(''); setImportMode('code') }}>
             粘贴代码
           </button>
         </div>
@@ -435,14 +436,6 @@ export function SourcesSection() {
             </>
           ) : (
             <>
-              <label className="src-field">
-                <span>音源名称（可留空，默认用文件名）</span>
-                <input
-                  className="text-input" value={importName} spellCheck={false}
-                  placeholder="例如：某音源"
-                  onChange={e => setImportName(e.target.value)}
-                />
-              </label>
               {importMode === 'url' ? (
                 <label className="src-field">
                   <span>脚本地址</span>

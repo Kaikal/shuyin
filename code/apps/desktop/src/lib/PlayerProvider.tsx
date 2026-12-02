@@ -368,11 +368,29 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       loadingRef.current = false
       setLoading(false)
       void bridge.playerState().then(st => {
-        /* 原生其实在放 / 已经有长度：说明这次加载是成的，只是事件没送到，别报错 */
-        if (st.playing || st.duration > 0) return
-        setLastError('「正在解析播放地址」卡住了：网络或音源没响应，再点一次播放试试')
-      }).catch(() => {})
-    }, 15000)
+        /*
+         * 原生确实在响（或者进度已经在走）：说明这次加载是成的，只是事件没送到。
+         *
+         * **不能拿 `duration > 0` 当判据**：在线曲目下发时带着平台的
+         * `durationHint`，加载再怎么失败这个时长也一直在，照它判等于永远不判失败。
+         */
+        if (st.playing || st.position > 1) return
+        /* 暂停态那一轮（`autoplay=false`）本来就该没声音，不算失败 */
+        if (autoCancel.current) return
+        /*
+         * 等了二十秒还没出声、没报错、也没进度：**这一首不能就这么僵在这儿**。
+         *
+         * 以前这里只弹一句「再点一次播放试试」——用户点了歌，看到转圈，然后
+         * 什么都没有；再点可能还是什么都没有。现在把它交给兜底出口：先按当前
+         * 进度重载一次（多半是取链 / 建流卡住），还不行就跳下一首。
+         */
+        setLastError('加载超时，正在换源重试…')
+        salvageRef.current?.('loadtimeout')
+      }).catch(() => {
+        /* 连原生都问不到：同样按失败处理，别让这一首把播放停住 */
+        salvageRef.current?.('loadtimeout')
+      })
+    }, 20000)
   }, [])
   const stopLoading = useCallback(() => {
     loadingRef.current = false
@@ -403,8 +421,6 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   /** 当前曲目是否在线——失败处理要区分：在线取链失败不自动跳歌 */
   const curOnlineRef = useRef(false)
   const lastPlayedIndex = useRef(-1)
-  /** 连续播放失败计数：>3 就停下，避免整队列坏文件时疯狂跳歌 */
-  const failCount = useRef(0)
   /**
    * 在线曲目「所有音源 + 所有平台都试过仍取不到链」时的自杀倒计时（3 秒）。
    *
@@ -430,6 +446,49 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const trialRetry = useRef<{ key: string; n: number }>({ key: '', n: 0 })
   /** 本轮连续失败次数（成功出声/取链成功即清零）：跳满一整圈还不行就停，别无限跳 */
   const pullFail = useRef(0)
+  /**
+   * 这一轮「已经确认放不了」的曲目（`trackKey`）。
+   *
+   * 兜底跳转靠它避开：一首失败 → 跳下一首；下一首也失败 → 再跳，
+   * **绝不绕回刚刚已经试死的那几首**（否则整圈转回来又是一轮无效加载）。
+   * 整圈都标死 = 不是某首歌的问题（断网 / 音源全挂 / 队列全是过期记录），
+   * 这时停下来说一句，比把 500 首刷一遍更像话。
+   * 真的出声了 / 用户重新点名一首就清空（见 playing effect 与 `resumeIntent`）。
+   */
+  const deadKeys = useRef<Set<string>>(new Set())
+  /**
+   * 当前这首「自救」了几次：0=还没救，1=已按当前进度重载过一次（绕过缓存），
+   * 再坏就干脆跳走。**按曲目记**：换歌清零，同一首不重复白救。
+   */
+  const rescue = useRef<{ key: string; n: number }>({ key: '', n: 0 })
+  /**
+   * 上一次处理过的原生错误。
+   *
+   * 安卓的 `error` 字段在重新 prepare 之前**每一帧都会重复出现**（`errorText`
+   * 是持久字段，不是一次性），不去重的话兜底会在 250ms 内连跳两首。
+   * 同一首 + 同一条文案，4 秒内只处理一次。
+   */
+  const errSeen = useRef<{ key: string; text: string; at: number }>({ key: '', text: '', at: 0 })
+  /**
+   * 卡死检测（看门狗里维护）：原生说在播、位置却连续不动。
+   *
+   * 流断在半路时最常见：`playing` 还是 true、`duration` 也还在，只是永远停在
+   * 同一秒——以前没有任何路径能发现它，用户看到的就是「放着放着就卡住不动了，
+   * 得自己点下一首」。20 秒不动 → 先在原地踢一脚（seek），还不动 → 走兜底。
+   */
+  const stall = useRef<{ key: string; pos: number; at: number; n: number }>({ key: '', pos: -1, at: 0, n: 0 })
+  /**
+   * 「这首歌放不了」的唯一出口（实现在文件后段，事件流 / 加载兜底定时器通过它调用）。
+   *
+   * 为什么用 ref 转一道：完整的兜底要动 `advanceToPlayable` / `startLoad`，
+   * 它们声明在那些 effect **后面**。沿用 `skipToNext` / `syncNativeIndex` 那套做法。
+   */
+  const salvageRef = useRef<((reason: string) => void) | null>(null)
+  /**
+   * 「跳到一个还能试的下一首」（跳过已经标死的）。
+   * 与用户按的「下一首」不同：那个是**如实**走一步，哪怕这首刚才失败过也允许再试。
+   */
+  const skipToPlayableRef = useRef<((from: number, reason: string) => void) | null>(null)
   /**
    * 「这一轮加载我不想让它出声」。
    *
@@ -474,6 +533,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const resumeIntent = useCallback(() => {
     autoCancel.current = false
     bumpEpoch()
+    /*
+     * 用户重新点名播放：把之前标死的曲目放出来重试。
+     *
+     * 他可能刚连上网络 / 刚换了音源脚本 / 刚发现是会员到期。「标死」只在
+     * 这一轮自动跳转里有意义，不能变成永久黑名单。
+     */
+    if (deadKeys.current.size) deadKeys.current.clear()
+    rescue.current = { key: '', n: 0 }
   }, [bumpEpoch])
   /**
    * 刚下发的 seek 目标。
@@ -707,6 +774,19 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       /* 本地曲目交给原生直接读文件，这一下就算「已加载」 */
       loadedRef.current = key
       void bridge.playFile(track.path, index, { ...opts, startAt: startAtNow(), autoplay: (opts?.autoplay ?? true) && !autoCancel.current, epoch: ep })
+        .catch(e => {
+          /*
+           * 命令本身没落下去（原生崩了 / 文件读不了 / 桥断了）。
+           *
+           * 以前这里是 `void` 一个没有 catch 的 Promise：异常被吞掉，前端以为
+           * 「已经交给原生」，于是没有转圈、没有提示、没有下一首——用户看到的是
+           * 「点了没反应」，而且点几次都一样。交给兜底出口。
+           */
+          if (seq !== onlineSeq.current) return
+          void bridge.trace(`playfile throw idx=${index} ${String(e).slice(0, 60)}`)
+          loadedRef.current = null
+          salvageRef.current?.(`playfile:${String(e).slice(0, 40)}`)
+        })
       return
     }
 
@@ -802,6 +882,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           .catch(() => {})
         loadedRef.current = trackKey(track)
         void bridge.playFile(hit, index, { ...opts, startAt: startAtNow(), autoplay: (opts?.autoplay ?? true) && !autoCancel.current, epoch: ep })
+          .catch(e => {
+            if (seq !== onlineSeq.current) return
+            void bridge.trace(`playfile(cache) throw idx=${index} ${String(e).slice(0, 60)}`)
+            loadedRef.current = null
+            salvageRef.current?.(`playfile-cache:${String(e).slice(0, 40)}`)
+          })
         return
       }
       resolvePlayUrl(track, {
@@ -869,6 +955,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             autoplay: (opts?.autoplay ?? true) && !autoCancel.current,
             /* 这一轮出发时的代号：比它新的暂停/播放已经发生时，原生会强制静音 */
             epoch: ep,
+          }).catch(e => {
+            if (seq !== onlineSeq.current) return
+            void bridge.trace(`playurl throw idx=${index} ${String(e).slice(0, 60)}`)
+            loadedRef.current = null
+            salvageRef.current?.(`playurl:${String(e).slice(0, 40)}`)
           })
           /*
            * 出链成功就顺手在后台存一份，下次秒开。15 秒后才起手：前十几秒的带宽
@@ -952,8 +1043,18 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
            * 转圈失败、再排下一跳。`autoCancel` 就是「用户最后一下是停」，它既然
            * 立着，这里就不能排（真要让它在加载完之后播，用户再点一下就行）。
            */
+          const qLen = Math.max(queueLenRef.current, 1)
           const canSkip = !opts?.restore && !autoCancel.current
-            && queueLenRef.current > 1 && pullFail.current <= 5 && skipToNext.current != null
+            && qLen > 1 && pullFail.current <= Math.min(qLen, 12) && skipToNext.current != null
+          /*
+           * 「跳多少首才认命」按**队列长度**算，不再写死 5 首。
+           *
+           * 原来固定 5：一个 100 首的歌单里前 5 首恰好都是没资源的冷门歌，播放器
+           * 就永远停在第 5 首上——后面 95 首能放的歌一首也听不到。现在给到「整圈」
+           * 或 12 首（先到哪个算哪个）：12 是给「断网 / 音源全挂」留的止损线，
+           * 免得 500 首每首等 3 秒一路刷到底。
+           */
+          deadKeys.current.add(key)
           /* 取链失败也要留痕：不然「点了下一首就没声音」只能靠猜是网络还是音源 */
           void bridge.trace(
             `loadfail ep=${ep} idx=${index} why=${why} pull=${pullFail.current} skip=${canSkip ? 1 : 0}`
@@ -990,8 +1091,19 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                 return
               }
               void bridge.trace(`skipfail ep=${ep} idx=${index} pull=${pullFail.current}`)
-              skipToNext.current?.(index)
-            }, 3000)
+              /*
+               * 走「跳到下一首还能试的」那条路（见 `skipToPlayable`）：
+               * 它会把已经标死的曲目一路跳过去，整圈都死才停手。
+               * 直接调 `next` 只会走一步，下一首如果也是过期记录，就再等 3 秒
+               * 失败一次——用户听到的是一串「滴、滴、滴」的空转。
+               */
+              skipToPlayableRef.current?.(index, 'loadfail')
+            }, /*
+                * 第一首失败给 3 秒（用户能看清提示），连续失败就快速越过。
+                *
+                * 一个歌单里连着几首冷门歌都没资源时，每首等 3 秒 + 取链 11 秒
+                * 的话，用户要干等一分多钟才听到第一首能放的。音乐播放器不该这样。
+                */ pullFail.current <= 2 ? 3000 : 800)
           }
         })
     })
@@ -1276,6 +1388,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           sleep?: number; sleep_track?: boolean
           /** 原生手里「下一首预告表」还剩几首（见 PlaybackService.push） */
           pf?: number
+          /**
+           * 原生**当前装着**的是第几首。
+           *
+           * 曲末这一帧不能少了它：relay 接歌会先把它推到新歌，`ended` 随后才到，
+           * 只看 `ended` 会多跳一首（见下面 ended 分支的注释）。
+           */
+          index?: number
         }
         /*
          * 定时关闭的剩余时间：只在**真的变了**的时候写 state。
@@ -1448,25 +1567,107 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         } else {
           commitSnapshot({ ...snapRef.current, playing: settlePlaying(p.playing), duration: p.duration, volume: p.volume, buffered: p.buffered ?? 0 })
         }
-        // 播放失败：提示 + 自动跳下一首（连续失败 3 次后停止，避免疯狂跳歌）
-        if (p.error) setLastError(p.error)
+        /*
+         * 播放失败：**弹提示之外，必须有人接着往下走**。
+         *
+         * 这是「音乐播不好，功能再多也没用」那条反馈的核心：原生说这一首加载
+         * 失败（解码不了 / 403 防盗链 / 直链过期 / 拉流中断）之后，前端以前只把
+         * 文案贴到界面上，然后就什么都不做了——歌停在那儿，用户得自己点下一首。
+         * 三端都这样（Rust 的 `error` 与安卓的 `errorText` 走的是同一个字段）。
+         *
+         * 现在交给 `salvage`：先按当前进度重载一次（绕过缓存，坏的可能恰恰是
+         * 落盘的那份），还不行就跳下一首。
+         */
+        if (p.error) {
+          setLastError(p.error)
+          const here = curLoad.current
+          const at = typeof p.index === 'number' ? p.index : -1
+          /*
+           * 报错的是不是「我正在等的这首」。
+           *
+           * 换歌窗口里，上一首的失败帧会在新歌已经开始加载之后才到（Rust 那边
+           * 用户点的那首失败时会把下标清成 -1，安卓则可能还报着旧下标）。
+           * 拿旧歌的错误去救新歌，等于把刚点的那首白重载一遍。
+           */
+          const stale = !!here && at >= 0 && at !== here.index
+          /*
+           * 还在出声、位置也在走：这是「缓冲中 / 原生自己在重试」。
+           *
+           * 安卓断网时会把 `errorText` 写成「网络中断，恢复后自动继续播放」，
+           * 但播放器本身还在 NetTolerantPolicy 的窗口里重试（`wantPlay` 保持
+           * true）。这时候前端要是急着重载，反而把一次可能自愈的抖动变成
+           * 「歌断了、重新取链、再断」。**能自己扛的就别插手。**
+           */
+          const rolling = p.playing && p.position > 1
+          const netish = /网络|超时|中断|连接|timeout|connection|network/i.test(p.error)
+          if (here && !stale && !autoCancel.current) {
+            const k = trackKey(here.track)
+            const text = p.error
+            const now = Date.now()
+            const seen = errSeen.current
+            /*
+             * 去重：安卓的 `errorText` 是**持久字段**，在新的 prepare 之前每 250ms
+             * 都会重复出现。不挡的话第一帧就开始救、第二帧就判「救不活」跳走了。
+             */
+            if (seen.key !== k || seen.text !== text || now - seen.at > 4000) {
+              errSeen.current = { key: k, text, at: now }
+              if (netish && rolling) {
+                /* 还在响：让原生自己扛过这一波 */
+                void bridge.trace(`err net-rolling idx=${here.index}`)
+              } else if (netish) {
+                /*
+                 * 真断了（已经没声）：**换源救不了，是网没了**。
+                 *
+                 * 记住这一首等网络回来自动重来（`failRetry` + `netBack`），
+                 * 同时跳到下一首——播放列表里很可能有缓存过 / 本地的歌，
+                 * 不能因为一首在线歌没网就让整队停在这儿。
+                 */
+                failRetry.current = { track: here.track, index: here.index, at: Date.now(), n: 0 }
+                deadKeys.current.add(k)
+                void bridge.trace(`err net idx=${here.index} → skip`)
+                skipToPlayableRef.current?.(here.index, 'net-err')
+              } else {
+                void bridge.trace(`err idx=${here.index} rescue=${rescue.current.key === k ? rescue.current.n : 0} msg=${text.slice(0, 50)}`)
+                salvageRef.current?.(`native:${text.slice(0, 30)}`)
+              }
+            }
+          }
+        }
         if (p.ended) {
           /*
-           * 放完自动接下一首：**副作用放在 updater 外面**（同 commitQueue 的注释）。
-           * `p.ended` 是原生每一帧都可能带着的标志，updater 一旦被 React 重放，
-           * 就会多接一首、多一次「换歌前的静音」。
+           * **先确认这一帧的 ended 说的是「当前这首」。**
+           *
+           * 原生 relay 接歌的瞬间会先把 `index` 推到新歌，上一首的 `end` 事件随后才到，
+           * 于是这一帧是「新下标 + 旧位置」的混合体。2026-12-02 22:00 的日志就是：
+           *
+           *   end idx=24 pos=180.82/180.00   ← 24=刚接上的牡丹亭，180 秒是九九女儿红
+           *   trace load ep=8 idx=0 why=next ← 前端照着 24 又跳一首，牡丹亭一秒没播
+           *
+           * 用户听到的就是「自动接上的那首直接没了 / 上一首没播完」。
+           * 只要原生报的下标不是前端认为在播的那首，就说明已经接上了，这一帧丢弃。
            */
-          const n = advance(queueRef.current)
-          if (!n) {
-            void bridge.stop()
+          const at = p.index
+          const cur = queueRef.current.index
+          if (typeof at === 'number' && at >= 0 && at !== cur) {
+            void bridge.trace(`ended ignored at=${at} cur=${cur}`)
           } else {
-            const { event: _e, ...rest } = n
-            const t = rest.queue[rest.index]
-            if (t) {
-              lastPlayedIndex.current = rest.index
-              loadedRef.current = trackKey(t)
-              commitQueue(rest)
-              startLoad(t, rest.index, { why: 'ended' })
+            /*
+             * 放完自动接下一首：**副作用放在 updater 外面**（同 commitQueue 的注释）。
+             * `p.ended` 是原生每一帧都可能带着的标志，updater 一旦被 React 重放，
+             * 就会多接一首、多一次「换歌前的静音」。
+             */
+            const n = advance(queueRef.current)
+            if (!n) {
+              void bridge.stop()
+            } else {
+              const { event: _e, ...rest } = n
+              const t = rest.queue[rest.index]
+              if (t) {
+                lastPlayedIndex.current = rest.index
+                loadedRef.current = trackKey(t)
+                commitQueue(rest)
+                startLoad(t, rest.index, { why: 'ended' })
+              }
             }
           }
         }
@@ -1522,6 +1723,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      */
     const netBack = () => {
       const f = failRetry.current
+      /*
+       * 网络回来：断网期间标死的那些歌要放出来重试。
+       * 它们当时的失败**不是歌的问题**，是网的问题。
+       */
+      if (deadKeys.current.size) {
+        deadKeys.current.clear()
+        rescue.current = { key: '', n: 0 }
+      }
       if (!f || loadingRef.current) return
       retryTries.current = { key: '', n: 0 }
       failRetry.current = { ...f, at: 0 }
@@ -1584,6 +1793,42 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         const waiting = loadIndex.current
         const idxOk = waiting == null || typeof st.index !== 'number' || st.index === waiting
         if (loadingRef.current && idxOk && (st.playing || st.duration > 0)) stopLoading()
+        /*
+         * **卡死兜底：原生说在播，位置却一直不动。**
+         *
+         * 「放着放着就停了」里最难查的一种：没有 `error`、没有 `ended`，
+         * `playing` 一直是 true，只是永远停在同一秒。Rust 的 sink 空转、安卓的
+         * 流断在半路，两边都会长成这个样子。以前没有任何路径能发现它，
+         * 用户只能自己点下一首——这正是「音乐播不好」的那一类。
+         *
+         * 规则保守一点，别误伤弱网缓冲：
+         *   · 20 秒位置不动（±0.4s）→ 先在原地 seek 一脚，多半能踢活；
+         *   · 再 20 秒还不走 → 交给兜底（重载 → 换源 → 跳走）。
+         * 暂停 / 加载中 / 用户按了停，一律不判。
+         */
+        {
+          const s = stall.current
+          const k = curLoad.current ? trackKey(curLoad.current.track) : ''
+          const active = st.playing && !loadingRef.current && !autoCancel.current && k !== ''
+          if (!active) {
+            if (s.key !== '' || s.pos >= 0) stall.current = { key: '', pos: -1, at: 0, n: 0 }
+          } else if (s.key !== k || s.pos < 0) {
+            stall.current = { key: k, pos: st.position, at: Date.now(), n: 0 }
+          } else if (Math.abs(st.position - s.pos) > 0.4) {
+            /* 还在走：只刷新时间，保留「已经踢过一脚」的次数 */
+            stall.current = { key: k, pos: st.position, at: Date.now(), n: s.n }
+          } else if (Date.now() - s.at > 20000) {
+            if (s.n < 1) {
+              stall.current = { key: k, pos: st.position, at: Date.now(), n: 1 }
+              void bridge.trace(`stall seek idx=${curLoad.current?.index} pos=${st.position.toFixed(1)}`)
+              void bridge.seek(st.position).catch(() => {})
+            } else {
+              stall.current = { key: k, pos: st.position, at: Date.now(), n: 0 }
+              void bridge.trace(`stall salvage idx=${curLoad.current?.index} pos=${st.position.toFixed(1)}`)
+              salvageRef.current?.('stall')
+            }
+          }
+        }
         /* 用户刚点完、在等原生回声：别抢方向盘 */
         if (playWant.current) return
         /*
@@ -2789,42 +3034,34 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  /* 播放失败自动跳过 + 提示自动消失 */
+  /* 提示自动消失 */
   useEffect(() => {
     if (!lastError) return
-    /**
-     * 在线曲目的跳过**不在这条链上**：它由 startLoad 的 catch 排 3 秒倒计时
-     * （见那里注释，用户 2026-11-01 要求「所有音源和平台都试了还是没有就自动下一首」）。
-     * 这里只处理本地坏文件：700ms 一跳，连续 3 次停手，避免整队列坏文件疯狂跳歌。
+    /*
+     * **这里不再负责「自动跳下一首」。**
+     *
+     * 以前本地坏文件靠这条 effect 排 700ms 一跳（`failCount` 连挂 3 次停手），
+     * 在线曲目靠 `startLoad` 的 catch 排 3 秒一跳——两条独立的跳转路径，
+     * 谁也不管谁，用户按了暂停也照样跳（2026-11-22 反馈）。
+     * 现在所有「这首放不了」统一交给 `salvage`：先重载一次，再跳，且只在
+     * 用户没有按停的时候动手。这里只保留「提示会自己消失」。
      */
-    const onlineNow = curOnlineRef.current
-    const skip = onlineNow ? 0 : window.setTimeout(() => {
-      if (failCount.current < 3) {
-        failCount.current += 1
-        const st = skipNext(queueRef.current)
-        if (!st) return
-        const { event: _e, ...rest } = st
-        const t = rest.queue[rest.index]
-        if (!t) return
-        lastPlayedIndex.current = rest.index
-        loadedRef.current = trackKey(t)
-        resumePos.current = 0
-        commitQueue(rest)
-        startLoad(t, rest.index, { why: 'badfile' })
-      } else {
-        failCount.current = 0
-        void bridge.stop()
-      }
-    }, 700)
-    const hide = window.setTimeout(() => setLastError(null), onlineNow ? 12_000 : 5000)
-    return () => { if (skip) clearTimeout(skip); clearTimeout(hide) }
+    const hide = window.setTimeout(() => setLastError(null), 8000)
+    return () => clearTimeout(hide)
   }, [lastError])
 
-  /* 播成功后重置失败计数 */
+  /* 真的出声了：把「连续失败」和「自救记录」清零 */
   useEffect(() => {
     if (snapshot.playing) {
-      failCount.current = 0
       pullFail.current = 0
+      rescue.current = { key: '', n: 0 }
+      /*
+       * **不清 `deadKeys`。**
+       *
+       * 这首能放不代表刚标死的那首能放。清了的话会形成死循环：
+       * A 坏 → 跳 B → B 一出声就把 A 的标记抹掉 → 再轮回到 A 又试一遍 → 又坏。
+       * 只有用户重新点名（`resumeIntent`）或网络回来（`netBack`）才允许重试旧曲。
+       */
     }
   }, [snapshot.playing])
 
@@ -2865,6 +3102,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     failRetry.current = null
     retryTries.current = { key: '', n: 0 }
     playWant.current = null
+    /* 用户主动停止：兜底这套「标死 / 自救」记录全部作废，下一次点歌是全新的开始 */
+    deadKeys.current.clear()
+    rescue.current = { key: '', n: 0 }
+    stall.current = { key: '', pos: -1, at: 0, n: 0 }
+    errSeen.current = { key: '', text: '', at: 0 }
     /*
      * 「已加载」这一笔要抹掉：原生那边刚被 stop 掉了，播放器已经不在。
      * 留着它，用户再点播放会走「原生手里就是这首 → 一个 resume 就够了」那条捷径，
@@ -3009,6 +3251,124 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
   /* 取链失败倒计时要能调到「下一首」：`next` 定义在 startLoad 之后，用 ref 转一道 */
   skipToNext.current = next
+
+  /**
+   * 跳到「下一个还能试的」曲目——**自动兜底专用**，不是用户按的那个「下一首」。
+   *
+   * 区别只有一点：它会把 `deadKeys` 里已经确认放不了的曲目一路跳过去。
+   * 用户按的「下一首」是如实的下一步（哪怕这首刚失败过，也允许他再试一次）。
+   *
+   * 整圈都标死 = 不是某一首的问题（断网 / 音源全挂 / 队列里全是过期记录）：
+   * 停下来明说一句，比把几百首挨个转圈更有用。`deadKeys` 这时保留，
+   * 等用户重新点一首 / 网络恢复再清（见 `resumeIntent`、`netBack`）。
+   */
+  const skipToPlayable = useCallback((from: number, reason: string) => {
+    const q0 = queueRef.current
+    const n = q0.queue.length
+    if (n <= 1) {
+      /*
+       * 只有这一首：跳无可跳。**不要 `stop()`**——
+       * 断网 / 平台临时抽风这种情况下，原生手里那台播放器还挂着网络自愈
+       * （安卓的 `netWatch`、Rust 的 relay 重试），停掉它就彻底没救了。
+       * 留着播放器、把话说清楚：用户点播放会重新走一遍完整加载。
+       */
+      setLastError('这首暂时放不了：网络或音源没响应，恢复后点播放重试')
+      return
+    }
+    let cur: QueueState = { ...q0, index: Math.max(0, Math.min(from, n - 1)) }
+    const start = cur.index
+    let jumped = 0
+    for (let step = 0; step < n; step++) {
+      const st = skipNext(cur)
+      if (!st) break
+      const { event: _e, ...rest } = st
+      /* 绕回起点：整圈都看过了，别再转第二圈 */
+      if (rest.index === start) break
+      const t = rest.queue[rest.index]
+      if (!t) { cur = rest; continue }
+      if (deadKeys.current.has(trackKey(t))) { jumped += 1; cur = rest; continue }
+      lastPlayedIndex.current = rest.index
+      loadedRef.current = trackKey(t)
+      resumePos.current = 0
+      commitQueue(rest)
+      void bridge.trace(`skip-> idx=${rest.index} from=${from} reason=${reason} dead=${jumped}`)
+      startLoad(t, rest.index, { why: `skip:${reason}` })
+      return
+    }
+    /*
+     * 整圈都标死了。**停在这里，但把话说清楚**。
+     *
+     * 「停」本身是必要的：不断往下跳的话，用户看到的是一首接一首地转圈，
+     * 音乐始终没有，还耗流量；而且永远停不下来（这就是 2026-11-22 用户报的
+     * 「一串歌排着队转圈」）。但必须告诉他为什么，以及下一步该做什么。
+     */
+    void bridge.trace(`skip-> 整圈都放不了 n=${n} reason=${reason}`)
+    setLastError('这一轮的歌都放不了：可能是网络或音源出了问题，恢复后点播放重试')
+  }, [commitQueue, startLoad])
+
+  /**
+   * 「这一首放不了」的唯一出口。
+   *
+   * 所有能判出「这首没救了」的地方都往这里送：原生报错（解码失败 / 403 /
+   * 直链过期）、加载超时、播放卡死、`play_url` 命令本身失败。
+   *
+   * 两段式，宁可多给一次机会也不要直接跳：
+   *   1. **第一次**：按当前进度重载一遍，`bypassCache` 绕开本地缓存——
+   *      坏掉的多半就是落盘的那份（直链过期落下来的半截文件 / 旧档位）。
+   *   2. **第二次**：标死，跳到下一首还能试的。
+   * 用户按了暂停 / 停止时不接管（`autoCancel`），他想停就停着。
+   */
+  const salvage = useCallback((reason: string) => {
+    const here = curLoad.current
+    if (!here) return
+    /** 用户最后一下是「停」：不许自作主张再出声 */
+    if (autoCancel.current) return
+    /*
+     * 「失败的那首」和「界面高亮的那首」可能已经不是同一首了。
+     *
+     * 换歌窗口里 `curLoad` 还指着上一首、队列已经被用户/原生挪走；拿旧下标去
+     * 重载会把**用户已经切走的那首**又放回来——声音和封面直接分家，比不救更糟。
+     * 以界面为准：用户看到的是哪首，就救哪首。
+     */
+    const q = queueRef.current
+    const track = q.index === here.index ? here.track : q.queue[q.index]
+    const index = q.index === here.index ? here.index : q.index
+    if (!track) return
+    const k = trackKey(track)
+    /*
+     * 一眼就知道救不回来的，别再浪费一轮：
+     *   · 本地文件：解码失败 / 文件被删 / 路径失效 —— 重载同一个文件结果一样，
+     *     换源重试（`bypassCache`）对本地曲目也毫无意义；
+     *   · 明确是「解码不了 / 不是音频」的在线错误 —— 换一条链才有用，
+     *     同一份内容重来一遍还是失败。
+     */
+    const hopeless = !isOnlineTrack(track)
+      || /解码|损坏|不是音频|找不到|不存在|无法打开/i.test(reason)
+    if (rescue.current.key !== k) rescue.current = { key: k, n: 0 }
+    if (rescue.current.n < 1 && !hopeless) {
+      rescue.current.n = 1
+      const snap = snapRef.current
+      /*
+       * 从「刚才听到的地方」接着放，别把整首重来一遍。
+       * 快到最后几秒了就从 0 开始（否则重载完立刻又 ended，等于白跳一次）。
+       */
+      const pos = snap.position > 5 && snap.position < Math.max(0, snap.duration - 5) ? snap.position : 0
+      void bridge.trace(`salvage retry idx=${index} why=${reason} pos=${pos.toFixed(1)}`)
+      setLastError(null)
+      setOnlineNotice('这首歌有点问题，已自动换源重试…')
+      startLoad(track, index, { why: `salvage:${reason}`, bypassCache: true, startAt: pos })
+      return
+    }
+    /* 救过一次还是不行：这一首确定废了 */
+    deadKeys.current.add(k)
+    void bridge.trace(`salvage skip idx=${index} why=${reason}`)
+    setLastError(null)
+    setOnlineNotice('这首暂时放不了，已跳到下一首')
+    skipToPlayable(index, reason)
+  }, [startLoad, skipToPlayable])
+
+  salvageRef.current = salvage
+  skipToPlayableRef.current = (from: number, reason: string) => skipToPlayable(from, reason)
 
   const prev = useCallback(() => {
     resumeIntent()

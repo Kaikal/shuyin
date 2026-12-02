@@ -123,8 +123,16 @@ class MainActivity : Activity() {
      */
     private var webRebuilds = 0
 
-    /** SAF 选文件的等待者：pick_playlist_file 是同步命令模型，安卓的选文件是异步回调，中间靠这个搭桥 */
-    private var pickResolve: ((String?) -> Unit)? = null
+    /**
+     * SAF 选文件的等待者：pick_playlist_file 是同步命令模型，安卓的选文件是异步回调，中间靠这个搭桥。
+     *
+     * 回调两个参数：`content://` URI 与原始文件名。**必须带名字** ——
+     * 前端契约是 `{path, name}`（桌面/iOS 的 `pick_playlist_file` 就是这么回的），
+     * 只回一个裸字符串会让 `picked.path` 变成 undefined，invoke 参数里 path 键被
+     * 整个丢掉，原生收到空串后 `File("").readBytes()` 报
+     * `open failed: ENOENT (No such file or directory)`（用户 2026-12-02 报的就是这个）。
+     */
+    private var pickResolve: ((String?, String?) -> Unit)? = null
 
     /**
      * SAF 选**音源脚本**的等待者（`import_source_files`，设置 → 音源 → 选择脚本文件）。
@@ -304,7 +312,7 @@ class MainActivity : Activity() {
     }
 
     /** 打开系统文件选择器（歌单导入）。回调结果在 onActivityResult 里交给 pickResolve */
-    fun pickPlaylistFile(cb: (String?) -> Unit) {
+    fun pickPlaylistFile(cb: (String?, String?) -> Unit) {
         pickResolve = cb
         val intent = android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(android.content.Intent.CATEGORY_OPENABLE)
@@ -312,13 +320,34 @@ class MainActivity : Activity() {
             putExtra(android.content.Intent.EXTRA_MIME_TYPES, arrayOf(
                 "application/json", "text/*", "application/octet-stream", "*/*",
             ))
+            /* 部分 ROM（含鸿蒙文件管理）不显式给读权限时，回调拿到的 URI 打不开 */
+            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         try {
             startActivityForResult(intent, 4101)
         } catch (e: Exception) {
             pickResolve = null
-            cb(null)
+            cb(null, null)
         }
+    }
+
+    /**
+     * 从 DocumentsProvider 查显示名。
+     *
+     * 歌单导入与音源导入都要它：WebView 里切 basename 会拿到百分号编码或一串数字 id，
+     * `.lxmc` 的判定、音源清单名、最近导入列表全都靠这个名字。
+     */
+    private fun displayNameOf(uri: android.net.Uri, fallback: String): String {
+        var name = ""
+        try {
+            contentResolver.query(
+                uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null,
+            )?.use { c -> if (c.moveToFirst() && !c.isNull(0)) name = c.getString(0) ?: "" }
+        } catch (_: Exception) { /* 查不到名字不影响导入 */ }
+        if (name.isBlank()) {
+            name = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: fallback
+        }
+        return name
     }
 
     /**
@@ -584,26 +613,26 @@ class MainActivity : Activity() {
                 return
             }
             val uri = data.data!!
-            /* 文件名从 DocumentsProvider 查 DISPLAY_NAME：音源清单用它当名字，
-               拿不到就退回 lastPathSegment（和 stageIncoming 同一套兜底） */
-            var name = ""
-            try {
-                contentResolver.query(
-                    uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null,
-                )?.use { c -> if (c.moveToFirst() && !c.isNull(0)) name = c.getString(0) ?: "" }
-            } catch (_: Exception) { /* 查不到名字不影响导入 */ }
-            if (name.isBlank()) {
-                name = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "source.js"
-            }
-            cb(uri.toString(), name)
+            /* 文件名从 DocumentsProvider 查 DISPLAY_NAME：音源清单用它当名字 */
+            cb(uri.toString(), displayNameOf(uri, "source.js"))
             return
         }
         if (requestCode != 4101) return
         val cb = pickResolve ?: return
         pickResolve = null
-        // content:// URI 直接回给前端；read_text_abs / read_bin_abs 都认它
-        val uri = if (resultCode == RESULT_OK) data?.data?.toString() else null
-        cb(uri)
+        if (resultCode != RESULT_OK || data?.data == null) {
+            cb(null, null)
+            return
+        }
+        /*
+         * content:// URI + 原始文件名一起回给前端（契约 `{path, name}`）。
+         *
+         * 文件名必须在这里算：盒子里拿不到 DocumentsProvider 的元数据，前端从
+         * URI 里切 basename 只会得到 `document/1234` 或百分号编码的鬼东西，
+         * `.lxmc` 的判定会直接失效。
+         */
+        val uri = data.data!!
+        cb(uri.toString(), displayNameOf(uri, "歌单"))
     }
 
     @SuppressLint("SetJavaScriptEnabled")

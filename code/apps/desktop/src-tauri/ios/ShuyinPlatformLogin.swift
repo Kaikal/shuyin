@@ -57,6 +57,9 @@ final class ShuyinPlatformLogin: NSObject, WKNavigationDelegate {
     private var web: WKWebView?
     private var vc: UIViewController?
     private var hintLabel: UILabel?
+    /// 顶栏「返回」：第三方页面（忘记密码 / 换登录方式 / QQ 授权页）进去后要能退回来。
+    /// 全屏模态没有系统返回手势，只能给按钮。
+    private var backButton: UIButton?
     private var source = ""
     private var spec: Spec?
     private var baseline: [String: String] = [:]
@@ -182,6 +185,7 @@ final class ShuyinPlatformLogin: NSObject, WKNavigationDelegate {
             vc?.dismiss(animated: false)
             vc = nil
             web = nil
+            backButton = nil
         }
         settled = false
         timer?.invalidate()
@@ -213,6 +217,26 @@ final class ShuyinPlatformLogin: NSObject, WKNavigationDelegate {
             bar.trailingAnchor.constraint(equalTo: vc.view.trailingAnchor),
             bar.heightAnchor.constraint(equalToConstant: 76),
         ])
+
+        /*
+         * 返回上一页。
+         *
+         * 登录页里经常要跳去别处：网易云的「忘记密码」、QQ 的授权页、酷我的
+         * 「换个登录方式」。全屏模态既没有系统返回手势（那是 push 才有的
+         * interactivePopGesture），也没有导航栏，跳进去之后只剩「关闭」一条路，
+         * 用户的原话就是「打开第三方页面没办法返回」。
+         * 这里给一个真按钮，能不能点跟 `web.canGoBack` 走。
+         */
+        let back = UIButton(type: .system)
+        back.setTitle("‹ 返回", for: .normal)
+        back.titleLabel?.font = .systemFont(ofSize: 14)
+        back.setTitleColor(UIColor(red: 0.55, green: 0.58, blue: 0.63, alpha: 1), for: .normal)
+        back.setTitleColor(UIColor(red: 0.30, green: 0.32, blue: 0.36, alpha: 1), for: .disabled)
+        back.addTarget(self, action: #selector(goBackPage), for: .touchUpInside)
+        back.translatesAutoresizingMaskIntoConstraints = false
+        back.isEnabled = false
+        bar.addSubview(back)
+        self.backButton = back
 
         let title = UILabel()
         title.text = sp.title
@@ -248,11 +272,13 @@ final class ShuyinPlatformLogin: NSObject, WKNavigationDelegate {
         bar.addSubview(close)
 
         NSLayoutConstraint.activate([
+            back.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 12),
+            back.centerYAnchor.constraint(equalTo: title.centerYAnchor),
             title.topAnchor.constraint(equalTo: bar.topAnchor, constant: 6),
-            title.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 16),
+            title.leadingAnchor.constraint(equalTo: back.trailingAnchor, constant: 8),
             title.trailingAnchor.constraint(lessThanOrEqualTo: refresh.leadingAnchor, constant: -8),
             hint.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 2),
-            hint.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 16),
+            hint.leadingAnchor.constraint(equalTo: title.leadingAnchor),
             hint.trailingAnchor.constraint(lessThanOrEqualTo: close.leadingAnchor, constant: -8),
             hint.bottomAnchor.constraint(lessThanOrEqualTo: bar.bottomAnchor, constant: -2),
             refresh.topAnchor.constraint(equalTo: bar.topAnchor, constant: 8),
@@ -268,6 +294,9 @@ final class ShuyinPlatformLogin: NSObject, WKNavigationDelegate {
         )
         let web = WKWebView(frame: .zero, configuration: config)
         web.navigationDelegate = self
+        // 左边缘右滑返回：WKWebView 自带的那套（跟 Safari 一样），只在边缘起手，
+        // 不影响页面本身的滚动。顶栏「返回」是给不知道手势的人的托底。
+        web.allowsBackForwardNavigationGestures = true
         web.backgroundColor = vc.view.backgroundColor
         if sp.desktopUA { web.customUserAgent = Self.desktopUA }
         // 页面里「打开 App」的跳转（orpheus:// / kugou:// / intent://）会把系统切走，
@@ -313,6 +342,21 @@ final class ShuyinPlatformLogin: NSObject, WKNavigationDelegate {
         return top
     }
 
+    @objc private func goBackPage() {
+        guard let web = web, web.canGoBack else { return }
+        web.goBack()
+    }
+
+    /// 顶栏「返回」能不能点，只认浏览历史。
+    ///
+    /// SPA 换个路由（QQ 授权页那种）不会触发 didFinish，所以除了导航回调，
+    /// 轮询 `tick()` 里也会顺手同步一次——反正每轮都要过一遍主线程。
+    private func syncBackButton() {
+        guard let b = backButton else { return }
+        let can = web?.canGoBack ?? false
+        if b.isEnabled != can { b.isEnabled = can }
+    }
+
     @objc private func closePage() {
         finish(ok: false, cancel: true)
     }
@@ -338,7 +382,22 @@ final class ShuyinPlatformLogin: NSObject, WKNavigationDelegate {
             decisionHandler(.allow)
             return
         }
-        decisionHandler(scheme == "http" || scheme == "https" ? .allow : .cancel)
+        guard scheme == "http" || scheme == "https" else {
+            decisionHandler(.cancel)
+            return
+        }
+        /*
+         * target=_blank 的链接（「忘记密码」「注册」「换个方式登录」常常这么写）
+         * 在 WKWebView 里既不会开新窗口也不会回退到当前页，点了完全没反应，
+         * 用户看到的就是「卡住了 / 回不去」。这里直接塞回当前页加载，
+         * 至少进得去，也退得回来（顶栏那颗「返回」）。
+         */
+        if navigationAction.targetFrame == nil {
+            webView.load(navigationAction.request)
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -348,6 +407,19 @@ final class ShuyinPlatformLogin: NSObject, WKNavigationDelegate {
         // 登录框弹出来 / 键盘收起后 WKWebView 偶尔被量成 0 高，强制重排一次
         webView.setNeedsLayout()
         webView.layoutIfNeeded()
+        syncBackButton()
+    }
+
+    func webView(_ webView: WKWebView,
+                 didStartProvisionalNavigation navigation: WKNavigation!) {
+        // 新页面一开始就走这里；此时 canGoBack 已经能反映「这次是第几层」
+        syncBackButton()
+    }
+
+    func webView(_ webView: WKWebView,
+                 didFailProvisionalNavigation navigation: WKNavigation!,
+                 withError error: Error) {
+        syncBackButton()
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -437,6 +509,7 @@ final class ShuyinPlatformLogin: NSObject, WKNavigationDelegate {
         readCookie(sp) { [weak self] cookie in
             guard let self = self, !self.settled else { return }
             self.polling = false
+            self.syncBackButton()
             let now = self.parse(cookie)
             if !self.baselined {
                 // 第一轮无条件把当前 cookie 当基线（哪怕是空的）
@@ -480,6 +553,7 @@ final class ShuyinPlatformLogin: NSObject, WKNavigationDelegate {
         }
         web = nil
         hintLabel = nil
+        backButton = nil
         let src = source ?? self.source
         guard let h = dlopen(nil, RTLD_NOW), let sym = dlsym(h, "shuyin_login_result") else {
             NSLog("[shuyin] login result: Rust 回调符号没找到")

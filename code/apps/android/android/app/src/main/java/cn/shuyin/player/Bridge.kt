@@ -486,11 +486,10 @@ class Bridge(private val web: WebView) {
         "lock_state" -> LockScreen.stateJson(Sy.app)
         "lock_toggle" -> {
             /*
-             * 「显示在其他应用上层」没给就**不许打开**（用户 2026-11-21 拍板，
-             * 2026-11-23 重申：缺权限时开关要显示关，别显示一个假的「已开」）。
-             *
-             * 这里**不自动跳授权页**：用户要自己进系统设置开（原话「你不要帮我开，
-             * 告诉我缺哪个我自己开」）。设置页会把 `need=overlay` 直接写成一行文字。
+             * 缺权限时**不打开开关**，也不在这里跳系统页 —— 前端会弹一个
+             * 「开启锁屏播放页需要两项权限」的弹窗，让用户逐项去开启
+             * （用户 2026-12-02：「点击开关以后在弹窗中显示，不要直接显示，
+             * 他也不会去点」——常驻那行没人看）。
              */
             val wantOn = !LockScreen.enabled(Sy.app)
             if (wantOn && !LockScreen.canCrossApp(Sy.app)) {
@@ -501,8 +500,8 @@ class Bridge(private val web: WebView) {
                  *
                  * 它和悬浮窗是同一件事的两道闸：缺了它熄屏跨应用拉起会被系统直接拦掉，
                  * 开关开着的唯一后果是「界面说开着、真锁屏时什么都不弹」——比开不了更糟。
-                 * 判定用 bgPopupNeed（MIUI 读到 deny / 华为荣耀读不到 / 上次真被拦），
-                 * 设置页据此摆「去设置」入口。
+                 * 判定只看 [LockScreen.bgPopupMissing]（MIUI 明确 deny）；
+                 * 华为/荣耀读不到时不算缺，否则永远打不开（见该函数的注释）。
                  */
                 LockScreen.stateJson(Sy.app).put("needPermission", true).put("need", "bgpopup")
             } else {
@@ -513,7 +512,7 @@ class Bridge(private val web: WebView) {
             }
         }
         // 跳系统「显示在其他应用上层」授权页（锁屏页跨应用拉起的前置条件）
-        "overlay_perm_open" -> { LockScreen.requestOverlayPerm(Sy.app); null }
+        "overlay_perm_open" -> JSONObject().put("ok", LockScreen.requestOverlayPerm(Sy.app))
         // 打开系统里「锁屏显示」那一页（小米的权限编辑器 / 其他系统的应用详情）
         "lock_perm_open" -> JSONObject().put("ok", LockScreen.openPermissionEditor(Sy.app))
         // 打开「后台弹出界面」那一页（MIUI 权限编辑器 / 华为·荣耀应用启动管理 / 其他=应用详情）
@@ -730,7 +729,15 @@ class Bridge(private val web: WebView) {
                     latch.countDown()
                 } ?: latch.countDown()
             }
-            latch.await(15, java.util.concurrent.TimeUnit.SECONDS)
+            /*
+             * 等用户从系统选择器回来。
+             *
+             * **不能短**（原 15 秒）：在文件管理器里翻目录、找那个歌单，二三十秒很正常，
+             * 一超时就返回空、前端当「用户取消」，导入静默失败（2026-12-02 实测：
+             * 第二次点导入隔了 29 秒才点文件，命令早已超时返回 null）。
+             * 只有取消/选中才会 countDown，正常不会等满；池子 12 线程，占一个可接受。
+             */
+            latch.await(600, java.util.concurrent.TimeUnit.SECONDS)
             val uri = picked[0]
             if (uri == null) {
                 /* 用户取消：回空数组，前端 `if (!names.length) return` 静默收场 */
@@ -864,14 +871,27 @@ class Bridge(private val web: WebView) {
         "pick_playlist_file" -> {
             val latch = java.util.concurrent.CountDownLatch(1)
             val picked = arrayOfNulls<String>(1)
+            val pickedName = arrayOfNulls<String>(1)
             web.post {
-                (web.context as? MainActivity)?.pickPlaylistFile { uri ->
+                (web.context as? MainActivity)?.pickPlaylistFile { uri, name ->
                     picked[0] = uri
+                    pickedName[0] = name
                     latch.countDown()
                 } ?: latch.countDown()
             }
-            latch.await(15, java.util.concurrent.TimeUnit.SECONDS)
-            picked[0]
+            /* 等用户从系统选择器回来。10 分钟足够翻目录，见上面 pick_source_file 的注释 */
+            latch.await(600, java.util.concurrent.TimeUnit.SECONDS)
+            /*
+             * 契约 `{path, name}`，**不能只回 URI 字符串**。
+             *
+             * 前端 `bridge.pickPlaylistFile()` 声明的是 `{path, name}`，读的是
+             * `picked.path`；回裸字符串时 `.path` 是 undefined，invoke 序列化把
+             * path 键丢掉，原生 `optString("path")` 拿到空串 → `File("").readBytes()`
+             * 抛 `open failed: ENOENT (No such file or directory)`（用户 2026-12-02）。
+             */
+            val uri = picked[0]
+            if (uri.isNullOrEmpty()) null
+            else JSONObject().put("path", uri).put("name", pickedName[0] ?: "歌单")
         }
 
         /* ---- 平台登录：内嵌官方登录页，抓 cookie ---- */

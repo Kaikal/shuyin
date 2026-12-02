@@ -151,24 +151,38 @@ object LockScreen {
      * 只有它才配当**拒绝打开开关**的理由：`bgPopupNeed` 里含 K_BG_BLOCKED，
      * 而那个标志只能在「真的弹起过一次」之后清掉——拿它去挡开关就成了死锁：
      * 权限补好了也没法再打开一次去验证，永远停在「被拦过」。
+     *
+     * **读不到 ≠ 缺**（2026-12-02 修正）。以前 `null -> isHuaweiish()`，本意是
+     * 「华为默认拦，先当缺」，实际后果是华为/荣耀上**开关永远打不开**：
+     * 这两家根本没有 10021 这个 appop，`miuiBgPopup()` 恒为 null，
+     * 于是 `lock_toggle` 每次都以「缺少后台弹出界面」拒绝，用户补什么权限都没用。
+     * 读不到就放行（真被拦会由 [K_BG_BLOCKED] 事后实锤），只在设置页留提示行。
      */
     fun bgPopupMissing(ctx: Context): Boolean = when (miuiBgPopup()) {
         false -> true
-        null -> isHuaweiish()
+        null -> false
         true -> false
     }
 
     /**
-     * 设置页该不该摆「缺少权限：后台弹出界面」这一行。
+     * 设置页该不该摆「后台弹出界面」那一行。
      *
-     * 三种情况要摆：MIUI 明确 deny；华为/荣耀读不到（它们默认拦，提前给入口）；
+     * 三种情况要摆：MIUI 明确 deny；华为/荣耀读不到（它们默认拦，给个入口）；
      * 以及上一次拉起真被系统拦过（bgBlocked，事后实锤）。其他系统没有这个
      * 独立开关（悬浮窗权限本身就豁免 BAL），别让用户白找。
+     *
+     * 注意「摆行」不等于「挡开关」：挡开关只看 [bgPopupMissing]。
      */
     fun bgPopupNeed(ctx: Context): Boolean {
         if (try { prefs(ctx).getBoolean(K_BG_BLOCKED, false) } catch (_: Exception) { false }) return true
-        return bgPopupMissing(ctx)
+        if (miuiBgPopup() == false) return true
+        /* 华为/荣耀：读不到，但这项确实存在（应用启动管理里），给入口不给拦 */
+        return isHuaweiish()
     }
+
+    /** 这项权限问不出来（华为/荣耀）——前端据此把提示写成「建议检查」而不是「缺少」 */
+    fun bgPopupUnknown(ctx: Context): Boolean =
+        try { miuiBgPopup() == null && isHuaweiish() } catch (_: Throwable) { false }
 
     /** MIUI 的 Intent 偷渡旗（10020/10021 两道 appop 一起绕）。服务拉起 LockActivity 前也要打 */
     fun addMiuiFlags(intent: Intent) {
@@ -310,6 +324,11 @@ object LockScreen {
          */
         try { o.put("bgPopupMissing", bgPopupMissing(ctx)) } catch (_: Throwable) {}
         /*
+         * 问不出来（华为/荣耀没有 10021，但确实有「应用启动管理」）。
+         * 设置页据此把提示写成「建议检查」而不是「缺少权限」——**它不挡开关**。
+         */
+        try { o.put("bgPopupUnknown", bgPopupUnknown(ctx)) } catch (_: Throwable) {}
+        /*
          * 缺哪一项（给设置页直接念出来，用户自己去系统里开）。
          * 目前**能读到的**硬前置只有悬浮窗；「后台活动」那类华为开关读不到，
          * 只能靠 [K_BG_BLOCKED] 事后判断，见下面的 bgBlocked。
@@ -323,19 +342,54 @@ object LockScreen {
      *
      * 和悬浮歌词那套文案分开：锁屏页要它的原因是「别的应用里熄屏时，
      * 得靠悬浮窗权限把锁屏页从后台压到 keyguard 上面」。
+     *
+     * 返回**真的发出去了没有**（`permOpened`），前端据此决定提示「去设置里开一下」
+     * 还是「没跳过去，手动去设置 → 应用 → 疏音」。
+     *
+     * 三级兜底（2026-12-02，用户报「点了没跳转」）：
+     *   1. `MANAGE_OVERLAY_PERMISSION` + `package:`（多数 ROM 会落到单应用页，
+     *      华为落到「显示在其他应用的上层」列表页，能搜到本应用）；
+     *   2. 不带 data 的同名 action（个别 ROM 不认 package 参数但认页面）；
+     *   3. 应用详情页（一定有）。
+     *
+     * **不走 Handler.post**：命令是同步返回的，post 出去就分不清到底跳没跳。
+     * `startActivity` 本身可以从任意线程调（带 NEW_TASK）。
      */
-    fun requestOverlayPerm(ctx: Context) {
+    fun requestOverlayPerm(ctx: Context): Boolean {
+        val tries = listOf(
+            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${ctx.packageName}")),
+            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION),
+        )
+        for (i in tries) {
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            try {
+                ctx.startActivity(i)
+                toast(ctx, "打开「显示在其他应用上层」里允许疏音，返回后会自动打开开关")
+                return true
+            } catch (_: Throwable) { /* 这个 ROM 没有这一页，换下一种 */ }
+        }
+        return openAppDetails(ctx)
+    }
+
+    /** 应用详情页（最后的兜底：所有 ROM 都有） */
+    fun openAppDetails(ctx: Context): Boolean = try {
+        val d = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:${ctx.packageName}"),
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        ctx.startActivity(d)
+        toast(ctx, "请在「权限」里允许「显示在其他应用上层」和「后台弹出界面」")
+        true
+    } catch (_: Throwable) {
+        false
+    }
+
+    /** 主线程 Toast（命令在 Binder/JS 线程上跑，Toast 必须在主线程） */
+    fun toast(ctx: Context, msg: String) {
         android.os.Handler(android.os.Looper.getMainLooper()).post {
             try {
-                android.widget.Toast.makeText(
-                    ctx,
-                    "先在系统设置里允许「显示在其他应用上层」，跨应用熄屏才能弹出锁屏页",
-                    android.widget.Toast.LENGTH_LONG,
-                ).show()
-                val i = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${ctx.packageName}"))
-                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                ctx.startActivity(i)
-            } catch (_: Throwable) { /* 个别 ROM 没有这个页面 */ }
+                android.widget.Toast.makeText(ctx, msg, android.widget.Toast.LENGTH_LONG).show()
+            } catch (_: Throwable) { /* 没 Toast 也不影响跳转 */ }
         }
     }
 
@@ -545,7 +599,17 @@ object LockScreen {
             val pkg =
                 if (mf.contains("honor") || brand.contains("honor")) "com.hihonor.systemmanager"
                 else "com.huawei.systemmanager"
+            /*
+             * 类名顺序按**真机实测**排（ALN-AL00 / HarmonyOS 4 / Android 12）：
+             *   · `permissionmanager.ui.MainActivity` 能开（会被系统重定向到
+             *     `com.huawei.security.privacycenter` 的权限管理页）；
+             *   · 三个 `startupmgr / appcontrol / ProtectActivity` 在这台上
+             *     **全部 ActivityNotFound**（以前排在前面，等于每次都白试一轮）。
+             * 华为没有独立的「后台弹出界面」开关，相关能力在「应用启动管理」里，
+             * 权限管理页是能稳定到达的最近入口。
+             */
             val tries = listOf(
+                "com.huawei.permissionmanager.ui.MainActivity",
                 "$pkg.startupmgr.ui.StartupNormalAppListActivity",
                 "$pkg.appcontrol.activity.StartupAppControlActivity",
                 "$pkg.optimize.process.ProtectActivity",
@@ -555,20 +619,12 @@ object LockScreen {
                     val i = Intent().setClassName(pkg, cls)
                     i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     ctx.startActivity(i)
+                    toast(ctx, "在「应用启动管理」里把疏音设为手动管理并允许后台活动")
                     return true
                 } catch (_: Exception) { /* 这个版本没有这个页面，换下一个类名 */ }
             }
         }
-        val d = Intent(
-            android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-            android.net.Uri.parse("package:${ctx.packageName}"),
-        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        return try {
-            ctx.startActivity(d)
-            true
-        } catch (_: Exception) {
-            false
-        }
+        return openAppDetails(ctx)
     }
 }
 

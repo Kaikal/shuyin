@@ -40,9 +40,21 @@ android {
     }
 
     signingConfigs {
-        // 交付用的自签名：debug 密钥即可安装。上架换成自己的 keystore 就行
+        /*
+         * 交付用的自签名：debug 密钥即可安装。上架换成自己的 keystore 就行。
+         *
+         * **固定成仓库里这一份**（`app/keystore/debug.keystore`，密码就是 debug 的
+         * `android`，没有保密价值）。以前用 `~/.android/debug.keystore`，而 CI 的
+         * runner 每次新生成一把 → 本地包和 CI 包签名不同，用户手机上装过一个之后
+         * 另一个就**永远覆盖安装不上**，只能卸载（2026-12-02 实测：
+         * 手机上是 2999d891…、本地是 6425e8fb…，白折腾一轮）。
+         * 仓库里没有时才回落用户目录（老开发机不受影响）。
+         */
         release {
-            storeFile file(System.getProperty("user.home") + "/.android/debug.keystore")
+            def bundled = file('keystore/debug.keystore')
+            storeFile bundled.exists()
+                ? bundled
+                : file(System.getProperty("user.home") + "/.android/debug.keystore")
             storePassword 'android'
             keyAlias 'androiddebugkey'
             keyPassword 'android'

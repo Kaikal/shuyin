@@ -211,6 +211,15 @@ class PlaybackService : Service() {
     private var seekingFlag = false
     private var errorText: String? = null
     private var wantPlay = false
+    /**
+     * 第几次「装载音源」。
+     *
+     * 播放失败后原生会给前端留一段时间自己接手（重载 / 跳下一首），判据就是
+     * 这个计数有没有变：前端只要动手，一定会走 [open]。
+     */
+    private var loadSeq = 0
+    /** 失败自救的代号：新的 open / 新的错误都会把它顶掉，迟到的定时器自己退出 */
+    private var errSkipSeq = 0
 
     /**
      * 「网络断了，正在等它回来」。
@@ -465,6 +474,38 @@ class PlaybackService : Service() {
         }
     }
 
+    /**
+     * 播放失败后的**原生自救**：15 秒内前端没接手，就自己接预告表里的下一首。
+     *
+     * 为什么需要它：安卓的 `PlaybackService` 在锁屏 / 后台时是唯一活着的播放方，
+     * 而前端的 JS 那时可能已经被系统冻住——它收不到 `error`，也就不会去换源或
+     * 跳歌。用户戴着耳机、屏幕黑着，音乐就这么停在某一首上，再也没有下一声。
+     *
+     * 15 秒是给前端留的窗口：`salvage` 会立刻重载（`open` → [loadSeq] 变），
+     * 前端只要接手，这里就什么都不做。真的没人管，才用预告表自己往下接。
+     * 表里没有货（前端冻结前没来得及补）就只留日志——那种情况没有任何原料可用。
+     */
+    private fun armErrSkip(why: String) {
+        val seq = loadSeq
+        val at = index
+        val tok = ++errSkipSeq
+        main.postDelayed({
+            if (tok != errSkipSeq) return@postDelayed
+            /* 前端已经重新装载过了（或者用户点了别的歌）：不抢方向盘 */
+            if (loadSeq != seq) return@postDelayed
+            if (wantPlay || mp == null) return@postDelayed
+            val next = takePrefetch()
+            if (next == null) {
+                LockScreen.trace("err-skip 无预告可用 idx=$at why=$why")
+                return@postDelayed
+            }
+            LockScreen.trace("err-skip idx=$at → ${next.index}（前端 15s 未接手）")
+            errorText = null
+            playPrefetched(next)
+            push()
+        }, 15000)
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         /*
          * Android 12+ 的硬规定：startForegroundService() 之后 5 秒内必须 startForeground()，
@@ -627,6 +668,9 @@ class PlaybackService : Service() {
          * 只能靠时间猜（2026-11-15 就是这么绕了两轮的）。
          */
         LockScreen.trace("open[$why] autoplay=$autoplay at=$startAt url=${trackUrl != null} index=$index")
+        /* 新的一轮装载：作废之前排的「失败自救」定时器 */
+        loadSeq += 1
+        errSkipSeq += 1
         /*
          * 远程源：从「决定加载」这一刻就把网按住。
          *
@@ -753,6 +797,16 @@ class PlaybackService : Service() {
                 errorText = "播放失败（$what/$extra）"
                 wantPlay = false
                 push()
+                /*
+                 * **「交前端」不等于「干等」。**
+                 *
+                 * 前台时前端会在几百毫秒内接手（重载 → 跳下一首，见 PlayerProvider
+                 * 的 `salvage`）；但**后台 JS 被系统冻住**的时候没人管——歌就停在
+                 * 这一首，用户戴着耳机走了十分钟再回来，还是没声。
+                 * 这里留一条原生自愈：15 秒内前端没有重新装载，就自己接预告表
+                 * 里的下一首。前端只要动了手，[loadSeq] 就会变，定时器自己退出。
+                 */
+                armErrSkip("$what/$extra")
             }
         }
         player.onSeekComplete = {
