@@ -386,7 +386,7 @@ final class ShuyinPlatformLogin: NSObject, WKNavigationDelegate {
                 guard Self.domainMatches(c.domain, mainHost) ||
                       (altHost.map { Self.domainMatches(c.domain, $0) } ?? false) else { continue }
                 group.enter()
-                store.deleteCookie(c) { group.leave() }
+                store.delete(c) { group.leave() }
             }
             group.notify(queue: .main) { done() }
         }
