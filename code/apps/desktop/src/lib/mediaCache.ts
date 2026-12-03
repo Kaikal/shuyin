@@ -186,3 +186,30 @@ export async function rememberLyric(trackId: string, text: string, force = false
     persist()
   } catch { /* 落盘失败不影响本次播放 */ }
 }
+
+/* ------------------------------------------------------------------ */
+/* 配额淘汰的配合                                                       */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 封面/歌词索引的全部路径 + 各自的「丢掉这条」动作。
+ *
+ * 给 `audioCache` 的 sweep 用：封面和歌词跟音频在**同一个目录**里，
+ * 淘汰时一起被删；文件没了索引不能留着指向空气，否则 settings.json 会
+ * 一直长（封面 key 是整条 CDN URL）。
+ */
+export function mediaIndexPaths(): Array<{ path: string; drop: () => void }> {
+  const out: Array<{ path: string; drop: () => void }> = []
+  for (const [k, p] of covers) out.push({ path: p, drop: () => { covers.delete(k) } })
+  for (const [k, p] of lyricFiles) out.push({ path: p, drop: () => { lyricFiles.delete(k) } })
+  return out
+}
+
+/** 清空缓存时一起清索引（文件被整体删掉了） */
+export function clearMediaIndex(): void {
+  if (!covers.size && !lyricFiles.size) return
+  covers.clear()
+  lyricFiles.clear()
+  persist()
+  emit()
+}

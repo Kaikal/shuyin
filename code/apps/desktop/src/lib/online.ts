@@ -230,6 +230,28 @@ export const sourceManager = new SourceManager({
   },
 })
 
+/**
+ * 「一条音源都没有」——没导入，或者导入了但全被关掉。
+ *
+ * 单独一个类型是为了让播放器那边能区别对待：这不是「这首歌放不了」，
+ * 而是「现在整台机器没有在线播放的引擎」。所以不该跳下一首
+ * （每首都会一样失败，一路跳完整个歌单），也不该把这首歌标死。
+ *
+ * 2026-12-03 用户反馈：没导音源时提示和「取链失败」长得一样，
+ * 会把人骗去查网络。
+ */
+export class NoSourceError extends Error {
+  readonly kind: 'empty' | 'disabled'
+
+  constructor(kind: 'empty' | 'disabled') {
+    super(kind === 'empty'
+      ? '还没有导入音源：先在「设置 → 在线音源」里导入一个'
+      : '在线音源都被关掉了：去「设置 → 在线音源」打开一个')
+    this.name = 'NoSourceError'
+    this.kind = kind
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* 跨平台兜底缓存                                                       */
 /* ------------------------------------------------------------------ */
@@ -1575,6 +1597,20 @@ export async function resolvePlayUrl(
     cancel?: () => boolean
   } = {},
 ): Promise<ResolvedPlay> {
+  /*
+   * 「没导音源」必须在**搜索之前**就报出来。
+   *
+   * 搜索走平台 API、不依赖音源脚本，所以没有音源时照样能搜到歌，
+   * 一直走到「出直链」才失败——那一刻报的是「暂时取不到这首歌的音源」，
+   * 和「有音源但这首没版权」一模一样（2026-12-03 反馈）。
+   *
+   * `settle` 只在有装载在跑的时候等（正常情况立即返回），
+   * 用来避开冷启动那一拍「列表还是空的」。
+   */
+  await sourceManager.settle(1500)
+  if (sourceManager.knownEmpty()) throw new NoSourceError('empty')
+  if (sourceManager.allDisabled()) throw new NoSourceError('disabled')
+
   /** 这一轮从什么时候开始：后面用它决定「还值不值得再等一轮兜底」 */
   const t0 = Date.now()
   /** 已经作废就立刻退出：每个 await 边界都要问一次（见 [StaleResolve]） */

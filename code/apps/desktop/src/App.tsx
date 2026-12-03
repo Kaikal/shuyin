@@ -35,6 +35,7 @@ import { useTheme } from './lib/ThemeProvider'
 import { bridge, isAndroid, type IncomingFile } from './lib/bridge'
 import { isIOS, useShell } from './lib/shellMode'
 import { statPing } from './lib/stats'
+import { enforceCacheQuota } from './lib/audioCache'
 import { onNative, setBackHandler } from './lib/native/android'
 import { confirm } from './lib/confirm'
 import { pushIncomingPlaylist, isPlaylistFile } from './lib/incoming'
@@ -205,6 +206,18 @@ export function App() {
 
   /* 全屏状态启动时对齐一次（上次退出时若在全屏，进来按钮图标要一致） */
   useEffect(() => { void syncFullscreen() }, [])
+
+  /*
+   * 启动 1 分钟后看一眼缓存配额（桌面 5G / 手机 2G）。
+   *
+   * 放这么晚是有意的：启动那几十秒在扫描曲库、恢复队列、取热身链，
+   * 这时候再起一轮目录扫描 + 删除只是添堵。而且离线/弱网时这个函数
+   * 自己会直接返回（缓存是唯一歌源，不许动），不需要这里判。
+   */
+  useEffect(() => {
+    const t = window.setTimeout(() => { void enforceCacheQuota() }, 60_000)
+    return () => window.clearTimeout(t)
+  }, [])
 
   /* 窗口最小尺寸（1120×680，按 CSS px 算）。
      Tauri's min_inner_size 用的是系统逻辑缩放（这台机器 1.5），而 webview 的

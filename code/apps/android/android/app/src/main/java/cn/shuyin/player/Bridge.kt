@@ -830,15 +830,39 @@ class Bridge(private val web: WebView) {
         /* ---- 播放缓存 ---- */
         "cache_lookup" -> {
             val f = cacheFile(a.optString("key"), a.optString("ext"))
-            if (f.exists() && f.length() > 0) f.absolutePath else null
+            if (f.exists() && f.length() > 0) {
+                /* 淘汰按 mtime 从旧到新删，命中必须刷新「最后使用时间」——
+                 * 三个月前缓存、每天在听的歌不 touch 就会被当成最久没用先删 */
+                f.setLastModified(System.currentTimeMillis())
+                f.absolutePath
+            } else null
         }
         "cache_slot" -> cacheFile(a.optString("key"), a.optString("ext")).absolutePath
         "cache_drop" -> cacheFile(a.optString("key"), a.optString("ext")).delete()
-        "cache_size" -> dirSize(Sy.cacheAudio)
+        "cache_size" -> dirSize(Sy.cacheAudio) + dirSize(Sy.covers)
         "cache_clear" -> {
-            val before = dirSize(Sy.cacheAudio)
+            val before = dirSize(Sy.cacheAudio) + dirSize(Sy.covers)
             Sy.cacheAudio.listFiles()?.forEach { it.deleteRecursively() }
+            Sy.covers.listFiles()?.forEach { it.deleteRecursively() }
             before
+        }
+        /* 缓存目录所在卷可用字节（配额封顶用） */
+        "disk_free" -> runCatching {
+            android.os.StatFs(Sy.cacheAudio.absolutePath).availableBytes
+        }.getOrDefault(0L)
+        /*
+         * 削到 maxBytes 以内：音频、封面（cacheDir/covers 里的本地曲目封面）、
+         * 歌词一视同仁，按最后修改时间从旧到新删。只碰这两个目录的直属文件。
+         */
+        "cache_prune" -> pruneCache(a.optLong("maxBytes"))
+        /* 批量 stat（删完缓存清理索引）：传路径数组，回布尔数组 */
+        "cache_stat" -> {
+            val arr = a.getJSONArray("paths")
+            val out = JSONArray()
+            for (i in 0 until arr.length()) {
+                out.put(File(arr.getString(i)).isFile)
+            }
+            out
         }
         /* 旧版本把缓存副本误发布到了 Music/疏音，见 DownloadStore.purgeCacheCopies */
         "cache_orphans" -> {
@@ -952,6 +976,39 @@ class Bridge(private val web: WebView) {
         var n = 0L
         dir.listFiles()?.forEach { f -> n += if (f.isDirectory) dirSize(f) else f.length() }
         return n
+    }
+
+    /**
+     * 把缓存削到 `maxBytes` 以内：按最后修改时间从旧到新删，返回释放的字节数。
+     *
+     * 音频（`cacheDir/audio`）和本地曲目封面（`cacheDir/covers`）一起算——两者
+     * 都是「删了能重建」的东西，只是落点不同；歌词和在线封面本来就在 audio 目录里。
+     * 只处理这两个目录的直属文件：不递归、不碰用户主动下载的任何歌。
+     */
+    private fun pruneCache(maxBytes: Long): Long {
+        if (maxBytes <= 0L) return 0L
+        val files = ArrayList<File>()
+        var total = 0L
+        for (dir in arrayOf(Sy.cacheAudio, Sy.covers)) {
+            dir.listFiles()?.forEach { f ->
+                if (f.isFile) {
+                    files.add(f)
+                    total += f.length()
+                }
+            }
+        }
+        if (total <= maxBytes) return 0L
+        files.sortBy { it.lastModified() }
+        var freed = 0L
+        for (f in files) {
+            if (total <= maxBytes) break
+            val n = f.length()
+            if (f.delete()) {
+                total -= n
+                freed += n
+            }
+        }
+        return freed
     }
 
     private fun send(action: String, vararg extras: Pair<String, Any>) {

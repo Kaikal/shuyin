@@ -3882,6 +3882,7 @@ dependencies = [
  "encoding_rs",
  "hex",
  "image",
+ "libc",
  "lofty",
  "objc2",
  "raw-window-handle",

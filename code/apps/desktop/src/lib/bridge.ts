@@ -536,6 +536,24 @@ export const bridge = {
     if (!isNative) return 0
     return invoke<number>('cache_clear')
   },
+  /** 缓存目录所在卷的可用字节（0 = 取不到） */
+  async diskFree(): Promise<number> {
+    if (!isNative) return 0
+    return invoke<number>('disk_free').catch(() => 0)
+  },
+  /**
+   * 把缓存目录削到 `maxBytes` 以内：按**最后使用时间**从旧到新删。
+   * 返回释放的字节数（0 = 本来就没超）。
+   */
+  async cachePrune(maxBytes: number): Promise<number> {
+    if (!isNative) return 0
+    return invoke<number>('cache_prune', { maxBytes }).catch(() => 0)
+  },
+  /** 批量查路径还在不在（删完缓存清理索引用的，一次 IPC） */
+  async cacheStat(paths: string[]): Promise<boolean[]> {
+    if (!isNative || !paths.length) return []
+    return invoke<boolean[]>('cache_stat', { paths }).catch(() => [])
+  },
   /**
    * 旧版本缓存误落到公共音乐目录的副本：[个数, 字节数]。
    *

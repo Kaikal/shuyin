@@ -21,11 +21,11 @@ import { favRecOf, useFavs } from './favTracks'
 import { recordHistory } from './history'
 import {
   coverForTrack, effectiveSong, ensureRegistry, forgetSubstitute, getPreferredQuality, isCacheCopyTrack, isOnlineTrack, nativeChainItem,
-  nativeCookies, nativeScripts, onlineLyric, pinSongs,
+  nativeCookies, nativeScripts, NoSourceError, onlineLyric, pinSongs,
   qualityDropMatters, resolvePlayUrl, setPreferredQuality, songOf, sourceManager, trackOfId,
   usableQualities,
 } from './online'
-import { cachedAudio, cachedAudioQuality, dropCachedAudio, hasCachedAudio, warmCache } from './audioCache'
+import { cachedAudio, cachedAudioQuality, dropCachedAudio, hasCachedAudio, noteNetworkWeak, warmCache } from './audioCache'
 import { cachedCoverPath, cachedLyric, rememberCover, rememberLyric, mediaCacheVersion } from './mediaCache'
 import { isIOS } from './shellMode'
 import { installIdleTracking, userActive, waitIdle } from './idle'
@@ -477,6 +477,27 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    * 得自己点下一首」。20 秒不动 → 先在原地踢一脚（seek），还不动 → 走兜底。
    */
   const stall = useRef<{ key: string; pos: number; at: number; n: number }>({ key: '', pos: -1, at: 0, n: 0 })
+  /**
+   * 曲终静默检测（看门狗里维护）：**歌放完了，下一首一直没起来。**
+   *
+   * 2026-12-03 11:34 的 app.log（用户报「又出现了暂停」）就是这种：
+   *   1. 第 9 首「待君还」的预告探活两轮都失败（`ahead 探活失败(第1轮/第2轮)`）；
+   *   2. 第 8 首自然放完 → `end idx=8 pos=195.98/196.00`；
+   *   3. 原生 `relay_next` 起了现场取链线程（30 秒/脚本 × 5 条），**返回 true
+   *      所以没置 `ended`**；
+   *   4. 取链两个多小时没回来 —— 原生一直 `playing=false`，前端既没收到
+   *      `ended`、也没有 `error`，看门狗那条卡死检测又要求 `playing=true`，
+   *      于是**谁都不管**：位置冻在 196/196，用户听到的就是「放着放着停了」。
+   *
+   * 规则（保守，只认「确实到末尾了」）：原生说没在播、没报错、不在加载、
+   * 用户没按暂停，且进度已经贴到末尾 → 连续 2 拍（≈4 秒）就走兜底。
+   * 只认末尾是为了**绝不跟用户抢方向盘**：中途的 `playing=false` 多半是
+   * 用户在锁屏 / 耳机上按的暂停，那种必须尊重。
+   *
+   * `seen` = 「这一首真的响过」。恢复出来的暂停态（`restore noAuto`、上次退出时
+   * 停在曲末）不响，不能被当成「曲终没接上」自己开播。
+   */
+  const silentEnd = useRef<{ key: string; at: number; seen: boolean }>({ key: '', at: 0, seen: false })
   /**
    * 「这首歌放不了」的唯一出口（实现在文件后段，事件流 / 加载兜底定时器通过它调用）。
    *
@@ -1005,6 +1026,20 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           }
           // `NoPlayableSourceError` 自带一句人话（「暂时取不到播放地址…」），直接用它
           const detail = e instanceof Error ? e.message : String(e)
+          /*
+           * **没音源 ≠ 这首歌放不了。**
+           *
+           * 跳下一首毫无意义：每首都会一样失败，一路跳完整个歌单，用户听到的
+           * 是一串空转。也不该把这歌标死——他导完音源点回来，同一首立刻能放。
+           * 2026-12-03 反馈：没导音源时报的是「暂时取不到这首歌的音源」，
+           * 和有音源但没版权长得一样，人会去查网络而不是去看音源设置。
+           */
+          if (e instanceof NoSourceError) {
+            if (loadedRef.current === key) loadedRef.current = null
+            setLastError(detail)
+            void bridge.trace(`nosource idx=${index} kind=${e.kind} msg=${detail}`)
+            return
+          }
           const name = track.title.length > 18 ? track.title.slice(0, 18) + '…' : track.title
           /*
            * 音源 + 平台全试完还是没链 → 3 秒后自动切下一首（用户 2026-11-01 要求）。
@@ -1580,7 +1615,6 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
          */
         if (p.error) {
           setLastError(p.error)
-          const here = curLoad.current
           const at = typeof p.index === 'number' ? p.index : -1
           /*
            * 报错的是不是「我正在等的这首」。
@@ -1589,7 +1623,28 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
            * 用户点的那首失败时会把下标清成 -1，安卓则可能还报着旧下标）。
            * 拿旧歌的错误去救新歌，等于把刚点的那首白重载一遍。
            */
-          const stale = !!here && at >= 0 && at !== here.index
+          let here = curLoad.current
+          let stale = !!here && at >= 0 && at !== here.index
+          /*
+           * **原生自己接上的那首失败了，前端也要接手。**
+           *
+           * 曲终自动接歌（预告表 / relay）走的是原生，前端从来没为它调过
+           * `startLoad`——`curLoad` 还停在上一首，于是这条报错会被判成
+           * 「上一首的迟到错误」直接丢掉。结果只剩原生「跳下一首」一条路：
+           * 提示音那种**换个源就能放**的情况也被白白跳过（2026-12-03 反馈）。
+           *
+           * 队列高亮的就是第 `at` 首（state 帧已经对齐过）时，认下来，
+           * 交给 `salvage` 换源。
+           */
+          if (stale && at >= 0 && queueRef.current.index === at) {
+            const t = queueRef.current.queue[at]
+            if (t) {
+              here = { track: t, index: at }
+              curLoad.current = here
+              stale = false
+              void bridge.trace(`err adopt idx=${at} 「${t.title}」原生接的这首失败，前端接手`)
+            }
+          }
           /*
            * 还在出声、位置也在走：这是「缓冲中 / 原生自己在重试」。
            *
@@ -1621,7 +1676,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                  * 记住这一首等网络回来自动重来（`failRetry` + `netBack`），
                  * 同时跳到下一首——播放列表里很可能有缓存过 / 本地的歌，
                  * 不能因为一首在线歌没网就让整队停在这儿。
+                 *
+                 * 顺便给缓存淘汰挂个「现在网不好」的标记：这时候缓存是
+                 * 唯一的歌源，不能一边听着缓存一边把缓存削掉。
                  */
+                noteNetworkWeak()
                 failRetry.current = { track: here.track, index: here.index, at: Date.now(), n: 0 }
                 deadKeys.current.add(k)
                 void bridge.trace(`err net idx=${here.index} → skip`)
@@ -1825,7 +1884,64 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             } else {
               stall.current = { key: k, pos: st.position, at: Date.now(), n: 0 }
               void bridge.trace(`stall salvage idx=${curLoad.current?.index} pos=${st.position.toFixed(1)}`)
+              /* 位置 20 秒没动：不管是不是网络，都当「现在网不稳」，淘汰先停一轮 */
+              noteNetworkWeak()
               salvageRef.current?.('stall')
+            }
+          }
+        }
+        /*
+         * **曲终静默兜底**（见 `silentEnd` 的注释）。
+         *
+         * 和上面那条卡死检测互补：那条只认 `playing=true` 的「假在播」，
+         * 这一条管 `playing=false` 的「真停了」——歌确实放完了，下一首却一直
+         * 没被任何人接上。原生 `relay_next` 现场取链可能十几分钟才回来，
+         * 期间 `ended` 没置、`error` 没有，只有这两句能让用户重新听到声音。
+         */
+        {
+          const k = curLoad.current ? trackKey(curLoad.current.track) : ''
+          /*
+           * 只认「贴到末尾」：中途的 `playing=false` 是用户在锁屏 / 耳机 /
+           * 控制中心按的暂停，必须尊重（2026-12-03 11:19 那次就是这种）。
+           */
+          const atEnd = st.duration > 0 && st.position >= st.duration - 3
+          /* 先记账：这一首真的响过，「曲终没接上」才有资格判 */
+          if (k !== '' && st.playing && !loadingRef.current && silentEnd.current.key !== k) {
+            silentEnd.current = { key: k, at: 0, seen: true }
+          }
+          const s = silentEnd.current
+          const idle =
+            k !== '' &&
+            s.key === k &&
+            s.seen &&
+            st.playing === false &&
+            atEnd &&
+            !loadingRef.current &&
+            !autoCancel.current &&
+            !playWant.current
+          if (!idle) {
+            if (s.at !== 0) silentEnd.current = { key: s.key, at: 0, seen: s.seen }
+          } else if (s.at === 0) {
+            silentEnd.current = { key: k, at: Date.now(), seen: true }
+          } else if (Date.now() - s.at > 4000) {
+            silentEnd.current = { key: '', at: 0, seen: false }
+            const q = queueRef.current
+            const nx = advance(q)
+            void bridge.trace(
+              `silent-end idx=${q.index} pos=${st.position.toFixed(1)}/${st.duration.toFixed(1)} -> ${nx ? nx.index : 'none'}`,
+            )
+            if (!nx) {
+              /* 队列空了：交给通用出口，它会按「只有一首」的语义提示，不会死转 */
+              salvageRef.current?.('silent-end')
+            } else {
+              const { event: _e, ...rest } = nx
+              const t = rest.queue[rest.index]
+              if (t) {
+                lastPlayedIndex.current = rest.index
+                loadedRef.current = trackKey(t)
+                commitQueue(rest)
+                startLoad(t, rest.index, { why: 'silent-end' })
+              }
             }
           }
         }
@@ -2411,6 +2527,17 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const auto = Math.max(a, r, nat >= 0 && nat < q.queue.length ? nat : -1)
     if (auto < 0) return
     if (q.index === auto) return
+    /*
+     * **原生没在出声时，不许把界面往「更靠前」的下标拽。**
+     *
+     * `atTail` 只挡「停播 + 进度已到末尾」那一种残值。换歌失败 / 取链中还有一种：
+     * 原生挂着**上一首**、`playing=false`、进度停在中间（154/203）——这时 `nat`
+     * 是上一首的下标，采纳就把界面拽回去，用户点「下一首」于是又算回刚才失败的那首
+     * （2026-12-03 app.log：idx 4→3→4 反复加载「阿勒泰的故事」）。
+     *
+     * 后向对齐（原生 loop 绕回 0）只在原生真的在播时才成立，不受这条影响。
+     */
+    if (st.playing !== true && auto < q.index) return
     const t = q.queue[auto]
     /* 队列刚被换掉、原生手里的下标越界：等下一次对齐，不要瞎写 index */
     if (!t) return
@@ -3208,8 +3335,20 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const i = live.index
     const q = queueRef.current
     if (i < 0 || i >= q.queue.length || i === q.index) return
-    /* 停下 / 没有音源的时候原生那个下标只是残值，不该被当成「放到哪儿了」 */
-    if (!live.playing && !(live.duration > 0)) return
+    /*
+     * **只采纳「原生比界面更靠后」的下标。**
+     *
+     * 原生会自己把队列往后走（曲终接下一首 / 窗口收起时后台接歌），这条对账就是
+     * 为它准备的：前端落后了，按 next/prev 之前先追上去。
+     *
+     * 反过来，「原生比界面还靠前」几乎全是旧账——换歌取链失败 / 正在加载时，
+     * 原生仍挂着**上一首**的下标（`playing` 也可能还是 true：旧歌还在响）。
+     * 一旦采纳，队列就被拽回去。2026-12-03 app.log 的形状：
+     *   点「下一首」→ idx=4 阿勒泰取链失败（原生停在 idx=3 情不自控）
+     *   → 3 秒后自动跳 / 用户再点下一首 → 这里把 idx 从 4拽回 3
+     *   → 「下一首」永远算出 4 → 反复加载同一首阿勒泰，用户看到「点了没反应」。
+     */
+    if (i <= q.index) return
     queueRef.current = { ...q, index: i }
     /* 同步写 `lastPlayedIndex`：否则下面那条「队列变化就加载」的 effect 会去加载它 */
     lastPlayedIndex.current = i

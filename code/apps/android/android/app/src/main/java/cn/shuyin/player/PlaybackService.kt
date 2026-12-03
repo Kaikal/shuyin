@@ -36,6 +36,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.widget.RemoteViews
 import android.widget.Toast
 import androidx.media3.common.util.UnstableApi
@@ -197,6 +198,18 @@ class PlaybackService : Service() {
      * 永久丢失只能靠 [probeFocusRecovery] 主动探：等到对方真的没在出声了，再申请回来。
      */
     private var lostPermanently = false
+    /**
+     * 最近一次丢焦点的时刻（elapsedRealtime；0 = 这次没丢）。
+     *
+     * `LOSS_TRANSIENT`（来电 / 别家插播）本来靠系统回 GAIN 续播，可**不一定回**：
+     * 部分 ROM 在通话结束后只把音频通路还给前台应用，一条 `AUDIOFOCUS_GAIN`
+     * 都不发；用户看到的就是「挂完电话，歌永远停在那一句」（2026-12-03 反馈）。
+     * 所以短暂丢失也要留个时刻，超过 [TRANSIENT_PROBE_MS] 还没等到 GAIN
+     * 就走 [probeFocusRecovery] 自己把焦点要回来。
+     */
+    private var focusLostAt = 0L
+    /** 短暂丢失等这么久还没收到 GAIN，就当系统不发，自己探 */
+    private val TRANSIENT_PROBE_MS = 8000L
     /** 探测节流：2 秒一次就够，`isMusicActive()` 是系统调用，别每 250ms 摸一次 */
     private var focusProbeAt = 0L
     /** 被压低音量前的原始音量；-1 表示当前没有被压低 */
@@ -211,6 +224,21 @@ class PlaybackService : Service() {
     private var seekingFlag = false
     private var errorText: String? = null
     private var wantPlay = false
+    /**
+     * 用户最后一次说「停」的时刻（elapsedRealtime；0 = 没停过）。
+     *
+     * 只给 [armErrSkip] 用：试听片段判死之后原生要等几秒看前端能不能换源，
+     * 这几秒里用户按了暂停，到点就绝不能自己接下一首——他刚说了别放。
+     * 焦点被抢导致的暂停（`fromFocus`）不算，那条不是用户的动作。
+     */
+    private var pauseAt = 0L
+    /**
+     * 前端递来的「整曲应该有多长」（来自平台元数据）。
+     *
+     * 只用来识别**试听片段 / 平台提示音**：音频真正解码出来的时长（[AudioEngine.duration]）
+     * 比它短一大截，就说明这条直链不是整曲，不能播出去。
+     */
+    private var expectDur = 0.0
     /**
      * 第几次「装载音源」。
      *
@@ -485,7 +513,7 @@ class PlaybackService : Service() {
      * 前端只要接手，这里就什么都不做。真的没人管，才用预告表自己往下接。
      * 表里没有货（前端冻结前没来得及补）就只留日志——那种情况没有任何原料可用。
      */
-    private fun armErrSkip(why: String) {
+    private fun armErrSkip(why: String, delayMs: Long = 15000L) {
         val seq = loadSeq
         val at = index
         val tok = ++errSkipSeq
@@ -494,16 +522,24 @@ class PlaybackService : Service() {
             /* 前端已经重新装载过了（或者用户点了别的歌）：不抢方向盘 */
             if (loadSeq != seq) return@postDelayed
             if (wantPlay || mp == null) return@postDelayed
+            /*
+             * 这段等待里用户按过暂停：他刚说了「别放」，
+             * 到点自己接下一首是最招人烦的越权。
+             */
+            if (pauseAt > 0 && SystemClock.elapsedRealtime() - pauseAt < delayMs + 2_000) {
+                LockScreen.trace("err-skip 撤: 用户已按暂停 idx=$at why=$why")
+                return@postDelayed
+            }
             val next = takePrefetch()
             if (next == null) {
                 LockScreen.trace("err-skip 无预告可用 idx=$at why=$why")
                 return@postDelayed
             }
-            LockScreen.trace("err-skip idx=$at → ${next.index}（前端 15s 未接手）")
+            LockScreen.trace("err-skip idx=$at → ${next.index}（前端 ${delayMs / 1000}s 未接手 why=$why）")
             errorText = null
             playPrefetched(next)
             push()
-        }, 15000)
+        }, delayMs)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -680,7 +716,10 @@ class PlaybackService : Service() {
          */
         keepNetAlive(trackUrl != null)
         wantPlay = autoplay
+        /* 真要放了：上一次「用户按暂停」的记号不再代表当前意图 */
+        if (autoplay) pauseAt = 0L
         errorText = null
+        expectDur = durationHint
         netStall = false
         endedFlag = false
         pendingSeekSec = startAt
@@ -703,10 +742,37 @@ class PlaybackService : Service() {
         /* 换歌时也要守住「被压低」这个状态，否则新播放器一建就以全音量出声 */
         player.setVolume(if (duckedFrom >= 0f) volume * 0.2f else volume)
 
-        player.onPrepared = {
+        player.onPrepared = prep@{
             prepared = true
             applyPreferredOut(player)
             val dur = player.duration / 1000.0
+            /*
+             * **只拿到试听片段 / 平台提示音：不起播，直接判这条链失败**（2026-12-03）。
+             *
+             * 「关不上的窗」后台被预告表接上时，平台给的直链其实是酷我的
+             * 「请到客户端收听」提示音：元数据 293 秒、文件只有 12.7 秒。
+             * 取链时的探活读不出时长（服务端不回 Content-Length、头里也没有
+             * Xing/moov），所以漏到了这一层——解码器给出的长度是硬证据。
+             *
+             * 以前这里照播：用户听到一段莫名其妙的提示音，播完还自动跳下一首。
+             * 现在先报错交给前端换源（几百毫秒内接手）；后台 JS 被冻、
+             * 没人接手时由 [armErrSkip] 15 秒后接预告表下一首。
+             */
+            if (dur > 5.0 && expectDur >= 90.0 && dur < expectDur * 0.6 && expectDur - dur >= 40.0) {
+                errorText = "只拿到 ${dur.toInt()} 秒的试听片段（整曲 ${expectDur.toInt()} 秒）"
+                wantPlay = false
+                LockScreen.trace("trial idx=$index real=${dur.toInt()}s expect=${expectDur.toInt()}s → 拒绝播放")
+                /*
+                 * 9 秒：前端 `salvage` 会绕过缓存重新取链（多音源并行 + 跨平台兜底），
+                 * 一轮通常 1~3 秒、慢的时候到 11 秒。它一 `open` 这条定时器就作废
+                 * （`loadSeq` 变），所以这里给足换源的时间——**换源优先，换不到才跳**。
+                 * 试听片段不会「等一会儿就好了」，但不能不等前端。
+                 */
+                armErrSkip("trial", 9000L)
+                push()
+                updateNotif()
+                return@prep
+            }
             if (pendingSeekSec > 0 && dur > 0) {
                 seekingFlag = true
                 player.seekTo((pendingSeekSec * 1000).toInt())
@@ -2086,6 +2152,8 @@ class PlaybackService : Service() {
              * 焦点回调（fromFocus）不清：那条路上没人在操作手机。
              */
             netStall = false
+            /* 「用户最后一次说停」的时刻：armErrSkip 到点前要问这一句 */
+            pauseAt = if (want) 0L else SystemClock.elapsedRealtime()
             if (!want) {
                 wantPlay = false
                 /*
@@ -2452,7 +2520,7 @@ class PlaybackService : Service() {
         main.post { onFocusChange(change) }
     }
 
-    private fun requestFocus() {
+    private fun requestFocus(): Boolean {
         val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val result = if (Build.VERSION.SDK_INT >= 26) {
             if (focus == null) {
@@ -2488,7 +2556,9 @@ class PlaybackService : Service() {
         if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
             focusLost = false
             lostPermanently = false
+            focusLostAt = 0L
         }
+        return result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
     }
 
     private fun onFocusChange(change: Int) {
@@ -2505,6 +2575,7 @@ class PlaybackService : Service() {
             AudioManager.AUDIOFOCUS_GAIN -> {
                 focusLost = false
                 lostPermanently = false
+                focusLostAt = 0L
                 /* 被系统压低之后的回升要慢：20% → 100% 是 5 倍增益，硬跳就是「突然变大」 */
                 if (duckedFrom >= 0f) {
                     duckedFrom = -1f
@@ -2542,6 +2613,8 @@ class PlaybackService : Service() {
                 val playing = try { p?.active == true } catch (_: Exception) { false }
                 if (!playing && !wantPlay) return
                 focusPaused = true
+                /* 记时刻：短暂丢失等不到 GAIN 时，探活那条路靠它判断「等够久了」 */
+                focusLostAt = android.os.SystemClock.elapsedRealtime()
                 /* 意图先落账：`onPrepared` 里那句 `if (wantPlay)` 才不会把歌又拉起来 */
                 wantPlay = false
                 LockScreen.trace("focus loss → pause focusPaused=true")
@@ -2568,16 +2641,23 @@ class PlaybackService : Service() {
         focusPaused = false
         focusLost = false
         lostPermanently = false
+        focusLostAt = 0L
         duckedFrom = -1f
         if (Build.VERSION.SDK_INT >= 26) focus?.let { am.abandonAudioFocusRequest(it) }
         else @Suppress("DEPRECATION") am.abandonAudioFocus(focusListener)
     }
 
     /**
-     * 被动丢焦点之后的「接回来」探测（见 [lostPermanently]）。
+     * 被动丢焦点之后的「接回来」探测。
      *
      * 只在「因为我们被抢而暂停」时探，用户自己按的暂停不会走到这里
-     * （那条路会把 `focusPaused` 清掉）。判据两条：
+     * （那条路会把 `focusPaused` 清掉）。两种丢失都管：
+     *
+     *   · `LOSS`（另一个播放器抢走，已被移出焦点栈）→ 2 秒一探；
+     *   · `LOSS_TRANSIENT`（来电 / 插播）→ 正常靠系统回 GAIN，等
+     *     [TRANSIENT_PROBE_MS] 还没到才探（有些 ROM 压根不发）。
+     *
+     * 判据两条：
      *
      *   · `AudioManager.mode` 不是通话中 —— 通话时也不能放，语音通路的焦点语义
      *     和媒体不是一套，光看「有没有音乐在响」会误判成「没人放，可以接着放」；
@@ -2586,17 +2666,33 @@ class PlaybackService : Service() {
      * 拿到焦点就续播，界面/通知一起跟上；拿不到就等下一轮，什么都不写。
      */
     private fun probeFocusRecovery() {
-        if (!lostPermanently || !focusPaused) return
+        if (!focusPaused) return
         val now = android.os.SystemClock.elapsedRealtime()
         if (now - focusProbeAt < 2000) return
+        /*
+         * **短暂丢失先等系统那条 GAIN**——那是正路，来电结束/插播播完几秒内就到。
+         * 超过 [TRANSIENT_PROBE_MS] 还没来，说明这台 ROM 压根不发（2026-12-03
+         * 的「挂完电话永远停在那一句」），才轮到我们主动去要。
+         */
+        if (!lostPermanently && focusLostAt != 0L &&
+            now - focusLostAt < TRANSIENT_PROBE_MS
+        ) return
         focusProbeAt = now
         val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         if (am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_IN_COMMUNICATION) return
         if (am.isMusicActive) return
-        lostPermanently = false
+        /*
+         * 要不到就等下一轮：**没焦点绝不强行起播**，否则就是「和别人一起响」。
+         * 成功时 `requestFocus` 自己会把 focusLost / lostPermanently / focusLostAt
+         * 一起清掉，这里只需要把「因为被抢才暂停」这层意图收掉。
+         */
+        if (!requestFocus()) return
+        val transient = !lostPermanently
         focusPaused = false
-        LockScreen.trace("focus probe → 别家播完，接回焦点续播")
-        requestFocus()
+        LockScreen.trace(
+            if (transient) "focus probe → 短暂丢失等到头，接回焦点续播"
+            else "focus probe → 别家播完，接回焦点续播",
+        )
         if (mp != null) setPlayingInService(true, fromFocus = true) else push()
     }
 

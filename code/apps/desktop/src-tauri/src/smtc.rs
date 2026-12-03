@@ -469,6 +469,25 @@ mod apple {
         format!("：{}", std::ffi::CStr::from_ptr(p).to_string_lossy())
     }
 
+    /// 当前 App 的前后台状态：0=active 1=inactive 2=background，查不到 -1。
+    ///
+    /// 只用来给 `smtc.rcc` 那行日志加一列。系统媒体命令只可能来自系统 UI
+    /// （锁屏 / 控制中心 / 灵动岛 / 耳机）——有了这一列，下次再出现「自己暂停」
+    /// 就能分清是手机锁着时按的，还是 App 开着被误触的。
+    #[cfg(target_os = "ios")]
+    unsafe fn app_state() -> i64 {
+        let p: *mut AnyObject = objc2::msg_send![class!(UIApplication), sharedApplication];
+        if p.is_null() {
+            return -1;
+        }
+        objc2::msg_send![p, applicationState]
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    unsafe fn app_state() -> i64 {
+        -1
+    }
+
     /// 把音频会话配成「播放」并激活。
     ///
     /// 这一步同时决定三件事，缺一件体验就是坏的：
@@ -595,33 +614,84 @@ mod apple {
                              *
                              * 但「被打断」这件事照记：万一真是收窗时把流弄死了，
                              * 后面 resume 会走重建 stream 那条（见 player.rs）。
+                             * 意图也记成「在播」——这条路上我们没停，中断结束时
+                             * 只要真发现声音没了，就还有一次自己接回来的机会。
                              */
                             if crate::ios_media::pip_closing() {
                                 if let Some(p) = app2.try_state::<crate::player::Player>() {
+                                    let (_, playing, _, _) = p.state_lite();
+                                    p.note_interruption(playing);
                                     p.mark_audio_interrupted();
                                 }
                                 crate::append_log(&app2, "interruption: kept playing (closing pip)");
                                 return;
                             }
-                            if let Some(p) = app2.try_state::<crate::player::Player>() {
-                                p.mark_audio_interrupted();
-                            }
-                            dispatch(&app2, "pause", None)
+                            let Some(p) = app2.try_state::<crate::player::Player>() else {
+                                return;
+                            };
+                            let (_, playing, pos, dur) = p.state_lite();
+                            /*
+                             * 顺序有讲究：先 `pause()`（它会清掉「想续播」的意图），
+                             * 再把「打断前在不在播」写回去。反了就被自己抹掉。
+                             *
+                             * 这里**不走 `dispatch("pause")`**：那条路是给系统卡/
+                             * 耳机用的，语义是「用户主动暂停」，会把意图清干净。
+                             */
+                            p.pause();
+                            p.note_interruption(playing);
+                            p.mark_audio_interrupted();
+                            reapply(false, pos, dur);
+                            crate::append_log(
+                                &app2,
+                                &format!("interruption: began was_playing={playing}"),
+                            );
                         }
-                        // Ended：重新激活会话；系统说「建议恢复」才继续播
+                        // Ended：重新激活会话；打断前在播就接回来
                         2 => {
                             let _ = setup_audio_session();
                             let ok = ns("AVAudioSessionInterruptionOptionKey");
                             let o: *mut AnyObject = objc2::msg_send![user, objectForKey: &*ok];
-                            let resume = if o.is_null() {
+                            let should = if o.is_null() {
                                 false
                             } else {
                                 let n: usize = objc2::msg_send![o, unsignedIntegerValue];
                                 // AVAudioSessionInterruptionOptionShouldResume == 1
                                 n & 1 != 0
                             };
-                            if resume {
-                                dispatch(&app2, "play", None);
+                            /*
+                             * **判据不是系统那位，是「打断前我在不在播」。**
+                             *
+                             * 微信语音条、短视频、别家播放器这类「播完就还回来」的
+                             * 中断，`ShouldResume` 经常是 0：照它说的做，用户听到的
+                             * 就是「听了一条语音，音乐再也不回来」（2026-12-03）。
+                             *
+                             * 反过来，`was == false`（本来就暂停 / 中断期间用户自己
+                             * 按了暂停——`Player::pause` 会清掉意图）一律不动，绝不
+                             * 替用户开播。
+                             */
+                            let was = app2
+                                .try_state::<crate::player::Player>()
+                                .map(|p| p.take_interruption())
+                                .unwrap_or(false);
+                            crate::append_log(
+                                &app2,
+                                &format!("interruption: ended should_resume={should} was_playing={was}"),
+                            );
+                            if was {
+                                /*
+                                 * **等 350ms 再发 play。**
+                                 *
+                                 * Began 里那句 `pause()` 是投进音频线程通道的，
+                                 * 提示音这种「毫秒级中断」很可能 Began 和 Ended
+                                 * 前后脚到：这时 `playing` 还是 true，`dispatch`
+                                 * 里那句 `if !s.playing` 会跳过 resume，紧接着
+                                 * 排队的 Pause 生效 —— 声音就永远回不来了。
+                                 */
+                                let h = app2.clone();
+                                std::thread::spawn(move || {
+                                    std::thread::sleep(std::time::Duration::from_millis(350));
+                                    dispatch(&h, "play", None);
+                                });
                             }
                         }
                         _ => {}
@@ -666,6 +736,62 @@ mod apple {
             .unwrap_or(false)
     }
 
+    /// 上一次看到的「当前输出口」，形如 `Speaker#BuiltInSpeakerDevice`。
+    ///
+    /// 只干一件事：识别**假的路由丢失**（见 `observe_route_changes` 里 reason=2 的注释）。
+    /// 拔耳机 / 蓝牙断开这类真事件，输出口一定会变；建会话时的回声则不会。
+    #[cfg(target_os = "ios")]
+    static LAST_OUT: Mutex<Option<String>> = Mutex::new(None);
+
+    /// 读当前第一条输出口（`portType#UID`）。读不到返回 None。
+    #[cfg(target_os = "ios")]
+    unsafe fn current_out() -> Option<String> {
+        let session_cls = cls("AVAudioSession")?;
+        let sess: *mut AnyObject = objc2::msg_send![session_cls, sharedInstance];
+        if sess.is_null() {
+            return None;
+        }
+        let route: *mut AnyObject = objc2::msg_send![sess, currentRoute];
+        if route.is_null() {
+            return None;
+        }
+        let outs: *mut AnyObject = objc2::msg_send![route, outputs];
+        if outs.is_null() {
+            return None;
+        }
+        let n: usize = objc2::msg_send![outs, count];
+        if n == 0 {
+            return None;
+        }
+        let port: *mut AnyObject = objc2::msg_send![outs, objectAtIndex: 0usize];
+        if port.is_null() {
+            return None;
+        }
+        let read = |obj: *mut AnyObject| -> String {
+            if obj.is_null() {
+                return String::new();
+            }
+            let p: *const std::ffi::c_char = objc2::msg_send![obj, UTF8String];
+            if p.is_null() {
+                return String::new();
+            }
+            std::ffi::CStr::from_ptr(p).to_string_lossy().to_string()
+        };
+        let ty = read(objc2::msg_send![port, portType]);
+        let uid = read(objc2::msg_send![port, UID]);
+        Some(format!("{ty}#{uid}"))
+    }
+
+    /// 记一笔当前输出口（建会话之后、每次路由变化之后调）。
+    #[cfg(target_os = "ios")]
+    unsafe fn snapshot_out() {
+        if let Some(o) = current_out() {
+            if let Ok(mut g) = LAST_OUT.lock() {
+                *g = Some(o);
+            }
+        }
+    }
+
     #[cfg(target_os = "ios")]
     fn observe_route_changes(app: &AppHandle) {
         use std::ptr::NonNull;
@@ -676,6 +802,12 @@ mod apple {
             if center.is_null() {
                 return;
             }
+            /*
+             * 先给「当前输出口」立个基准：`init` 里刚配好的会话就是这一份。
+             * 没有基准，下面 reason=2 的「同一个口 = 假丢失」判断就会因为 prev
+             * 为空而全部落空，等于没修。
+             */
+            snapshot_out();
             /* 一、输出路由变了：拔耳机 / 蓝牙断开 / 蓝牙重连 */
             let name = ns("AVAudioSessionRouteChangeNotification");
             let app2 = app.clone();
@@ -695,6 +827,7 @@ mod apple {
                         // NewDeviceAvailable：耳机 / 蓝牙回来了
                         1 => {
                             let _ = setup_audio_session();
+                            snapshot_out();
                             if ROUTE_RESUME.swap(false, O::SeqCst) {
                                 log_route(&app2, "route back -> resume");
                                 dispatch(&app2, "play", None);
@@ -702,7 +835,30 @@ mod apple {
                         }
                         // OldDeviceUnavailable：拔掉 / 断开
                         2 => {
-                            if was_playing(&app2) {
+                            /*
+                             * **先排掉「假丢失」。**
+                             *
+                             * 冷启动那一刻系统也会补发一条 reason=2：上一轮进程的
+                             * 会话刚被销毁，这一轮的会话一激活就看到「输出口变过」。
+                             * 2026-12-03 11:00 的 app.log 就是这么开场的——
+                             * 刚开始播 0.2 秒，`[route] route lost -> pause`，
+                             * 用户得再点一次播放（点完还走了「重建流」）。
+                             *
+                             * 判据：当前输出口和上一次记账是不是同一个。同一个就说明
+                             * 什么都没拔，这条通知是重建会话的回声；真拔耳机 / 蓝牙断开
+                             * 一定是从「耳机」变成「外放」，不会相等。
+                             */
+                            let now_out = current_out();
+                            let prev_out = LAST_OUT.lock().ok().and_then(|g| g.clone());
+                            if now_out.is_some() && now_out == prev_out {
+                                log_route(
+                                    &app2,
+                                    &format!(
+                                        "route lost ignored (same output {})",
+                                        now_out.as_deref().unwrap_or("")
+                                    ),
+                                );
+                            } else if was_playing(&app2) {
                                 /*
                                  * 顺序要紧：`dispatch("pause")` 里会清掉这份意图
                                  * （它同时也是「用户按了暂停」那条路），所以先暂停、
@@ -712,8 +868,13 @@ mod apple {
                                 dispatch(&app2, "pause", None);
                                 ROUTE_RESUME.store(true, O::SeqCst);
                             }
+                            if let Ok(mut g) = LAST_OUT.lock() {
+                                *g = now_out;
+                            }
                         }
-                        _ => {}
+                        _ => {
+                            snapshot_out();
+                        }
                     }
                 }
             });
@@ -926,8 +1087,28 @@ mod apple {
         }
         match cmd {
             "play" => {
-                if !s.playing {
-                    p.resume();
+                /*
+                 * `s.playing` 可能是假值：iOS 中断时系统把 AudioUnit 停了，
+                 * 我们这边的 `playing` 未必已经翻面。只看它就跳过 resume，
+                 * 用户听到的是「按了播放，一声没有」。所以「被打断过」也算
+                 * 需要走一遍 resume（它会自己改走重建流）。
+                 */
+                if !s.playing || p.interrupted() {
+                    /*
+                     * `resume()` 的返回值 = 「原生手里到底有没有播放器」。
+                     *
+                     * 中断恢复（来电挂断、语音条播完）恰好撞上取链 / 加载失败时，
+                     * 原生没有可 resume 的对象，这一步是**静默空操作**——用户看到
+                     * 系统卡显示在播、耳机里一点声没有。这种情形交给前端重走一遍
+                     * 加载（`play` 不是 toggle，取链中不会被当成取消）。
+                     */
+                    if !p.resume() {
+                        crate::append_log(app, "smtc.cmd play -> no sink, forward to frontend");
+                        let _ = app.emit(
+                            "hotkey://action",
+                            serde_json::json!({ "id": "play", "source": "smtc" }),
+                        );
+                    }
                 }
                 /* 当场把状态推回系统：不等前端那条，见 LAST 的注释 */
                 reapply(true, s.position, s.duration);
@@ -1159,7 +1340,10 @@ mod apple {
                              * 日志里只有 `smtc.cmd pause` 一行，查不出源头——
                              * 有了这一行，下次至少能确定是系统媒体命令。
                              */
-                            crate::append_log(&app2, &format!("smtc.rcc {act}"));
+                            crate::append_log(
+                                &app2,
+                                &format!("smtc.rcc {act} app={}", unsafe { app_state() }),
+                            );
                             dispatch(&app2, act, None);
                             0
                         },

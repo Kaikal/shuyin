@@ -15,8 +15,9 @@
  *   3. **索引要落盘**：文件名是「曲目 id + 扩展名」，但找回来的时候得先知道扩展名，
  *      所以单独存一张 `id → { ext, at, size }` 的索引表。
  */
-import { bridge } from './bridge'
+import { bridge, isDesktop } from './bridge'
 import { waitIdle } from './idle'
+import { clearMediaIndex, mediaIndexPaths } from './mediaCache'
 import { settings } from './settings'
 import { titleMismatch, versionMismatch } from './titleMatch'
 
@@ -34,6 +35,14 @@ interface CacheEntry {
    * 播放缓存命中时 UI 用它显示选中态；没有这个字段的旧缓存按 null 处理。
    */
   q?: string
+  /**
+   * 落盘的绝对路径。
+   *
+   * 淘汰之后要按路径核对「文件还在不在」来清索引，光有 ext 拼不出来
+   * （文件名规则在原生侧，`safe_key` 的替换规则前端不该复制一份）。
+   * 早期版本的索引没有这个字段，sweep 时会补。
+   */
+  path?: string
 }
 
 const INDEX_KEY = 'cache.audioIndex'
@@ -164,9 +173,11 @@ export function warmCache(trackId: string, url: string, delay = 6000, quality?: 
           if (!slot) return
           const n = await bridge.downloadTrack(url, slot)
           if (n > 0) {
-            index.set(trackId, { ext, at: Date.now(), size: n, q: quality })
+            index.set(trackId, { ext, at: Date.now(), size: n, q: quality, path: slot })
             persist()
             wrote = n
+            /* 刚写就顺手看一眼配额：免得攒到下一次启动才削 */
+            void enforceCacheQuota()
           }
         } catch { /* 缓存失败不影响播放，下次再补 */ } finally {
           warming.delete(trackId)
@@ -223,5 +234,157 @@ export async function clearAudioCache(): Promise<number> {
   index.clear()
   warming.clear()
   persist()
+  /* 封面/歌词和音频在同一个目录里一起被删了，索引不能留着指向空气 */
+  clearMediaIndex()
   return bridge.cacheClear().catch(() => 0)
+}
+
+/* ------------------------------------------------------------------ */
+/* 配额与淘汰                                                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 缓存总量上限：桌面 5G、手机 2G（用户 2026-12-03 拍板）。
+ *
+ * 为什么必须有上限：整曲缓存以前**没有任何上限**——听过的每一首都在后台
+ * 落了整份文件，攒一年就是几十 G，用户唯一的出路是去设置里手动清。
+ * 缓存本来是「下次秒开」的加速手段，不该长成需要用户管理的资产。
+ *
+ * 为什么还要看磁盘：配额是固定的，但磁盘真快满时不能再按固定数往死里塞，
+ * 最多占可用空间的一半。
+ */
+const QUOTA_DESKTOP = 5 * 1024 ** 3
+const QUOTA_MOBILE = 2 * 1024 ** 3
+/** 兜底下限：磁盘只剩几十兆时也别把配额压到 0，否则刚写完就被删，等于没缓存 */
+const QUOTA_FLOOR = 100 * 1024 ** 2
+
+/**
+ * 这台机器的缓存配额（字节），设置页展示用。
+ *
+ * 用户得看得见边界：不然缓存涨到 3G 会觉得程序失控，
+ * 或者反过来以为「不清就永远没事」。
+ */
+export const cacheQuotaBytes = isDesktop ? QUOTA_DESKTOP : QUOTA_MOBILE
+
+let lastPruneAt = 0
+/** 最近一次「网络真的不通 / 取链失败」的时刻 */
+let netWeakAt = 0
+
+/**
+ * 记一次网络类失败（取链失败、播放中反复断流）。
+ *
+ * **离线/弱网期间绝不淘汰缓存**（用户 2026-12-03 明确要求）：那时候缓存
+ * 不是加速手段，而是唯一的歌源——删掉就是把人正在听、且没别处可取的歌删了。
+ * 判定故意保守：宁可少删一次，也不要在信号差的地方误删。
+ */
+export function noteNetworkWeak(): void {
+  netWeakAt = Date.now()
+}
+
+/* 系统级断网（拔网线 / 关 Wi-Fi / 飞行模式）：立刻记一笔，不用等播放失败 */
+if (typeof window !== 'undefined') {
+  window.addEventListener('offline', () => { netWeakAt = Date.now() })
+}
+
+/** 现在像不像「有网且不太差」 */
+function networkLooksFine(): boolean {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return false
+  /* 10 分钟内出过网络类失败：当作还在弱网，先不动 */
+  return Date.now() - netWeakAt >= 10 * 60_000
+}
+
+/** 这一台机器的缓存配额（字节） */
+function quotaBytes(free: number): number {
+  const base = isDesktop ? QUOTA_DESKTOP : QUOTA_MOBILE
+  if (free <= 0) return base
+  return Math.max(QUOTA_FLOOR, Math.min(base, Math.floor(free * 0.5)))
+}
+
+const mb = (n: number) => (n / 1048576).toFixed(1) + 'M'
+
+/**
+ * 把索引里指向已删文件的条目清掉。
+ *
+ * 为什么必须做：文件没了、`settings.json` 里的记录还在的话，这张表会一直
+ * 膨胀（封面索引的 key 是整条 CDN URL，几千张就是几百 KB），而且每次启动
+ * 都要全量读一遍解析一遍。一次 IPC 批量 stat 就能收干净。
+ */
+async function sweepIndexes(): Promise<number> {
+  await boot()
+  let changed = false
+
+  /* 老索引没记路径（这一版之前写的）：补上，一次补一批，下次 sweep 继续 */
+  let filled = 0
+  for (const [k, e] of index) {
+    if (e.path) continue
+    if (filled++ >= 300) break
+    const p = await bridge.cacheSlot(k, e.ext).catch(() => '')
+    if (p) {
+      index.set(k, { ...e, path: p })
+      changed = true
+    }
+  }
+
+  const audio: Array<[string, string]> = []
+  for (const [k, e] of index) if (e.path) audio.push([k, e.path])
+  const media = mediaIndexPaths()
+  const all = [...audio.map(x => x[1]), ...media.map(x => x.path)]
+  if (!all.length) {
+    if (changed) persist()
+    return 0
+  }
+
+  const alive = await bridge.cacheStat(all)
+  if (alive.length !== all.length) {
+    if (changed) persist()
+    return 0
+  }
+  let dead = 0
+  audio.forEach(([k], i) => {
+    if (!alive[i]) {
+      index.delete(k)
+      dead += 1
+      changed = true
+    }
+  })
+  media.forEach((m, i) => {
+    if (!alive[audio.length + i]) {
+      m.drop()
+      dead += 1
+      changed = true
+    }
+  })
+  if (changed) persist()
+  return dead
+}
+
+/**
+ * 检查并执行淘汰。**只在有网时删**，且 10 分钟内最多跑一次（`force` 除外）。
+ * 返回释放的字节数。
+ *
+ * 调用点是「补完一份缓存」和「启动 1 分钟后」，都是后台动作，不阻塞任何交互。
+ */
+export async function enforceCacheQuota(force = false): Promise<number> {
+  if (!bridge.isNative) return 0
+  const now = Date.now()
+  if (!force && now - lastPruneAt < 10 * 60_000) return 0
+  lastPruneAt = now
+  if (!networkLooksFine()) {
+    void bridge.trace('cache quota 跳过：当前离线/弱网，缓存是唯一歌源，不动它')
+    return 0
+  }
+  const free = await bridge.diskFree()
+  const quota = quotaBytes(free)
+  const used = await audioCacheSize()
+  /* 10% 的滞后：否则会在配额线附近反复删了又补，白磨 IO */
+  if (used <= quota * 1.1) return 0
+  const target = Math.floor(quota * 0.9)
+  const freed = await bridge.cachePrune(target)
+  if (freed <= 0) return 0
+  void bridge.trace(
+    `cache prune ${mb(used)} → ${mb(used - freed)}（配额 ${mb(quota)}，可用 ${mb(free)}）`,
+  )
+  const dead = await sweepIndexes()
+  if (dead > 0) void bridge.trace(`cache 索引清理 ${dead} 条（文件已淘汰）`)
+  return freed
 }

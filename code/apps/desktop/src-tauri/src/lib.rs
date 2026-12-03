@@ -11,7 +11,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.1.batch3";
+pub const BUILD_TAG: &str = "1.0.1.batch4";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -539,6 +539,13 @@ fn write_text_abs(path: String, text: String) -> Result<(), String> {
 
 #[tauri::command]
 fn player_state(player: State<'_, Player>) -> Result<PlayerSnapshot, String> {
+    /*
+     * 顺带记一笔「前端还活着」：看门狗每 2 秒轮询这条。
+     * 试听片段判失败后原生靠它决定要不要多等一会儿让前端换源（见 player.rs）。
+     */
+    if let Ok(mut t) = player.shared.js_at.lock() {
+        *t = Some(std::time::Instant::now());
+    }
     /* peek：`ended`/`error` 只归 250ms 广播泵消费（前端看门狗在轮询这条） */
     Ok(player.peek())
 }
@@ -1556,6 +1563,20 @@ fn safe_key(key: &str) -> String {
 /// 原生这边直接看磁盘，缓存过的一律按本地文件播——这是离线后台最稳的一条路。
 ///
 /// 不用索引：索引在前端的内存里（`cache.audioIndex`），后台 JS 冻住读不到；
+/// 把文件的修改时间刷到「现在」。
+///
+/// 缓存淘汰按 mtime 从旧到新删（目录里所有文件一视同仁，不另存一张表），
+/// 所以**每次命中都要 touch**：一首三个月前缓存、却天天在听的歌，
+/// 不 touch 就会被当成「最久没用」第一个删掉——LRU 必须记「用」而不是「存」。
+///
+/// 用 write 打开而不是 `utimes`：`File::set_modified` 是 std 的跨平台接口，
+/// 不需要额外依赖；缓存文件都是我们自己写的，权限一定够。
+fn touch_used(p: &std::path::Path) {
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(p) {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
+}
+
 /// 目录扫描是一次 `read_dir`，几千个文件也只有几毫秒，曲终才调一次。
 pub(crate) fn cache_lookup_any(app: &AppHandle, key: &str) -> Option<String> {
     let safe = safe_key(key);
@@ -1577,6 +1598,7 @@ pub(crate) fn cache_lookup_any(app: &AppHandle, key: &str) -> Option<String> {
         }
         if let Ok(m) = e.metadata() {
             if m.len() > 4096 {
+                touch_used(&p);
                 return Some(p.to_string_lossy().to_string());
             }
         }
@@ -1589,7 +1611,10 @@ pub(crate) fn cache_lookup_any(app: &AppHandle, key: &str) -> Option<String> {
 fn cache_lookup(app: AppHandle, key: String, ext: String) -> Option<String> {
     let p = cache_audio_dir(&app).join(cache_name(&key, &ext));
     match std::fs::metadata(&p) {
-        Ok(m) if m.len() > 4096 => Some(p.to_string_lossy().to_string()),
+        Ok(m) if m.len() > 4096 => {
+            touch_used(&p);
+            Some(p.to_string_lossy().to_string())
+        }
         _ => None,
     }
 }
@@ -1637,6 +1662,141 @@ fn cache_clear(app: AppHandle) -> u64 {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::create_dir_all(&dir);
     freed
+}
+
+/// 缓存目录所在卷还剩多少字节（0 = 拿不到）。
+///
+/// 配额是「5G / 2G」这种固定数，但磁盘真快满时不能再按固定数往死里塞——
+/// 前端拿这个值把配额压下去（见 audioCache.ts 的 `quotaBytes`）。
+fn free_bytes_of(dir: &std::path::Path) -> u64 {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let mut wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let mut avail: u64 = 0;
+        /* 目录不存在时 GetDiskFreeSpaceExW 会失败：往上退一层，卷还是那个卷 */
+        if unsafe {
+            GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, std::ptr::null_mut(), std::ptr::null_mut())
+        } == 0
+        {
+            if let Some(parent) = dir.parent() {
+                wide = parent.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                if unsafe {
+                    GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, std::ptr::null_mut(), std::ptr::null_mut())
+                } == 0
+                {
+                    return 0;
+                }
+            }
+        }
+        return avail;
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        for probe in [Some(dir), dir.parent()].into_iter().flatten() {
+            let Ok(c) = CString::new(probe.as_os_str().as_bytes()) else { continue };
+            let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+            if unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0 {
+                /* f_bavail 是「非特权用户可用块数」，f_frsize 是块大小 */
+                return (st.f_bavail as u64).saturating_mul(st.f_frsize as u64);
+            }
+        }
+        0
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        0
+    }
+}
+
+/// 这个文件名像不像我们写的缓存件。
+///
+/// prune 用它做**错杀保护**：缓存目录可以在设置里指到用户自己的文件夹，
+/// 那里可能有他自己的歌。判断放宽一点没关系（少删一次而已），
+/// 判断放松才是灾难（把用户的文件删了）。
+fn is_cache_artifact(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some((stem, ext)) = lower.rsplit_once('.') else { return false };
+    match ext {
+        /* 在线封面：mediaCache.ts 写的 `cv_<hash>.<jpg|png|webp>` */
+        "jpg" | "jpeg" | "png" | "webp" => stem.starts_with("cv_"),
+        /* 歌词：`lrc_<hash>.lrc` */
+        "lrc" => stem.starts_with("lrc_"),
+        /* 音频：`<safe_key(trackId)>.<ext>`，safe_key 只留字母数字和 - _。
+         * 再要求签名够长（我们写的名字都带 `online_<平台>_<id>` 这种前串），
+         * 免得用户目录里 `01.mp3` 这类短名字被当成缓存。 */
+        "mp3" | "m4a" | "aac" | "flac" | "wav" | "ogg" | "opus" => {
+            stem.len() >= 6
+                && stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        }
+        _ => false,
+    }
+}
+
+/// 把缓存目录削到 `max_bytes` 以内，按**最后修改时间**从旧到新删，返回释放字节数。
+///
+/// 目录是平的（音频、封面 `cv_*`、歌词 `lrc_*` 全在一起），一视同仁：
+/// 谁最久没被用过谁先走。mtime 由 `cache_lookup` / 写入时刷新，
+/// 所以它天然就是「最后使用时间」。
+///
+/// **错杀保护**：只要目录里出现一个「不像缓存」的文件或任何子目录，
+/// 整次 prune 直接放弃（一个都不删）。用户能把缓存目录指到自己的文件夹，
+/// 那里的东西不是我们的。
+#[tauri::command]
+fn cache_prune(app: AppHandle, max_bytes: u64) -> u64 {
+    let dir = cache_audio_dir(&app);
+    let Ok(rd) = std::fs::read_dir(&dir) else { return 0 };
+    let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
+    let mut total: u64 = 0;
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(m) = e.metadata() else { continue };
+        if !m.is_file() {
+            append_log(&app, &format!("cache prune 放弃：{} 里有子目录，不是纯缓存目录", dir.display()));
+            return 0;
+        }
+        let name = e.file_name().to_string_lossy().to_string();
+        if !is_cache_artifact(&name) {
+            append_log(&app, &format!("cache prune 放弃：目录里有非缓存文件 {name}"));
+            return 0;
+        }
+        total += m.len();
+        files.push((m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len(), p));
+    }
+    if total <= max_bytes {
+        return 0;
+    }
+    files.sort_by_key(|(t, _, _)| *t);
+    let mut freed: u64 = 0;
+    for (_, len, p) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&p).is_ok() {
+            total = total.saturating_sub(len);
+            freed += len;
+        }
+    }
+    freed
+}
+
+/// 批量查文件还在不在（删完缓存清理索引用的，一次 IPC 走完几千条）。
+#[tauri::command]
+fn cache_stat(paths: Vec<String>) -> Vec<bool> {
+    paths
+        .into_iter()
+        .map(|p| std::fs::metadata(&p).map(|m| m.is_file()).unwrap_or(false))
+        .collect()
+}
+
+/// 缓存目录所在卷的可用字节（0 = 取不到；前端拿它给配额封顶）
+#[tauri::command]
+fn disk_free(app: AppHandle) -> u64 {
+    free_bytes_of(&cache_audio_dir(&app))
 }
 
 /// 下载进度表：dest 路径 → (已写字节, 总字节)。
@@ -4276,6 +4436,9 @@ pub fn run() {
             cache_drop,
             cache_size,
             cache_clear,
+            disk_free,
+            cache_prune,
+            cache_stat,
             cache_dir,
             cache_set_dir,
             save_lyrics_file,

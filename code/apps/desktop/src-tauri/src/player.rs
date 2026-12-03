@@ -55,6 +55,18 @@ fn is_trial_clip(real: f64, expect: f64) -> bool {
     expect >= 90.0 && real > 0.0 && real < expect * 0.6 && expect - real >= 30.0
 }
 
+/// 探活结果像不像试听片段 / 平台提示音。
+///
+/// 比 `is_trial_clip` 多一条**体积兜底**：时长读不出来时（m4a 的 moov 在尾部、
+/// 服务端不回 content-length），一个「声称两分钟以上、实际不到 1.5MB」的文件
+/// 基本只可能是试听或提示音——整曲 4 分钟至少 3MB。
+/// 2026-12-03「关不上的窗」就是时长读不出被放进了预告表，曲终接上才听见
+/// 12.7 秒的酷我提示音。
+fn looks_like_trial(p: &crate::net::ProbeAudio, expect: f64) -> bool {
+    is_trial_clip(p.duration, expect)
+        || (p.duration <= 0.0 && p.total > 0 && p.total < 1_500_000 && expect >= 120.0)
+}
+
 fn log_line(line: &str) {
     let Some(dir) = LOG_DIR.get() else {
         eprintln!("{line}");
@@ -1100,6 +1112,28 @@ pub struct Shared {
     /// 都在同一条死的 AudioUnit 上打转，只有重启应用（重建 stream）才能恢复。
     /// 这里记一笔，让下一次 resume 走重建输出流，而不是在死流上空转。
     pub audio_interrupted: AtomicBool,
+    /// iOS：**被打断那一刻是不是在播**（中断结束后据此决定要不要自己接回来）。
+    ///
+    /// 不能只信系统的 `AVAudioSessionInterruptionOptionShouldResume`：微信语音条、
+    /// 短视频、别家播放器这类「播完就还回来」的中断，系统经常给 0 —— 照它说的做，
+    /// 用户听到的就是「听了一条语音，音乐再也不回来」（2026-12-03 反馈）。
+    ///
+    /// 写 = 中断开始时的 `playing`；清 = 用户在任何地方主动暂停（`Player::pause`），
+    /// 这样「中断期间用户自己按了暂停」不会被我们在中断结束时硬拉起来。
+    pub interrupt_resume: AtomicBool,
+    /// 用户最后一次按「暂停」的时刻。
+    ///
+    /// 只给「加载失败后的延时兜底」用：试听片段判失败后原生会等几秒，看前端
+    /// 能不能换源救回来；这几秒里用户要是按了暂停，就绝不能到点自己开播
+    /// （他刚说了「别放了」，播放器自作主张往下跳是最糟的体验）。
+    pub pause_at: Mutex<Option<Instant>>,
+    /// 前端 JavaScript 最近一次「还活着」的证据（`player_state` 被调用的时刻）。
+    ///
+    /// 桌面窗口被收起 / iOS 切后台时 WKWebView 的 JS 会被系统冻住，前端那套
+    /// 「换源重试」一步都跑不了。试听片段判失败后原生要决定「再等一会儿让它换源」
+    /// 还是「立刻接下一首」——看门狗每 2 秒轮询一次 `player_state`，这个时刻就是
+    /// 判断 JS 是否还在跑最直接的凭据（不用新加心跳接口）。
+    pub js_at: Mutex<Option<Instant>>,
 }
 
 impl Default for Shared {
@@ -1131,6 +1165,9 @@ impl Default for Shared {
             has_sink: AtomicBool::new(false),
             relay_retrying: AtomicBool::new(false),
             audio_interrupted: AtomicBool::new(false),
+            interrupt_resume: AtomicBool::new(false),
+            pause_at: Mutex::new(None),
+            js_at: Mutex::new(None),
         }
     }
 }
@@ -1234,6 +1271,8 @@ impl Player {
                     Ok(Cmd::Play { src, index, duration_hint, start_at, autoplay }) => {
                         // 这一代作废所有在飞的「后台取链」结果（见 relay_next 的 gen 校验）
                         sh.load_gen.fetch_add(1, Ordering::SeqCst);
+                        /* 新的加载：上一次「用户按暂停」的记号不再代表当前意图 */
+                        *sh.pause_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         let path = src.as_str().to_string();
                         let remote = src.is_remote();
                         sh.seeking.store(false, Ordering::SeqCst);
@@ -1267,6 +1306,21 @@ impl Player {
                         sh.playing.store(false, Ordering::SeqCst);
                         sh.ended.store(false, Ordering::SeqCst);
                         sh.spectrum.clear();
+                        /*
+                         * **换歌立刻把进度归零。**
+                         *
+                         * 加载窗口里「正在播放」卡还会被推几次（iOS 的
+                         * `push_card_truth` 直接用 `state_lite()` 的真值重推），
+                         * 不清的话卡上就是「新歌名 + 上一首的 2:34/3:24」——
+                         * 2026-12-03 用户原话：「进度条的进度没变，歌名切换到下一首了」。
+                         * 时长先用新歌的元数据，进度条至少知道这首多长。
+                         */
+                        *sh.started_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        *sh.position_base.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+                        *sh.played.lock().unwrap_or_else(|e| e.into_inner()) =
+                            (0.0, Instant::now());
+                        *sh.duration.lock().unwrap_or_else(|e| e.into_inner()) =
+                            duration_hint.max(0.0);
                         // 缓冲进度归零：在线曲目由 load_remote 重新填
                         sh.buf_total.store(0, Ordering::SeqCst);
                         sh.buf_fetched.lock().unwrap_or_else(|e| e.into_inner()).store(0, Ordering::SeqCst);
@@ -1358,6 +1412,8 @@ impl Player {
                         let ok = failed.is_none();
                         if let Some(msg) = failed {
                             eprintln!("播放失败 {path}: {msg}");
+                            /* 日志里留一行：iOS 的 stderr 拿不到，只有写到日志文件才查得动 */
+                            log_line(&format!("play 失败 idx={index} remote={remote}: {msg}"));
                             /*
                              * 「这一首是原生自动接的」——曲终自己接的下一首，或者后台
                              * 取链接上的下一首。这两种情况后台没人接手，一旦加载失败就是
@@ -1387,7 +1443,72 @@ impl Player {
                              * 接上了就把提示清掉——否则用户回来看见一条「加载失败」的红条，
                              * 而歌其实一直好好放着。
                              */
-                            if auto_chain && relay_next(&sh, &tx_self) {
+                            /*
+                             * 自动链上坏了：分两种走法。
+                             *
+                             * **试听片段**（平台把「请到客户端收听」的提示音当直链给）：
+                             * 这不是「这一首不存在」，换个源就有整曲——用户手动重选同一首
+                             * 就能放（2026-12-03 实测）。所以先给前端一个换源窗口：
+                             * 前端 `salvage` 会绕过缓存重取链（它能跨平台搜索，原生不能），
+                             * 成功了这首就接着放，用户根本听不到「跳了一首」。
+                             * 窗口期内前端只要动过（`load_gen` 变 / 重新出声），这里就不插手。
+                             *
+                             * 其它加载失败（404 / 解码不了）换源也白搭，直接往后接。
+                             */
+                            let trial_reject = remote && msg.contains("试听片段");
+                            if auto_chain && trial_reject {
+                                let sh3 = sh.clone();
+                                let tx3 = tx_self.clone();
+                                let gen = sh.load_gen.load(Ordering::SeqCst);
+                                std::thread::spawn(move || {
+                                    /*
+                                     * 先等 5 秒。**这段时间前端还在轮询 `player_state`**
+                                     * 就说明 JS 活着、正在换源（`salvage` 一轮 1~3 秒，
+                                     * 慢的时候到 11 秒），再多给 8 秒；
+                                     * JS 被冻住（iOS 后台 / 桌面窗口收起）时没人换得了源，
+                                     * 5 秒一到就自己接下一首——静音 5 秒已经够长了。
+                                     */
+                                    let js_alive = |sh: &Shared| {
+                                        sh.js_at
+                                            .lock()
+                                            .ok()
+                                            .and_then(|t| *t)
+                                            .map(|t| t.elapsed() < Duration::from_millis(5_000))
+                                            .unwrap_or(false)
+                                    };
+                                    std::thread::sleep(Duration::from_millis(5_000));
+                                    if js_alive(&sh3) {
+                                        std::thread::sleep(Duration::from_millis(8_000));
+                                    }
+                                    /* 有人接手了（换源成功 / 前端自己跳了）：不插手 */
+                                    if sh3.load_gen.load(Ordering::SeqCst) != gen {
+                                        return;
+                                    }
+                                    if sh3.playing.load(Ordering::SeqCst) {
+                                        return;
+                                    }
+                                    /*
+                                     * 这段等待里用户按过暂停：他刚说了「别放」，
+                                     * 到点自己接下一首是最让人恼火的越权。
+                                     */
+                                    let user_stopped = sh3
+                                        .pause_at
+                                        .lock()
+                                        .ok()
+                                        .and_then(|t| *t)
+                                        .map(|t| t.elapsed() < Duration::from_millis(14_000))
+                                        .unwrap_or(false);
+                                    if user_stopped {
+                                        return;
+                                    }
+                                    log_line(&format!(
+                                        "播放失败 idx={index} 试听片段：换源没救回来 → 原生接下一首"
+                                    ));
+                                    if relay_next(&sh3, &tx3) {
+                                        *sh3.error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                    }
+                                });
+                            } else if auto_chain && relay_next(&sh, &tx_self) {
                                 *sh.error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             }
                             /*
@@ -1413,6 +1534,8 @@ impl Player {
                         if let Some(s) = sink.as_ref() {
                             s.pause();
                         }
+                        /* 用户明确说「停」：延时兜底线程看到这个就不许自己开播 */
+                        *sh.pause_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                         let pos = current_position(&sh);
                         *sh.position_base.lock().unwrap_or_else(|e| e.into_inner()) = pos;
                         *sh.played.lock().unwrap_or_else(|e| e.into_inner()) = (pos, Instant::now());
@@ -1438,6 +1561,7 @@ impl Player {
                         }
                     }
                     Ok(Cmd::Resume) => {
+                        *sh.pause_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         /*
                          * iOS：先把 AudioUnit 拉起来再放 sink（顺序无硬要求，
                          * 但先有输出硬件、sink 再吐样本，起播那一帧不丢）。
@@ -1893,6 +2017,39 @@ impl Player {
                          */
                         sh.auto.store(-1, Ordering::SeqCst);
                         if relay_next(&sh, &tx_self) {
+                            /*
+                             * **现场取链不能是「无声等到底」。**
+                             *
+                             * 2026-12-03 11:34 实测：第 9 首的预告两轮探活都失败，
+                             * 曲终走 relay 现场取链，`host.resolve` 跑了 3 分多钟
+                             * 还没回来（5 条脚本 × 30 秒预算，全在超时边缘）。这段
+                             * 时间里 `playing=false`、`ended` 没置、`error` 也没有，
+                             * 前端唯一能用的「卡死检测」要求 `playing=true`——谁都
+                             * 不管，用户听到的就是「放着放着停了」。
+                             *
+                             * 8 秒还没接上就把 `ended` 立起来：
+                             *   · 前端活着 → 它看到 `ended` 立刻走完整兜底（三级
+                             *     取链 + 换源 + 跳下一首），比干等原生快得多；
+                             *   · 前端被冻 → 醒来那一帧也能看到 `ended`，不会傻等。
+                             * 真接上了 `Cmd::Play` 会把 `ended` 清掉，两边不打架。
+                             */
+                            let sh3 = sh.clone();
+                            let gen3 = sh.load_gen.load(Ordering::SeqCst);
+                            let idx3 = sh.index.load(Ordering::SeqCst);
+                            std::thread::spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_secs(8));
+                                if sh3.load_gen.load(Ordering::SeqCst) != gen3 {
+                                    return;
+                                }
+                                if sh3.playing.load(Ordering::SeqCst) {
+                                    return;
+                                }
+                                if sh3.index.load(Ordering::SeqCst) != idx3 {
+                                    return;
+                                }
+                                sh3.ended.store(true, Ordering::SeqCst);
+                                log_line("end: relay 8s 没接上 -> 立 ended 交给前端");
+                            });
                             continue;
                         }
                         sh.ended.store(true, Ordering::SeqCst);
@@ -1988,7 +2145,31 @@ impl Player {
     }
 
     pub fn pause(&self) {
+        /*
+         * 任何人按下的暂停都作废「被打断后自动接回来」这份意图。
+         *
+         * 中断期间的暂停有两个来源：我们自己（中断开始时）和用户（系统卡 /
+         * 耳机 / 界面）。前者在调用后紧跟 `note_interruption` 把意图写回来，
+         * 所以这里可以一刀切地清——用户真按了暂停就绝不会再被拉起。
+         */
+        self.shared
+            .interrupt_resume
+            .store(false, Ordering::SeqCst);
         let _ = self.tx.send(Cmd::Pause);
+    }
+
+    /// iOS：记下「被打断那一刻是不是在播」（见 `Shared::interrupt_resume`）。
+    ///
+    /// **必须在 `pause()` 之后调**：`pause()` 会清这份意图，顺序反了就被自己抹掉。
+    pub fn note_interruption(&self, was_playing: bool) {
+        self.shared
+            .interrupt_resume
+            .store(was_playing, Ordering::SeqCst);
+    }
+
+    /// iOS：中断结束，取走「要不要自己接回来」的意图（取一次就清）。
+    pub fn take_interruption(&self) -> bool {
+        self.shared.interrupt_resume.swap(false, Ordering::SeqCst)
     }
 
     /// 标记「音频会话被系统打断过」（iOS AVAudioSession 中断）。
@@ -1997,6 +2178,15 @@ impl Player {
     /// `RebuildStream`——重建被系统停掉的 AudioUnit，而不是在死流上空转。
     pub fn mark_audio_interrupted(&self) {
         self.shared.audio_interrupted.store(true, Ordering::SeqCst);
+    }
+
+    /// 被打断过、还没重建输出流。
+    ///
+    /// 远控层用它判断「状态帧里的 `playing` 是不是假的」：中断期间 AudioUnit
+    /// 已被系统停用，我们这边 `playing` 可能还没来得及翻面——只看它就会
+    /// 跳过恢复，用户按了播放却一点声没有。
+    pub fn interrupted(&self) -> bool {
+        self.shared.audio_interrupted.load(Ordering::SeqCst)
     }
 
     /// 恢复播放。返回值 = 「原生手里到底有没有播放器」。
@@ -2436,7 +2626,7 @@ fn relay_from(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize) -> bool {
                          * 喂给播放器用户就会在后台听到「当前音乐仅在 XX 播放」。
                          * 当这条路失败，往后跳一首（relay_fail），和 404 同样处理。
                          */
-                        if is_trial_clip(p.duration, item.duration) {
+                        if looks_like_trial(&p, item.duration) {
                             log_line(&format!(
                                 "relay 试听片段跳过 idx={} \"{}\" ({:.0}s/{:.0}s)",
                                 item.index, item.title, p.duration, item.duration
@@ -2622,20 +2812,39 @@ fn spawn_ahead(sh: &Arc<Shared>, tx: &Sender<Cmd>) {
              */
             let dur = match crate::net::probe_audio(&url) {
                 Ok(p) if p.got >= 8 * 1024 => {
-                    /* 试听片段不进预告表（后台曲终直接接它、没人再校正）；
-                     * 但别立刻躺平——换一轮源还有救，见 trial_skips 注释 */
-                    if is_trial_clip(p.duration, item.duration) {
+                    /*
+                     * 试听片段不进预告表（后台曲终直接接它、没人再校正）；
+                     * 但别立刻躺平——换一轮源还有救，见 trial_skips 注释。
+                     *
+                     * 时长探不出来时（服务端不回 content-length、ID3 里也没写，
+                     * 2026-12-03「关不上的窗」就是这样：探活过了，曲终接上才发现
+                     * 只有 12.7 秒的酷我提示音）只能看体积：整曲 4 分钟至少 3MB，
+                     * 1.5MB 以下还声称有两分钟以上的，基本就是试听/提示音。
+                     */
+                    let suspicious = looks_like_trial(&p, item.duration);
+                    if suspicious {
                         trial_skips += 1;
                         if trial_skips >= 3 {
                             log_line(&format!(
-                                "ahead 试听片段不进表 idx={} \"{}\" ({:.0}s/{:.0}s) 连{}个源都是试听，放弃",
-                                item.index, item.title, p.duration, item.duration, trial_skips
+                                "ahead 试听片段不进表 idx={} \"{}\" ({:.0}s/{:.0}s {}B) 连{}个源都是试听，放弃",
+                                item.index,
+                                item.title,
+                                p.duration,
+                                item.duration,
+                                p.total,
+                                trial_skips
                             ));
                             return;
                         }
                         log_line(&format!(
-                            "ahead 试听片段 idx={} \"{}\" ({:.0}s/{:.0}s) 换源重试({}/{})",
-                            item.index, item.title, p.duration, item.duration, trial_skips, 3
+                            "ahead 试听片段 idx={} \"{}\" ({:.0}s/{:.0}s {}B) 换源重试({}/{})",
+                            item.index,
+                            item.title,
+                            p.duration,
+                            item.duration,
+                            p.total,
+                            trial_skips,
+                            3
                         ));
                         continue;
                     }
@@ -2708,7 +2917,13 @@ fn panic_detail(p: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-fn attach<S>(mixer: &Mixer, decoder: S, sh: &Shared, duration: f64) -> Result<Sink, String>
+fn attach<S>(
+    mixer: &Mixer,
+    decoder: S,
+    sh: &Shared,
+    duration: f64,
+    online: bool,
+) -> Result<Sink, String>
 where
     S: Source + Send + 'static,
 {
@@ -2722,6 +2937,28 @@ where
      * 免得进度条总长跟着解码器的估算跳。
      */
     let real = decoder.total_duration().map(|d| d.as_secs_f64()).filter(|d| *d > 1.0);
+    /*
+     * **试听片段 / 平台提示音：不许出声，直接判这条链失败**（2026-12-03 实锤）。
+     *
+     * 「关不上的窗」后台曲终自动接下一首，元数据 293 秒、解码器只报 12.7 秒——
+     * 那条直链是酷我的「请到客户端收听」提示音。以前这里只把显示时长改成 12.7
+     * 接着播：用户听到一段莫名其妙的提示音，播完还自动跳走（他手动点同一首、
+     * 换了个源就正常了，说明是源的问题而不是歌的问题）。
+     *
+     * 为什么播到了这一步才拦：ahead 探活拿不到真实时长时（服务端不给
+     * content-length、ID3 里也没有）会**信任元数据**把链放进预告表，
+     * 所以这是最后一关。判失败后自动链会跳过这首、手动点的那首由前端换源重试。
+     *
+     * 只对在线流生效：本地文件/整曲缓存的 hint 来自平台元数据，遇到 DJ 版、
+     * 剪辑版时「标 4 分钟实际 90 秒」是正常情况，按试听判会误杀自己的缓存。
+     */
+    if let (true, Some(d)) = (online, real) {
+        if is_trial_clip(d, duration) {
+            return Err(format!(
+                "只拿到 {d:.0} 秒的试听片段（整曲 {duration:.0} 秒）"
+            ));
+        }
+    }
     let duration = match real {
         Some(d) if duration <= 0.0 || (d < duration * 0.7 && duration - d > 20.0) => d,
         _ => duration,
@@ -2775,7 +3012,7 @@ fn load(
         Ok(Err(e)) => return Err(format!("解码器初始化失败：{e}")),
         Err(_) => return Err("这首歌的文件似乎已损坏，解码器无法初始化".to_string()),
     };
-    attach(mixer, decoder, sh, duration)
+    attach(mixer, decoder, sh, duration, false)
 }
 
 /// 在线曲目：HTTP Range 流式解码。
@@ -2848,7 +3085,7 @@ fn load_remote_inner(
                 return Err(format!("解码器异常退出：{detail} [{sniff_note}]"));
             }
         };
-    attach(mixer, decoder, sh, duration)
+    attach(mixer, decoder, sh, duration, true)
 }
 
 #[cfg(test)]

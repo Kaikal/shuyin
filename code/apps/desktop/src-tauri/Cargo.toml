@@ -84,6 +84,7 @@ rquickjs = { version = "0.9", features = ["bindgen"] }
 windows-sys = { version = "0.60", features = [
   "Win32_Foundation",
   "Win32_System_Threading",
+  "Win32_Storage_FileSystem",   # GetDiskFreeSpaceExW：缓存配额要知道磁盘还剩多少
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",
 ] }
@@ -110,6 +111,11 @@ tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 objc2 = "0.6"
 block2 = "0.6"
+
+# 缓存配额要问「这个卷还剩多少」（statvfs）。libc 只是个系统调用绑定，
+# 不是运行时库；lock 里本来就跟着 cpal/rodio 进来了，这里只是显式声明。
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # rodio 本地补丁：OutputStream 暴露 pause_stream/play_stream（透传 cpal 的
 # AudioOutputUnitStop/Start）。iOS 上 Sink::pause 只是静音标志、AudioUnit 仍

@@ -112,6 +112,8 @@ export class SourceManager {
   private lastGood = new Map<PlatformSource, string>()
   private listeners = new Set<SourceManagerListener>()
   private loading = false
+  /** 至少完整扫过一次清单。没扫过时「列表为空」不代表用户没导音源 */
+  private loadedOnce = false
   /** 正在跑的这一轮装载（完成即 resolve，永不 reject）。取链前要等它 */
   private pendingLoad: Promise<void> | null = null
   private verify?: (url: string, expect?: { duration?: number; title?: string }) => Promise<void>
@@ -168,6 +170,30 @@ export class SourceManager {
 
   enabledIds(): string[] {
     return this.sources.filter(s => this.isEnabled(s.id)).map(s => s.id)
+  }
+
+  /**
+   * 清单里**真的一条音源都没有** —— 取链前先问这一句，好给准确提示。
+   *
+   * 以前没有这个判断，「用户根本没导音源」和「音源都试过了但没版权」走的是
+   * 同一条失败提示（「暂时取不到这首歌的音源」），用户会以为是软件坏了 / 网络不好，
+   * 而不是「我压根没导入过音源」（2026-12-03 反馈）。
+   *
+   * 三个条件一起判：扫过清单（否则冷启动那一拍列表本来也是空的）、
+   * 没有正在跑的装载（否则会在装载中途误报）、列表为空。
+   */
+  knownEmpty(): boolean {
+    return this.loadedOnce && !this.loading && this.sources.length === 0
+  }
+
+  /** 清单里有音源，但**一条都没启用** —— 提示要去设置里打开，别让人反复导音源 */
+  allDisabled(): boolean {
+    return this.sources.length > 0 && this.sources.every(s => !this.isEnabled(s.id))
+  }
+
+  /** 等这一轮装载结束（最多 ms 毫秒）；没有在装的就立刻返回 */
+  async settle(ms = LOAD_WAIT_MS): Promise<void> {
+    await this.waitLoaded(ms)
   }
 
   /**
@@ -245,6 +271,8 @@ export class SourceManager {
       this.emit()
       throw e
     }
+    /* 清单读成功才算「扫过」：读失败时列表空是故障，不是「用户没导音源」 */
+    this.loadedOnce = true
 
     const next: LoadedSource[] = []
     for (const sc of scripts) {

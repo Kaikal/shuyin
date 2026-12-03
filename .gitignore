@@ -11,6 +11,8 @@ code/apps/android/android/app/src/main/assets/www/
 
 # 交付物（安装包 / exe / apk，走 release 附件，不进仓库）
 dist/
+# CI 产物落地目录（python tmp/fetch-ci.py 拉的，本机不留仓库副本）
+dist-ci/
 
 # 本地探针脚本与临时文件
 tmp/
