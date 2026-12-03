@@ -22,7 +22,7 @@ import { recordHistory } from './history'
 import {
   coverForTrack, effectiveSong, ensureRegistry, forgetSubstitute, getPreferredQuality, isCacheCopyTrack, isOnlineTrack, nativeChainItem,
   nativeCookies, nativeScripts, NoSourceError, onlineLyric, pinSongs,
-  qualityDropMatters, resolvePlayUrl, setPreferredQuality, songOf, sourceManager, trackOfId,
+  qualityDropMatters, resolvePlayUrl, songOf, sourceManager, trackOfId,
   usableQualities,
 } from './online'
 import { cachedAudio, cachedAudioQuality, cachedAudioSource, dropCachedAudio, hasCachedAudio, noteNetworkWeak, warmCache } from './audioCache'
@@ -441,6 +441,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const [onlineNotice, setOnlineNotice] = useState<string | null>(null)
   /** 当前曲目实际用的音源 id（换源时要排除它） */
   const lastSourceId = useRef<string | null>(null)
+  /**
+   * 用户**在播放页 / 胶囊菜单里**给某一首手选的档位（trackId → 档位）。
+   *
+   * 不能写进全局偏好：这是「这首歌加载失败，先降到标准听个响」这种一次性动作，
+   * 一旦落盘就变成「以后所有歌都按标准取」——2026-12-03 实测过两次：先抱怨
+   * 「音质都只显示标准」，接着抱怨「重选标准之后母带选项就没了」。
+   * 全局偏好只由「设置 → 播放 → 优先音质」改。
+   */
+  const qualityPickRef = useRef<Map<string, string>>(new Map())
   /**
    * 当前在线曲目已失败的音源 id（换源时排除，避免反复试同一个死源）。
    * 带上曲目标识：换歌必须复位，否则会一直排除上一个曲目的失败源。
@@ -941,7 +950,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
          * 档位以缓存索引里记的为准（没有就按用户当前偏好兜底）。
          */
         void cachedAudioQuality(track.id)
-          .then(q => q ?? getPreferredQuality())
+          .then(q => qualityPickRef.current.get(track.id) ?? q ?? getPreferredQuality())
           .then(q => { if (seq === onlineSeq.current) setOnlineQuality(q) })
           .catch(() => {})
         loadedRef.current = trackKey(track)
@@ -957,6 +966,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       resolvePlayUrl(track, {
         exclude: excluded.current.ids,
         skipPlatform: trialSkip.current.platform ?? undefined,
+        /* 用户给这首歌手选过的档位优先；没选过就按全局偏好（resolvePlayUrl 内部读） */
+        quality: qualityPickRef.current.get(track.id),
         /*
          * 已经被下一首顶掉了就别再往下取。
          *
@@ -1084,11 +1095,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           if (opts?.fallbackQuality) {
             void bridge.trace(`quality-fallback ep=${ep} idx=${index} from=${opts.fallbackQuality} msg=${String(e instanceof Error ? e.message : e).slice(0, 60)}`)
             setOnlineNotice('找不到这个音质的音乐，已切回原音质')
-            /* 偏好也要跟着回退：否则之后每首歌都先试这个拿不到的档位 */
-            void setPreferredQuality(opts.fallbackQuality).then(() => {
-              /* keepSound 一路带上：回退轮大概率直接命中缓存，歌不该再断一次 */
-              startLoad(track, index, { startAt: opts?.startAt, autoplay: true, keepSound: opts?.keepSound, why: 'quality-fallback' })
-            })
+            /* 回退只记在**这首歌**上：播放页的临时降档不该改写全局偏好 */
+            qualityPickRef.current.set(track.id, opts.fallbackQuality)
+            /* keepSound 一路带上：回退轮大概率直接命中缓存，歌不该再断一次 */
+            startLoad(track, index, { startAt: opts?.startAt, autoplay: true, keepSound: opts?.keepSound, why: 'quality-fallback' })
             return
           }
           // `NoPlayableSourceError` 自带一句人话（「暂时取不到播放地址…」），直接用它
@@ -4215,9 +4225,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     if (!t || !isOnlineTrack(t) || onlineQualityRef.current === q) return
     const prev = onlineQualityRef.current
     /*
-     * **反馈要立刻出现**：以前要等 setPreferredQuality 落盘 → reloadOnline →
-     * startLoad 里才把 busy 点亮，手机上存储写入慢半拍，这几百毫秒里界面纹丝不动，
-     * 用户不知道有没有点中（2026-11-21「没有立马出现加载动画」）。
+     * **反馈要立刻出现**：以前要先落盘偏好再 reloadOnline，手机上存储写入
+     * 慢半拍，这几百毫秒里界面纹丝不动，用户不知道有没有点中
+     * （2026-11-21「没有立马出现加载动画」）。
      * 这里同步先把「取链中」点亮——startLoad 随后会原样再设一遍，失败路径也会收掉。
      */
     setOnlineBusy(true)
@@ -4233,7 +4243,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     /* 带上原档位：新档位取不到链时回退原音质继续播（见 startLoad 的失败分支）。
        keepSound：取链期间旧档位继续响，新档位好了无缝换——「切音质等好几秒
        没声音」的体感主要就来自那段静音（2026-11-21）。 */
-    void setPreferredQuality(q).then(() => reloadOnline(true, { bypassCache: true, fallbackQuality: prev ?? undefined, keepSound: true }))
+    /* 手选的档位只记在**这一首**上：全局偏好由设置页管，见 qualityPickRef 的注释 */
+    qualityPickRef.current.set(t.id, q)
+    void reloadOnline(true, { bypassCache: true, fallbackQuality: prev ?? undefined, keepSound: true })
   }, [queueState, reloadOnline, resumeIntent])
 
   const refreshLibrary = useCallback(async () => {

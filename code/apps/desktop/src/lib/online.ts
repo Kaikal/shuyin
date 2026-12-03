@@ -861,6 +861,42 @@ export async function setPreferredQuality(q: string): Promise<void> {
  * 交集为空时退回音源声明而不是给空菜单：宁可让用户试一次并且失败得明白，
  * 也不要让音质下拉变成一片空白。
  */
+/**
+ * 每首歌「曾经声明过的档位」，只增不减，只在本次会话内有效。
+ *
+ * 菜单以前只看 `effectiveSong(track.id).qualities`——也就是**最近一次取链命中的
+ * 那条搜索结果**。这份声明会随取链路径变：按标准档取链时，命中的结果可能没有
+ * `HQFileHash` / `SQFileHash` 这些字段，`qualities` 直接变成 undefined 或只剩
+ * 128k，菜单立刻从「母带 + 标准」缩成「标准」，之后再也切不回母带
+ * （2026-12-03 实测：`q=master` 成功过，改选标准后菜单只剩标准）。
+ *
+ * 一次说没有，不代表这首歌真没有——接口降级、风控、不同通道返回的字段集都不一样。
+ * 所以按曲目累积并集。不落盘：重启后按当时拿到的声明重算，避免旧记忆把菜单
+ * 撑成一堆点不动的选项。
+ */
+const qualityMemory = new Map<string, Set<string>>()
+
+/** 菜单结果的日志去重表：同一首的菜单没变化就不重复打 */
+const lastQualLog = new Map<string, string>()
+
+function rememberQualities(trackId: string, qs: readonly string[] | undefined | null) {
+  if (!qs?.length) return
+  let s = qualityMemory.get(trackId)
+  if (!s) {
+    /* 只是上限保护，不是 LRU：Map 按插入序迭代，删最早那批就够 */
+    if (qualityMemory.size >= 500) {
+      let n = qualityMemory.size - 500 + 1
+      for (const k of qualityMemory.keys()) {
+        qualityMemory.delete(k)
+        if (--n <= 0) break
+      }
+    }
+    s = new Set()
+    qualityMemory.set(trackId, s)
+  }
+  for (const q of qs) s.add(q)
+}
+
 export function usableQualities(track: LocalTrack | null | undefined): string[] {
   if (!track || !isOnlineTrack(track)) return []
   // 兜底换过平台的话，档位要按**真正出链的那个平台**算，否则菜单里还是原来平台的档位。
@@ -877,9 +913,14 @@ export function usableQualities(track: LocalTrack | null | undefined): string[] 
   if (substituted && origin.qualities?.length) {
     own = Array.from(new Set([...(own ?? []), ...origin.qualities]))
   }
-  if (!own?.length) return QUALITY_CHOICES.filter(q => declared.has(q))
+
+  /* 这一次平台说了什么，先记账（见 qualityMemory 的注释） */
+  rememberQualities(track.id, own)
+  const mem = qualityMemory.get(track.id)
+
   /* 一个 ready 音源都没有：菜单给出来也点不动，空着比骗人好 */
-  if (!declared.size) return []
+  if (!declared.size) return mem ? QUALITY_CHOICES.filter(q => mem.has(q)) : []
+
   /*
    * 以**平台声明**为准，音源声明只在平台什么都没说时兜底。
    *
@@ -895,7 +936,39 @@ export function usableQualities(track: LocalTrack | null | undefined): string[] 
    * 而那条路本来就有降级链（`qualitiesToTry` 逐级往下）+ 一句
    * 「找不到这个音质的音乐」，比「所有歌都只有标准」轻得多。
    */
-  return QUALITY_CHOICES.filter(q => own.includes(q))
+  const cand = new Set<string>(own ?? [])
+  if (mem) for (const q of mem) cand.add(q)
+  /*
+   * 只剩一档 = 接口字段整体缺失（风控 / 老通道 / 按低档取链时返回的精简结果），
+   * 不能当「这首歌真的只支持这一档」。此时把脚本声明的档位补进来——
+   * 与取链侧 `trustScript` 同一个判据，否则一次降档取链就能把菜单永久砍窄，
+   * 而且会话记忆是空的（刚启动）时没有别的东西能救。
+   * 补进来的档位点不到会提示「找不到这个音质的音乐，已切回原音质」，不影响播放。
+   */
+  if (own?.length === 1 && declared.size > 1) {
+    for (const q of declared) cand.add(q)
+  }
+  if (!cand.size) return QUALITY_CHOICES.filter(q => declared.has(q))
+  /*
+   * 标准档永远留着：它是降级链的终点，任何歌都能落回这一档，
+   * 「加载失败后先听个响」最需要的就是它。
+   */
+  cand.add('128k')
+  const out = QUALITY_CHOICES.filter(q => cand.has(q))
+  /*
+   * 一条菜单结果的取证日志（只在结果变化时打一次）。
+   * 「母带选项忽然没了」这类问题必须能分清是平台这次没报（own 少）、
+   * 脚本没声明（decl 少），还是被兜底平台顶掉了（substituted）。
+   */
+  const sig = `${own?.join(',') || '-'}|${[...declared].join(',')}|${out.join(',')}`
+  if (lastQualLog.get(track.id) !== sig) {
+    lastQualLog.set(track.id, sig)
+    void bridge.trace(
+      `quals "${track.title ?? ''}" own=[${own?.join(',') || ''}]`
+      + ` decl=[${[...declared].join(',')}] out=[${out.join(',')}]${substituted ? ' sub=1' : ''}`,
+    )
+  }
+  return out
 }
 
 /* ------------------------------------------------------------------ */
@@ -1464,6 +1537,13 @@ async function ensureSong(track: LocalTrack, bail?: () => void): Promise<SearchS
  */
 const coverJobs = new Map<string, Promise<string | null>>()
 
+/** 两条搜索结果的档位声明取并集：声明只会「这次没报」，不会「这次报错了」 */
+function mergeQualities(a?: string[], b?: string[]): string[] | undefined {
+  if (!a?.length) return b
+  if (!b?.length) return a
+  return Array.from(new Set([...a, ...b]))
+}
+
 /**
  * 队列里这条在线曲目的封面（注册表没图就重搜一次）。给列表 / 播放页补图用。
  *
@@ -1481,8 +1561,19 @@ export function coverForTrack(track: LocalTrack): Promise<string | null> {
     if (hit?.img) return hit.img
     const found = await findSongByTrack(track)
     if (found?.img) {
-      /* 按 track.id 注册（酷狗同名不同 hash，别按平台 id 覆盖） */
-      registry.set(track.id, found)
+      /*
+       * 按 track.id 注册（酷狗同名不同 hash，别按平台 id 覆盖）。
+       *
+       * 但**档位声明要留**：这一趟只是为了补一张图，重搜回来的那条可能没有
+       * `HQFileHash` / `SQFileHash`（接口降级，或命中了另一条精简结果）。
+       * 整条覆盖会把「母带」这类声明一起抹掉，音质菜单跟着缩水——
+       * 2026-12-03「重选标准之后母带选项就没了」的污染源之一。
+       */
+      const keep = hit ?? songOf(track.id)
+      registry.set(
+        track.id,
+        keep ? { ...found, qualities: mergeQualities(keep.qualities, found.qualities) } : found,
+      )
       persistRegistry()
       return found.img
     }
