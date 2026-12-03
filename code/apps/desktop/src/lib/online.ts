@@ -1851,7 +1851,20 @@ export async function resolvePlayUrl(
   settled = true
 
   if (win.kind === 'alt') {
-    subs.set(track.id, win.hit.matched)
+    /*
+     * 只有「时长对得上」的那条才配被**记下来**。
+     *
+     * `subs` 是一句承诺：下次播这首歌直接走它，连搜都不搜。记错了就是永久的——
+     * 2026-12-03 用户报「鼓楼原版有人声，放出来是纯音乐」：如果那次兜底拿的是
+     * 一条伴奏（同名、同歌手、时长还只差两秒），之后每次点鼓楼都会直接复用它，
+     * 而用户没有任何入口能纠正。
+     *
+     * 这一次仍然照播（它已经过了打分和落地校验），只是**不固化**：
+     * 下次重新搜一遍，说不定那条更好的就在候选里。
+     * 15 秒的容差比打分里的 30 秒宽——换平台的剪辑差异常有几秒，别误伤。
+     */
+    const durOk = !(win.dur > 0 && wantDur > 0 && Math.abs(win.dur - wantDur) > 15)
+    if (durOk) subs.set(track.id, win.hit.matched)
     return build(win.hit, win.platform, {
       switched: true,
       fresh: true,

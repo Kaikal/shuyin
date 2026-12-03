@@ -918,6 +918,17 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       if (hit) {
         /* 链已经在手上：不需要那 900ms 的「按住上一首」，直接换源 */
         cancelPress()
+        /*
+         * 命中缓存必须留痕。
+         *
+         * 「放出来不是这首歌」有两个完全不同的来源：刚取链取错了，还是**缓存里
+         * 存的就是错的**（缓存按 id 永久定居，错一次就永远错，而且命中时根本不出网）。
+         * 没有这行日志，两种在 app.log 里长得一模一样。带上时长，能和 pick 那行对账。
+         */
+        void bridge.trace(
+          `cache hit idx=${index} "${track.title ?? ''}"`
+          + ` want=${Math.round(track.duration || 0)}`,
+        )
         setOnlineBusy(false)
         setOnlineSource('本地缓存')
         pullFail.current = 0
@@ -979,6 +990,29 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             r.switched && r.matchedSinger && r.matchedSinger !== track.artist
               ? { name: r.matchedName || track.title, singer: r.matchedSinger }
               : null,
+          )
+          /*
+           * 选源凭证：**出现「放出来的不是这首歌」时，这是唯一的证据**。
+           *
+           * 2026-12-03 用户报「鼓楼原版有人声，播出来是纯音乐」——回看日志只有
+           * `trace load ep=57 idx=58 why=next`，既没有平台、也没有歌名/歌手/时长，
+           * 连「是不是同一首」都无从判断。跨平台兜底和本平台取链是两条路：
+           * 前者有 `scoreMatch` 把关（伴奏 -45、版本不符 -70），后者**平台给什么
+           * 就是什么**，唯一能核对的只有「时长对不对得上」。
+           *
+           * 所以这里把出链那条音频的原始信息原样记下来：
+           *   · `got=` / `by=` 只在**和队列里的元数据不一致**时出现——这是最可疑的形状；
+           *   · `dur` 和曲目时长差得多，说明是另一条录音（翻唱/现场/剪辑）；
+           *   · `host` 用来分是不是某个音源脚本自己给的直链。
+           */
+          void bridge.trace(
+            `pick idx=${index} "${track.title ?? ''}" <- ${r.platformName}/${r.sourceName}`
+            + ` q=${r.quality} dur=${Math.round(r.duration || 0)}`
+            + ` want=${Math.round(track.duration || 0)} sw=${r.switched ? 1 : 0}`
+            + ` uv=${r.unverified ? 1 : 0}`
+            + (r.matchedName && r.matchedName !== track.title ? ` got="${r.matchedName}"` : '')
+            + (r.matchedSinger && r.matchedSinger !== track.artist ? ` by="${r.matchedSinger}"` : '')
+            + ` host=${(/^https?:\/\/([^/]+)/.exec(r.url) || [])[1] ?? '?'}`,
           )
           /*
            * 「已自动处理」的非阻断提示。
@@ -2848,6 +2882,23 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    * rememberCover 1.5s 后落盘），落盘完成版本号 +1，靠它在依赖里触发重推。
    */
   const cacheVer = mediaCacheVersion()
+  /**
+   * 上一次推给系统卡的是哪一首。
+   *
+   * 切歌那一拍，`snapshot.position` / `snapshot.duration` **还是上一首的**——原生
+   * 新曲的状态要等下一拍才对账回来。拿它们去推卡，卡上就成了三首歌的缝合：
+   * 标题是新歌、时长和进度是旧歌。2026-12-03 的日志里抓到了实锤：
+   *
+   *   `smtc: apply "南方姑娘" playing=false pos=1.9/252.0`
+   *
+   * 南方姑娘 332 秒，252 是上一首「New Boy」的时长，1.9 是再往前那首停下的秒数。
+   * 锁屏/灵动岛上看到的「歌名换了、进度乱跳」（用户说的「进度条的进度没变」
+   * 「歌曲错乱」）有一部分就是这条推上去的。
+   *
+   * 判据只用「是不是同一首」：换歌第一拍位置归零、时长用队列里的元数据；
+   * 同一首之内照旧信 `snapshot`（那是原生的真值，切歌后一拍就对上了）。
+   */
+  const metaIdRef = useRef('')
 
   useEffect(() => {
     if (!bridge.isTauri && !isAndroid) return
@@ -2871,6 +2922,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       }
       return
     }
+    const sameTrack = metaIdRef.current === t.id
+    metaIdRef.current = t.id
     void bridge.invoke('smtc_update', {
       title: t.title ?? '',
       artist: t.artist ?? '',
@@ -2883,9 +2936,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
        *
        * 只在切歌 / 暂停 / 恢复时推一次——系统拿「已播秒数 + 播放速率」自己走秒。
        * 每秒推一次不但没必要，还会让后台被节流的 App 把卡片卡在某一秒不动。
+       *
+       * 但「只推一次」也有代价：推的那一帧必须是**这一首**的值（见上面 metaIdRef）。
        */
-      position: snapshot.position,
-      duration: snapshot.duration,
+      position: sameTrack ? snapshot.position : 0,
+      duration: sameTrack && snapshot.duration > 0 ? snapshot.duration : (t.duration || 0),
     }).catch(() => { /* 系统媒体会话不可用不影响播放 */ })
     /*
      * 留痕：通知栏「切了歌但信息不跟」时，最需要分清的是

@@ -1090,6 +1090,18 @@ pub struct Shared {
     /// 每次「开始加载某一首」递增。后台取链线程回来时拿它对表，
     /// 期间用户已经点了别的歌就丢弃这次结果（不许迟到的那首把新歌顶掉）。
     pub load_gen: AtomicU64,
+    /// 前端递来的「用户意图代号」（`bridge.playUrl(..., epoch)`）里**最大的那个**。
+    ///
+    /// 连点「下一首」时前端会连着下发好几条 `play_url`，而每条都要在音频线程里
+    /// 建一次 HTTP 流（等首包，几百毫秒到几秒）。排在后面的命令要等前面的
+    /// `attach` 全部跑完才轮到自己——2026-12-03 21:00 的日志正是这个样子：
+    /// 13 秒里点了 9 次下一首，队列下标已经到第 9 首，原生却还停在第一首
+    /// 的 1.942 秒，一直没声音（用户说的「切了但不播」）。
+    ///
+    /// 有了这个值，被后来者顶掉的 `Play` 一进循环就自己作废，不再白等一次建流。
+    /// 前端早就在传 `epoch`（`bridge.playUrl` 的注释写着「原生拿它丢弃迟到的加载」），
+    /// 只是这边一直没接。
+    pub latest_epoch: AtomicU64,
     /// 原生现场取链接上的下标（一次性，前端对齐队列用；-1 = 没有）
     pub relayed: AtomicI64,
     /// 音频线程手里有没有播放器（`sink`）。
@@ -1161,6 +1173,7 @@ impl Default for Shared {
             host: OnceLock::new(),
             chain: Mutex::new(crate::srchost::ChainPayload::default()),
             load_gen: AtomicU64::new(0),
+            latest_epoch: AtomicU64::new(0),
             relayed: AtomicI64::new(-1),
             has_sink: AtomicBool::new(false),
             relay_retrying: AtomicBool::new(false),
@@ -1181,6 +1194,9 @@ enum Cmd {
         start_at: f64,
         /// 加载后是否立刻播放；false 时停在 start_at，等用户点播放
         autoplay: bool,
+        /// 前端这一轮的意图代号（0 = 没有代号，照旧执行）。
+        /// 比 `Shared::latest_epoch` 小 = 已经被后来的点击顶掉，直接跳过。
+        epoch: u64,
     },
     Pause,
     Resume,
@@ -1268,7 +1284,24 @@ impl Player {
 
             loop {
                 match rx.recv_timeout(Duration::from_millis(200)) {
-                    Ok(Cmd::Play { src, index, duration_hint, start_at, autoplay }) => {
+                    Ok(Cmd::Play { src, index, duration_hint, start_at, autoplay, epoch }) => {
+                        /*
+                         * 被后来的点击顶掉了：这一条只剩「再建一次 HTTP 流」的代价，
+                         * 建完立刻又会被换掉，中间那几秒还没有声音。
+                         *
+                         * 判据要严：只有**带代号**（epoch > 0）且**比最新代号小**才作废。
+                         * epoch = 0 是内部路径（原生自己接下一首、恢复进度）发出来的，
+                         * 没有代号可比，一律照旧执行。
+                         */
+                        if epoch > 0 {
+                            let latest = sh.latest_epoch.load(Ordering::SeqCst);
+                            if epoch < latest {
+                                log_line(&format!(
+                                    "play skipped idx={index} ep={epoch} < latest={latest}"
+                                ));
+                                continue;
+                            }
+                        }
                         // 这一代作废所有在飞的「后台取链」结果（见 relay_next 的 gen 校验）
                         sh.load_gen.fetch_add(1, Ordering::SeqCst);
                         /* 新的加载：上一次「用户按暂停」的记号不再代表当前意图 */
@@ -1900,6 +1933,8 @@ impl Player {
                                             duration_hint: dur_s,
                                             start_at: wall,
                                             autoplay: true,
+                                            /* 内部自救：没有用户代号，不能被「最新代号」挡掉 */
+                                            epoch: 0,
                                         });
                                     }
                                 }
@@ -1997,6 +2032,8 @@ impl Player {
                                     duration_hint: n.duration,
                                     start_at: 0.0,
                                     autoplay: true,
+                                    /* 曲终自动接下一首：内部动作，不带代号 */
+                                    epoch: 0,
                                 });
                                 continue;
                             }
@@ -2062,7 +2099,7 @@ impl Player {
     }
 
     pub fn play(&self, path: &str, index: usize, duration_hint: f64) -> Result<(), String> {
-        self.play_from(path, index, duration_hint, 0.0, true)
+        self.play_from(path, index, duration_hint, 0.0, true, 0)
     }
 
     /// 从指定位置加载；autoplay=false 时停在 start_at（恢复上次播放状态用）
@@ -2073,8 +2110,9 @@ impl Player {
         duration_hint: f64,
         start_at: f64,
         autoplay: bool,
+        epoch: u64,
     ) -> Result<(), String> {
-        self.send_play(TrackSrc::File(path.to_string()), index, duration_hint, start_at, autoplay)
+        self.send_play(TrackSrc::File(path.to_string()), index, duration_hint, start_at, autoplay, epoch)
     }
 
     /// 在线曲目：直链流式播放（HTTP Range，可拖进度）
@@ -2085,8 +2123,9 @@ impl Player {
         duration_hint: f64,
         start_at: f64,
         autoplay: bool,
+        epoch: u64,
     ) -> Result<(), String> {
-        self.send_play(TrackSrc::Url(url.to_string()), index, duration_hint, start_at, autoplay)
+        self.send_play(TrackSrc::Url(url.to_string()), index, duration_hint, start_at, autoplay, epoch)
     }
 
     fn send_play(
@@ -2096,6 +2135,7 @@ impl Player {
         duration_hint: f64,
         start_at: f64,
         autoplay: bool,
+        epoch: u64,
     ) -> Result<(), String> {
         /*
          * 任何**用户发起**的播放都清掉「原生自动接上一首」的标记。
@@ -2106,8 +2146,15 @@ impl Player {
          */
         self.shared.auto.store(-1, Ordering::SeqCst);
         self.shared.relayed.store(-1, Ordering::SeqCst);
+        /*
+         * 发出去之前就把「最新代号」抬起来：音频线程可能正卡在上一条的建流里，
+         * 等它抬头看这一条时，这里已经是最新值——它就能立刻作废。
+         */
+        if epoch > 0 {
+            self.shared.latest_epoch.fetch_max(epoch, Ordering::SeqCst);
+        }
         self.tx
-            .send(Cmd::Play { src, index, duration_hint, start_at, autoplay })
+            .send(Cmd::Play { src, index, duration_hint, start_at, autoplay, epoch })
             .map_err(|e| e.to_string())
     }
 
@@ -2565,6 +2612,8 @@ fn relay_from(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize) -> bool {
             duration_hint: item.duration,
             start_at: 0.0,
             autoplay: true,
+            /* 后台 relay 自己接上一首：内部动作，不带代号 */
+            epoch: 0,
         });
         return true;
     }
@@ -2652,6 +2701,8 @@ fn relay_from(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize) -> bool {
                             duration_hint: dur,
                             start_at: 0.0,
                             autoplay: true,
+                            /* 后台 relay 现场取链接上：内部动作，不带代号 */
+                            epoch: 0,
                         });
                     }
                     Ok(p) => {

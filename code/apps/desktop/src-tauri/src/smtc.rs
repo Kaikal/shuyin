@@ -557,6 +557,16 @@ mod apple {
                     return Err(format!("setActive 失败{}", ns_err(err2)));
                 }
             }
+            /*
+             * 会话一激活就把「当前输出口」记成基准。
+             *
+             * `observe_route_changes` 里那次 `snapshot_out()` 跑在 init 更早的位置，
+             * 那时会话还没 active，`currentRoute` 经常返回空 —— 基准于是留空，
+             * 用户一点播放、系统补发 reason=2 时没有对照物，被当成「拔了耳机」
+             * （2026-12-03 21:00：起播 0.2 秒就暂停）。这一步补上基准，
+             * 下一次真拔耳机 / 蓝牙断开才判得准。
+             */
+            snapshot_out();
         }
         Ok(())
     }
@@ -850,12 +860,33 @@ mod apple {
                              */
                             let now_out = current_out();
                             let prev_out = LAST_OUT.lock().ok().and_then(|g| g.clone());
-                            if now_out.is_some() && now_out == prev_out {
+                            /*
+                             * 两种都不是「真的拔了」：
+                             *   · 输出口没变 —— 建会话的回声（见上面 2026-12-03 11:00 那次）；
+                             *   · **上一次没记上** —— init 时路由还没定，基准是空的。
+                             *
+                             * 后者是 2026-12-03 21:00 那一场：冷启动后第 9 秒，
+                             * `snapshot_out()` 拿到的是 None（会话刚激活、输出口未定），
+                             * 用户一点播放，系统随即补发一条 reason=2，`now_out` 这时是
+                             * `Speaker#…`、`prev_out` 是 None，两者不相等 → 被当成「拔了耳机」，
+                             * 刚起播 0.2 秒的歌当场暂停，用户还得再点一次（点完还走重建流）。
+                             *
+                             * 没有对照物就没有证据。宁可让旧声音多响一秒，也不无端掐断。
+                             */
+                            let same_out = match (&now_out, &prev_out) {
+                                (Some(a), Some(b)) => a == b,
+                                _ => prev_out.is_none(),
+                            };
+                            if now_out.is_some() && same_out {
                                 log_route(
                                     &app2,
                                     &format!(
-                                        "route lost ignored (same output {})",
-                                        now_out.as_deref().unwrap_or("")
+                                        "route lost ignored ({})",
+                                        if prev_out.is_none() {
+                                            "no baseline yet".to_string()
+                                        } else {
+                                            format!("same output {}", now_out.as_deref().unwrap_or(""))
+                                        }
                                     ),
                                 );
                             } else if was_playing(&app2) {

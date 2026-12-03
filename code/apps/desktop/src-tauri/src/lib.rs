@@ -11,7 +11,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.1.batch5";
+pub const BUILD_TAG: &str = "1.0.1.batch6";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -571,6 +571,7 @@ fn play_file(
     index: i64,
     start_at: Option<f64>,
     autoplay: Option<bool>,
+    epoch: Option<u64>,
 ) -> Result<(), String> {
     let hint = db.duration_of(&path).unwrap_or(0.0);
     player.play_from(
@@ -579,6 +580,7 @@ fn play_file(
         hint,
         start_at.unwrap_or(0.0),
         autoplay.unwrap_or(true),
+        epoch.unwrap_or(0),
     )
 }
 
@@ -591,6 +593,7 @@ fn play_url(
     duration_hint: Option<f64>,
     start_at: Option<f64>,
     autoplay: Option<bool>,
+    epoch: Option<u64>,
 ) -> Result<(), String> {
     player.play_url(
         &url,
@@ -598,6 +601,7 @@ fn play_url(
         duration_hint.unwrap_or(0.0),
         start_at.unwrap_or(0.0),
         autoplay.unwrap_or(true),
+        epoch.unwrap_or(0),
     )
 }
 
