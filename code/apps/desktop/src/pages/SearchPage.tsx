@@ -22,6 +22,7 @@ import type {
 import { ALL_PLATFORMS } from '@shuyin/lx-provider'
 import { usePlayer } from '../lib/PlayerProvider'
 import { apiFor, onlineId, platformName, toLocalTrack } from '../lib/online'
+import { alternateCover } from '../lib/coverUrl'
 import { useHotWords } from '../lib/hotSearch'
 import { useSearchSuggest } from '../lib/searchSuggest'
 import { KEYS, settings } from '../lib/settings'
@@ -31,6 +32,8 @@ import { consumeLongPress, longPressProps } from '../lib/longPress'
 import { usePlaylists } from '../lib/localPlaylists'
 import { favRecOf, useFavs } from '../lib/favTracks'
 import { rememberCover } from '../lib/mediaCache'
+import { resyncScroll } from '../lib/scrollFix'
+import { bridge } from '../lib/bridge'
 import { IconHeart, IconHeartFilled, IconMore, IconMusicNote, IconNext, IconSearch, IconStar, IconUser } from '../components/icons'
 import { OnlineSongMenu } from '../components/OnlineSongMenu'
 
@@ -109,6 +112,15 @@ export function SearchPage({ onOpenPlaylist }: Props) {
   const [busy, setBusy] = useState<PlatformSource[]>([])
   /** 每轮搜索一个序号，只有最新一轮的结果能写进 UI */
   const reqId = useRef(0)
+  /**
+   * 当前这块内容区的滚动容器（单曲列表 / 歌单栅格 / 热搜空态，三选一渲染）。
+   *
+   * 结果整批换掉之后要调一次 `resyncScroll`：iOS / macOS 的 WebKit 会缓存
+   * 滚动容器的「可滚动区域」，内容整体替换后缓存不更新，往某个方向就拉不动
+   * （用户 2026-12-03 报的「搜索页又不能往上滑动」）。详见 `lib/scrollFix.ts`。
+   */
+  const scroller = useRef<HTMLDivElement | null>(null)
+  const takeScroller = useCallback((node: HTMLDivElement | null) => { scroller.current = node }, [])
 
   /* 历史 + 平台偏好 */
   useEffect(() => {
@@ -225,6 +237,34 @@ export function SearchPage({ onOpenPlaylist }: Props) {
     })
     // nonce：同一个词再点一次「搜索」也要真发一轮（见上面 nonce 的注释）
   }, [keyword, platforms, tab, pushHistory, nonce])
+
+  /*
+   * 结果整批换掉之后，重同步一次滚动容器的「可滚动区域」。
+   *
+   * 必须在 loading 落下来之后跑：那才是内容高度最终确定的时刻。
+   * 换 tab（单曲 ↔ 歌单）同样要跑，两个容器的 DOM 是换了一棵的。
+   */
+  useEffect(() => {
+    if (loading) return
+    resyncScroll(scroller.current)
+  }, [songs, playlists, loading, keyword, tab])
+
+  /*
+   * 埋点：这一批结果里有多少首**根本没有封面 URL**。
+   *
+   * 和 `<img onError>` 那条配合使用，把「没封面」的两种成因分开：
+   *   · 这里有输出 → 平台接口没给 albummid / cover 字段（解析问题）；
+   *   · 这里没输出 + 有 `sr cover fail` → 地址对、图拿不下来（域名/网络）。
+   * 用户 2026-12-03 报「QQ 音乐搜出来的列表都没有封面图片」，就靠这两条定性。
+   */
+  useEffect(() => {
+    if (!songs.length) return
+    const noImg = songs.filter(r => !r.song.img)
+    if (!noImg.length) return
+    void bridge.trace(
+      `sr no-cover ${noImg.length}/${songs.length} eg=${noImg[0].platform}:"${noImg[0].song.name}"`,
+    )
+  }, [songs])
 
   const submit = useCallback((kw?: string) => {
     const v = (kw ?? input).trim()
@@ -418,7 +458,7 @@ export function SearchPage({ onOpenPlaylist }: Props) {
       </div>
 
       {!keyword && (history.length > 0 || hot.groups.length > 0 || hot.loading) && (
-        <div className="sr-empty">
+        <div className="sr-empty" ref={takeScroller}>
           {history.length > 0 && (
             <div className="sr-history">
               <span className="sr-history-label">最近搜索</span>
@@ -502,7 +542,7 @@ export function SearchPage({ onOpenPlaylist }: Props) {
       )}
 
       {tab === 'song' && songs.length > 0 && (
-        <div className="sr-list">
+        <div className="sr-list" ref={takeScroller}>
           {grouped.map(plat => {
             const rows = songs.filter(r => r.platform === plat)
             return (
@@ -528,7 +568,43 @@ export function SearchPage({ onOpenPlaylist }: Props) {
                         setMenu({ x: e.clientX, y: e.clientY, song: row.song })
                       }}
                     >
-                      <div className="sr-cover" style={row.song.img ? { backgroundImage: `url(${row.song.img})` } : undefined} />
+                      <div className="sr-cover">
+                        {/*
+                         * 用 `<img>` 而不是 background-image：背景图加载失败是
+                         * **静默**的，用户只看到一块空底色，没法判断是「没封面」
+                         * 还是「这张图没拿下来」。`<img>` 能挂 onError——QQ 的
+                         * 图床有 `y.gtimg.cn` / `y.qq.com` 两个域名，一个失败就
+                         * 换另一个再试，两个都不行才藏起来（2026-12-03 用户报
+                         * 「QQ 音乐搜出来的列表都没有封面图片」）。
+                         */}
+                        {row.song.img && (
+                          <img
+                            src={row.song.img}
+                            alt=""
+                            loading="lazy"
+                            decoding="async"
+                            onError={e => {
+                              const el = e.currentTarget
+                              /*
+                               * 埋点：封面加载失败记一行真实 src。用户报「QQ 的
+                               * 列表全没封面」时，这一行能直接分辨是「域名在这台
+                               * 设备上不可达」还是「数据里压根没 URL」——后者
+                               * 根本不会触发 onError（见下面 no-cover 那条）。
+                               */
+                              if (!el.dataset.alt) void bridge.trace(`sr cover fail ${el.src}`)
+                              if (el.dataset.alt) {
+                                void bridge.trace(`sr cover giveup ${el.src}`)
+                                el.style.visibility = 'hidden'
+                                return
+                              }
+                              const next = alternateCover(el.src)
+                              if (next === el.src) { el.style.visibility = 'hidden'; return }
+                              el.dataset.alt = '1'
+                              el.src = next
+                            }}
+                          />
+                        )}
+                      </div>
                       <div className="sr-main">
                         <div className="sr-title">
                           {row.song.name}
@@ -602,7 +678,7 @@ export function SearchPage({ onOpenPlaylist }: Props) {
       )}
 
       {tab === 'playlist' && playlists.length > 0 && (
-        <div className="sr-grid">
+        <div className="sr-grid" ref={takeScroller}>
           {playlists.map(item => {
             const canOpen = item.detailSupported !== false
             const faved = bookmarks.isFav(item.source, item.id)

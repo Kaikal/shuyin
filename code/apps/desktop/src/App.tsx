@@ -34,6 +34,7 @@ import { useSpectrumPos } from './lib/spectrumPos'
 import { useTheme } from './lib/ThemeProvider'
 import { bridge, isAndroid, type IncomingFile } from './lib/bridge'
 import { isIOS, useShell } from './lib/shellMode'
+import { installScrollRepair } from './lib/scrollFix'
 import { statPing } from './lib/stats'
 import { enforceCacheQuota } from './lib/audioCache'
 import { onNative, setBackHandler } from './lib/native/android'
@@ -544,6 +545,22 @@ export function App() {
       document.removeEventListener('touchmove', tm, true)
       clear()
     }
+  }, [])
+
+  /*
+   * 滚动容器「滑了没反应」的兜底（见 lib/scrollFix.ts）。
+   *
+   * 用户 2026-12-03：我的 / 歌单广场 / 同步过来的歌单 / 搜索，全都有「一个方向
+   * 滑不动」。这类失灵在 WebKit 里没有稳定触发条件（可滚动区域缓存失同步），
+   * 静态改 CSS 只能赌，所以再装一层**以结果为准**的补丁：手势走完容器一点没动、
+   * 而按方向算又没到头，就修一次可滚动区域并按位移自己滚过去。
+   *
+   * 原生正常滚动的路径完全不受影响（scrollTop 变了就直接放行，惯性还在系统那边）。
+   * 桌面没有触摸，不装。
+   */
+  useEffect(() => {
+    if (!isIOS && !isAndroid && !window.matchMedia?.('(pointer: coarse)')?.matches) return
+    installScrollRepair(line => { void bridge.trace(line) })
   }, [])
 
   /* ---------- 检查更新 ----------

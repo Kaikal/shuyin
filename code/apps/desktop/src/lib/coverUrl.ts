@@ -30,7 +30,11 @@ const BIG = 800
  *   · 酷我   路径里没有尺寸参数，原样返回
  */
 function sized(url: string, px: number): string {
-  if (/y\.qq\.com\/music\/photo_new\//.test(url)) {
+  /*
+   * QQ 图床有两个域名：图片 CDN `y.gtimg.cn` 与网页域 `y.qq.com`，
+   * 两者路径一模一样。`sized()` 两个都要认，否则换了域名的封面就升不到 800。
+   */
+  if (/y\.(?:gtimg\.cn|qq\.com)\/music\/photo_new\//.test(url)) {
     // 只能落在这三档上，别写 px 本身
     const qq = px > SMALL ? BIG : SMALL
     return url.replace(/T002R\d+x\d+M000/, `T002R${qq}x${qq}M000`)
@@ -41,6 +45,26 @@ function sized(url: string, px: number): string {
   if (/imge\.kugou\.com\/stdmusic\/\d+\//.test(url)) {
     return url.replace(/(stdmusic\/)\d+(\/)/, `$1${px}$2`)
   }
+  return url
+}
+
+/**
+ * 同一张封面换到另一个域名（目前只有 QQ 用得上）。
+ *
+ * QQ 图床有两个域名，路径完全一样：
+ *   · `y.gtimg.cn` —— 图片 CDN，官方客户端走这个（默认）；
+ *   · `y.qq.com`   —— 网页域名，同一个文件。
+ *
+ * 用户 2026-12-03 报「QQ 音乐搜出来的列表都没有封面图片」，本机实测两个域名
+ * 都 200 / image/jpeg，说明不是地址拼错，而是**某台设备上某条域名拿不到图**
+ * （代理、DNS、CDN 节点差异都可能）。所以列表里的 `<img>` 挂 `onError`
+ * 换另一个域名再试一次，比「一个域名死磕」多一次机会。
+ *
+ * 认不出来的 URL 原样返回，调用方据此判断「没有可换的了」。
+ */
+export function alternateCover(url: string): string {
+  if (/\/\/y\.gtimg\.cn\/music\/photo_new\//.test(url)) return url.replace('//y.gtimg.cn/', '//y.qq.com/')
+  if (/\/\/y\.qq\.com\/music\/photo_new\//.test(url)) return url.replace('//y.qq.com/', '//y.gtimg.cn/')
   return url
 }
 

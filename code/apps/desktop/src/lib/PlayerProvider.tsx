@@ -58,6 +58,37 @@ function queueFingerprint(q: QueueState): string {
 }
 
 /**
+ * 「原生停在曲末、但下标比界面靠后」时，认出这一帧说的是**哪一首放完了**。
+ *
+ * 后台 WebView 被系统冻住期间，原生一路 auto / relay 自己往下接，前端完全没跟上。
+ * 醒来那一刻原生往往正停在某首的曲末（relay 现场取链、`playing=false`、进度=时长），
+ * 帧里的 `index` 就是刚放完那首，而界面还停在几首之前。这种帧不能当「过期残值」丢掉：
+ * 一丢，`ended` 分支会因为「下标对不上」装死，`silent-end` 又拿**界面那个旧下标**
+ * 去算下一首，于是一口气往回跳好几首（2026-12-03 app(4).log：原生停在 23「满分」
+ * 曲末，界面还在 18「公子向北走」，silent-end 把队列从 18 推到 19「别人」）。
+ *
+ * 但还有另一种长得一样的帧必须继续丢：原生 relay 已经把 `index` 推到**新歌**、
+ * 位置却还是上一首的尾巴（2026-12-02「牡丹亭一秒没播」）。这时候按 at 往下接
+ * 就会再跳一首。区分靠 `duration`——它是这段音频的真身：和 `queue[at]` 的元数据
+ * 对得上，说明这帧说的就是 at 自己；对不上，那就是上一首的尾巴，别碰。
+ */
+function tailCatchUpIndex(
+  q: QueueState,
+  p: { index?: unknown; playing?: unknown; position?: unknown; duration?: unknown },
+): number | null {
+  const at = typeof p.index === 'number' ? p.index : -1
+  if (at <= q.index || at >= q.queue.length) return null
+  if (p.playing === true) return null
+  const dur = typeof p.duration === 'number' ? p.duration : 0
+  const pos = typeof p.position === 'number' ? p.position : 0
+  if (!(dur > 0) || pos < dur - 3) return null
+  const t = q.queue[at]
+  if (!t || !(t.duration > 0)) return null
+  if (Math.abs(t.duration - dur) > 5) return null
+  return at
+}
+
+/**
  * 定时关闭的状态（安卓原生是唯一真相，见 apps/android/.../SleepTimer.kt）。
  *
  * `remain` 是**剩余秒数**，不是时间戳：原生每秒对一次墙钟，前端拿到的就是
@@ -1707,7 +1738,21 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
            */
           const at = p.index
           const cur = queueRef.current.index
-          if (typeof at === 'number' && at >= 0 && at !== cur) {
+          /*
+           * 原生比界面靠后一大截（后台自己接歌走远了）：这一帧的 `ended` 就是
+           * 它刚放完的那首，先把队列追上去，再照常接下一首。
+           * 追不上就会出现「打开 App 往回跳几首」——见 `tailCatchUpIndex` 的注释。
+           */
+          const up = typeof at === 'number' && at !== cur ? tailCatchUpIndex(queueRef.current, p) : null
+          if (up != null) {
+            const t0 = queueRef.current.queue[up]
+            void bridge.trace(`ended 追平 at=${up} cur=${cur} 「${t0?.title ?? ''}」`)
+            lastPlayedIndex.current = up
+            loadedRef.current = t0 ? trackKey(t0) : loadedRef.current
+            queueRef.current = { ...queueRef.current, index: up }
+            setQueueState(s => (s.index === up ? s : { ...s, index: up }))
+          }
+          if (typeof at === 'number' && at >= 0 && up == null && at !== cur) {
             void bridge.trace(`ended ignored at=${at} cur=${cur}`)
           } else {
             /*
@@ -1926,9 +1971,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           } else if (Date.now() - s.at > 4000) {
             silentEnd.current = { key: '', at: 0, seen: false }
             const q = queueRef.current
-            const nx = advance(q)
+            /*
+             * 界面下标可能是冻结期间的旧账：原生在曲末报的那一首比界面靠后时，
+             * 「下一首」要从原生那首往后数，否则就是一口气往回跳。
+             */
+            const up = tailCatchUpIndex(q, st)
+            const base = up != null && up > q.index ? { ...q, index: up } : q
+            const nx = advance(base)
             void bridge.trace(
-              `silent-end idx=${q.index} pos=${st.position.toFixed(1)}/${st.duration.toFixed(1)} -> ${nx ? nx.index : 'none'}`,
+              `silent-end idx=${base.index} pos=${st.position.toFixed(1)}/${st.duration.toFixed(1)} -> ${nx ? nx.index : 'none'}`,
             )
             if (!nx) {
               /* 队列空了：交给通用出口，它会按「只有一首」的语义提示，不会死转 */

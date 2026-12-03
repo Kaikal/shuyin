@@ -2363,43 +2363,45 @@ pub fn log(line: &str) {
 
 /// 曲终从预告表里取下一首（**表还算数时才取**）。
 ///
-/// 表是「从递表那一刻的下标往后」算的，而它是 FIFO：原生曲终只认队头。
-/// `pf_base` 对不上「正在放的下标」有两种可能，处理完全不同：
+/// 表是按「递表那一刻的下标往后」排的，而它是 FIFO：原生曲终只认队头。
+/// `pf_base` 对不上「正在放的下标」只有一种正确处理：**摘掉所有 ≤ cur 的
+/// 过期项，队头必须是严格靠后的那一首**。
 ///
-/// - **起点落后于进度**（2026-11-30 实锤：`cur=16 base=15 表=[16,17,18]`——JS
-///   刚睡醒、下标还没对齐就把表补上了）：表里明明有 `cur+1`，整表作废就是
-///   白扔三条直链，曲终只好走 relay 现场取链，一撞上 iOS 挂起就是「放完停摆」。
-///   这种情况应该**摘掉过期队头接着用**。
-/// - **用户连点「下一首」跳过了整张表**（2026-11-24「自动切到前面的歌」）：
-///   表里连 `cur+1` 都没有，才整表作废交给 relay。
+/// 以前这里判的是「表里有没有 `cur+1`」，没有再看「队头是不是 `cur`」——
+/// 后者被当成「下一首」直接吃，就是**「一首放完又重放了一次」的根因**
+/// （2026-12-03 app.log：窗口 `[3,4,5,6]` 吃到只剩 `[6]`，`cur` 走到 6、
+/// `base` 还停在 5，队头 == cur 被当下一首，一拍两散连放两遍）。
+/// 表里剩下的是「已经播过的那一首」，不是下一首。
 ///
-/// 单曲循环是特例：表里每一项都是 `cur` 自己，队头==cur 时照原语义吃队头。
+/// 清完空了（表用尽 / 只剩当前曲）就返回 `None`，交给 relay 现场取链——
+/// 那才是「下一首」该来的地方。
+///
+/// 单曲循环不受影响：那时前端递的表每一项都是 `cur`、`pf_base == cur`，
+/// 不进这段清理，队头照原语义吃。
 fn take_next_prefetch(sh: &Shared) -> Option<PrefetchItem> {
     let cur = sh.index.load(Ordering::SeqCst);
     let base = sh.pf_base.load(Ordering::SeqCst);
     let mut q = sh.prefetch.lock().ok()?;
     if base != cur {
-        let has_next = q.iter().any(|p| p.index == cur + 1);
-        let front_is_cur = q.front().map(|p| p.index) == Some(cur);
-        if !has_next && !front_is_cur {
-            let dropped = q.len();
-            q.clear();
-            if dropped > 0 {
-                log_line(&format!("pf stale cur={cur} base={base} drop={dropped} -> relay"));
-            }
-            return None;
-        }
-        if has_next {
-            let before = q.len();
-            q.retain(|p| p.index > cur);
-            let removed = before - q.len();
-            if removed > 0 {
-                log_line(&format!(
-                    "pf skip cur={cur} base={base} removed={removed} keep={}",
-                    q.len()
-                ));
-            }
+        /*
+         * 注意这里一定要按「> cur」清，而不是「有没有 cur+1」：
+         * 中间几首取链失败时表里可能直接从 cur 跳到 cur+3，那也是能接的。
+         */
+        let before = q.len();
+        q.retain(|p| p.index > cur);
+        let removed = before - q.len();
+        if removed > 0 {
+            log_line(&format!(
+                "pf skip cur={cur} base={base} removed={removed} keep={}",
+                q.len()
+            ));
             sh.pf_base.store(cur, Ordering::SeqCst);
+        }
+        if q.is_empty() {
+            log_line(&format!(
+                "pf stale cur={cur} base={base} drop={removed} -> relay"
+            ));
+            return None;
         }
     }
     let item = q.pop_front();
@@ -3199,7 +3201,22 @@ mod tests {
         assert_eq!(sh.prefetch.lock().unwrap().len(), 0);
     }
 
-    /// **起点落后但表还有效**（2026-11-30 app.log 实锤：`cur=16 base=15
+    /// **表里只剩「已经播过的那一首」时，不许把它当下一首重播。**
+    ///
+    /// 2026-12-03 app.log 的形状：窗口 `[3,4,5,6]` 边播边吃，吃到只剩 `[6]`，
+    /// 而 `cur` 刚好走到 6、`base` 停在 5——旧逻辑看见队头 == cur 就当成
+    /// 「下一首」，一拍两散放完又重放了一遍。正确行为是判表已用尽，交给 relay。
+    #[test]
+    fn prefetch_exhausted_does_not_replay_current() {
+        let sh = Shared::default();
+        sh.index.store(6, Ordering::SeqCst);
+        seed(&sh, vec![pf(6)], 5);
+        assert!(take_next_prefetch(&sh).is_none());
+        /* 过期项要清掉，别留着下一轮又撞一次 */
+        assert_eq!(sh.prefetch.lock().unwrap().len(), 0);
+    }
+
+    /// 起点落后但表还有效（2026-11-30 app.log 实锤：`cur=16 base=15
     /// 表=[16,17,18]`——JS 刚睡醒补的表，下标还没对齐）。旧逻辑整表作废，
     /// 三条直链白扔、曲终去撞 relay；新逻辑摘掉过期队头接着吃 17。
     #[test]

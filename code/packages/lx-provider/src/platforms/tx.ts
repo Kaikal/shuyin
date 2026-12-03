@@ -37,14 +37,20 @@ const SEARCH_CP = 'https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp'
 
 const https = (u?: string) => (u ? String(u).replace(/^http:\/\//, 'https://') : undefined)
 
-/** 用 album.mid 拼封面，300×300 */
+/** 用 album.mid 拼封面，500×500 */
 /**
  * 封面：QQ 的图床把尺寸写在路径里，**只有 300 / 500 / 800 三档**
  * （600 会 404，1000 也 404，实测）。这里取 500 当基线——列表小图够清楚，
  * 播放页那种大封面由 `coverUrlOf` 按需要升到 800，见 `lib/coverUrl.ts`。
+ *
+ * 域名用 **`y.gtimg.cn`（图片 CDN）而不是 `y.qq.com`**：两者内容一样，
+ * 但 `y.qq.com` 是网页域名，部分 WebView / 网络环境下拿这张图会失败
+ * （2026-12-03 用户报「QQ 音乐搜出来的列表都没有封面」）。列表渲染侧
+ * 还有一层「一个域名失败就换另一个」的兜底，见 `lib/coverUrl.ts` 的
+ * `alternateCover`。
  */
 const coverUrl = (albumMid?: string) =>
-  albumMid ? `https://y.qq.com/music/photo_new/T002R500x500M000${albumMid}.jpg` : undefined
+  albumMid ? `https://y.gtimg.cn/music/photo_new/T002R500x500M000${albumMid}.jpg` : undefined
 
 /**
  * 这首歌真实可用的档位。

@@ -144,7 +144,16 @@ html:not([data-shell='phone']) .page-slot[data-active='true'] > .page:not([hidde
   border-bottom: 1px solid var(--sy-line);
 }
 
-.vlist { flex: 1; overflow-y: auto; contain: strict; }
+/*
+ * 虚拟列表的滚动容器。
+ *
+ * **不要写 `contain`**（以前是 `contain: strict`）。滚动容器一旦成为布局/绘制
+ * 包含块，WebKit 给它的「可滚动区域」就可能和内容对不上——表现就是「只能往
+ * 一个方向滑」或「滑不到底」，和 `.plp-list` / `.q-list` 上撤掉 `contain` 是
+ * 同一个原因（见 mobile.css 里 iosfix2 那段）。虚拟列表本身只渲染可视区 ±8 行，
+ * 本来就不需要靠 contain 省重排。
+ */
+.vlist { flex: 1; overflow-y: auto; }
 
 .track-row {
   display: flex;

@@ -21,6 +21,7 @@ import { addFavs } from '../lib/favTracks'
 import { confirm } from '../lib/confirm'
 import { consumeLongPress, longPressProps } from '../lib/longPress'
 import { isCoarsePointer } from '../lib/shellMode'
+import { resyncScroll } from '../lib/scrollFix'
 import { bridge } from '../lib/bridge'
 import {
   IconCheck, IconClose, IconFolder, IconLyric, IconMore, IconMusicNote, IconNext, IconPlay, IconPlus,
@@ -134,6 +135,18 @@ export function LocalPlaylistPage({ id, onBack, onOpenDetail }: Props) {
   const selTracks = useMemo(() => tracks.filter(t => sel.has(t.id)), [tracks, sel])
   const allSel = tracks.length > 0 && selTracks.length === tracks.length
   const someSel = selTracks.length > 0 && !allSel
+  /** 有选中项时列表会隐藏封面列（布局大幅变化），滚动区域要重算一次 */
+  const selecting = sel.size > 0
+
+  /*
+   * 行数变了 / 进入选中态（封面列整列消失）之后，重同步一次滚动容器的
+   * 「可滚动区域」。iOS / macOS 的 WebKit 会缓存这个尺寸，不更新就会出现
+   * 「手指往下拉不动、位置不固定、全选后两个方向都滑不动」——用户
+   * 2026-11-30 报的就是这个。详见 `lib/scrollFix.ts`。
+   */
+  useEffect(() => {
+    resyncScroll(listRef.current)
+  }, [tracks, selecting])
 
   const clearSel = useCallback(() => { setSel(new Set()); anchor.current = -1 }, [])
 

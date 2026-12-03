@@ -395,7 +395,6 @@ html[data-shell='phone'] .segmented {
   flex-wrap: nowrap;
   overflow-x: auto;
   scrollbar-width: none;
-  -webkit-overflow-scrolling: touch;
 }
 html[data-shell='phone'] .segmented::-webkit-scrollbar { display: none; }
 html[data-shell='phone'] .segmented button { flex: none; }
@@ -411,7 +410,6 @@ html[data-shell='phone'] .sr-platforms {
   width: 100%;
   overflow-x: auto;
   scrollbar-width: none;
-  -webkit-overflow-scrolling: touch;
 }
 html[data-shell='phone'] .sr-platforms::-webkit-scrollbar { display: none; }
 html[data-shell='phone'] .sr-plat { flex: none; }
@@ -771,27 +769,38 @@ html[data-shell='phone'] .playbar {
  */
 
 /*
- * iOS 滚动修复候选（1.0.1.iosfix1，修好后再收窄）。
+ * iOS / 安卓滚动容器（1.0.1.iosfix2，2026-12-03）。
  *
- * 用户 iPhone（iOS 18.7）反馈：洛雪导入歌单（.plp-list，约 300 行）
- * 「手指往下拉不动（看前面的歌）、往上推正常、位置不固定；全选后两个方向
- * 都滑不动」。静态排查清掉了 JS 手势层与布局链，剩两个候选机制都在
- * WebKit 合成滚动这一侧：
- *   · 容器带 `contain: layout paint`：WebKit 对 paint 隔离的滚动容器有
- *     一类「滚动状态失同步」的已知问题——布局变化（全选把 300 行的封面
- *     列整列 display:none）之后死到反向拨一下才恢复，和反馈的形态吻合；
- *   · 滚动容器没显式声明 `-webkit-overflow-scrolling: touch`：老机制，
- *     iOS 13+ 理论上默认惯性，但部分 WKWebView 组合下缺它的容器走的是
- *     非合成滚动路径，方向相关的怪行为正是那条路径的症状。
- * 两条都是手机端覆盖、只放宽不收紧：paint 隔离在滚动容器上本来就和
- * overflow 裁切重复，丢掉的只是重绘隔离（桌面不动，避免无谓回归）。
+ * 用户连报两次同类症状：导入的歌单（`.plp-list`）「手指往下拉不动、位置不固定，
+ * 全选后两个方向都滑不动」；搜索列表（`.sr-list`）「不能往上滑动」。
+ *
+ * 上一轮（iosfix1）在容器上**加**了 `-webkit-overflow-scrolling: touch` 和
+ * `contain: layout`，没有解决问题——现在反过来**把它们全撤掉**：
+ *
+ *   · `-webkit-overflow-scrolling: touch` 在 iOS 13+ 已经废弃（系统默认就是
+ *     惯性合成滚动）。显式声明它会把容器钉在旧的 `UIScrollView` 路径上，
+ *     而旧路径对「内容异步变高」的容器有 scrollHeight 缓存失效的老毛病，
+ *     表现正是「只能往一个方向滑、反向拨一下才活」。
+ *   · `contain: layout`（以及桌面侧的 `contain: layout paint`）会让容器成为
+ *     布局包含块，WebKit 下滚动容器的可滚动区域与包含块尺寸会不同步，
+ *     内容高度变化后同样出现单向失效。行级 `contain` 已经够隔离了，
+ *     容器这一级不要。
+ *
+ * 留下的是 `touch-action: pan-y`——这是唯一需要的一句：明确告诉 WebView
+ * 这块区域只吃纵向手势，横向留给页面切页（pageSwipe），嵌套滚动时不会
+ * 互相抢。`.page` 那层的 `-webkit-overflow-scrolling` 也一并去掉（它本来
+ * 就是 `overflow: hidden`，加了只会多出一层空的合成滚动层）。
+ *
+ * 注意这里**故意不写** `-webkit-overflow-scrolling: auto`：旧 iOS 上 `auto`
+ * 是「关掉惯性」的意思，写了等于让老设备滚起来没有动量。属性整个不出现，
+ * 系统默认行为就是我们要的。
  */
 html[data-shell='phone'] .plp-list,
 html[data-shell='phone'] .q-list,
 html[data-shell='phone'] .sr-list,
 html[data-shell='phone'] .lib-table {
-  -webkit-overflow-scrolling: touch;
-  contain: layout;
+  contain: none;
+  touch-action: pan-y;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -844,11 +853,27 @@ html[data-shell='car'] body {
 }
 
 /* 内部滚动容器到边界就停，别把滚动链传出去 */
+/*
+ * **`.page` 上绝对不能写 `-webkit-overflow-scrolling: touch`。**
+ *
+ * 这是「好多页面滑不动」的总病根（2026-12-03 用户：我的 / 歌单广场 / 同步歌单 /
+ * 搜索 全中）。它自己是 `overflow: hidden`，一帧都不会滚，写这句等于让 WebKit
+ * 给**每一页的父层**都挂一个 UIScrollView（老式加速滚动）。而这个老机制的硬限制是
+ * **不能嵌套**：外层一旦用它，里层的滚动容器就**不再有自己的滚动视图**，纵向手势
+ * 全被外层接走——外层又根本滚不动，于是表现为「一个方向滑得动、另一个方向纹丝不动，
+ * 位置还飘」。
+ *
+ * 这个属性是 2026-11-30 为了修「导入歌单拉不动」加进来的（1.0.1.iosfix1），
+ * 加完那一版之后问题从「一个歌单」扩散到「所有长列表」——就是它传染的。
+ * iOS 13+ 默认就是合成惯性滚动，这一句除了添乱没有任何作用。
+ *
+ * 留下的 `overscroll-behavior: contain` 才是要的：列表滚到边界就停，不把
+ * 滚动链甩给父层（否则整页橡皮筋）。
+ */
 html[data-shell='phone'] .page,
 html[data-shell='tablet'] .page,
 html[data-shell='car'] .page {
   overscroll-behavior: contain;
-  -webkit-overflow-scrolling: touch;
 }
 
 /* ---------- ② 触摸目标尺寸 ---------- */

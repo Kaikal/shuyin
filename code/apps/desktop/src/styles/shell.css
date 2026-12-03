@@ -414,9 +414,15 @@ html[data-fs='true'] .rz-host { display: none; }
 
 .q-list {
   flex: 1;
+  /* 和 `.sr-list` 一样：flex 列里的滚动容器必须显式允许收缩到 0（WebKit 默认按内容算） */
+  min-height: 0;
   overflow-y: auto;
   padding: 0 8px 4px;
-  contain: layout paint;
+  /*
+   * 不加 `contain: layout paint`：滚动容器成为布局包含块后，WebKit 会出现
+   * 「内容变高、可滚动区域不同步」的单向滚动失效（详见 home.css `.plp-list`
+   * 与 mobile.css 收尾那段说明）。
+   */
   overscroll-behavior: contain;
 }
 
