@@ -25,7 +25,7 @@ import {
   qualityDropMatters, resolvePlayUrl, setPreferredQuality, songOf, sourceManager, trackOfId,
   usableQualities,
 } from './online'
-import { cachedAudio, cachedAudioQuality, dropCachedAudio, hasCachedAudio, noteNetworkWeak, warmCache } from './audioCache'
+import { cachedAudio, cachedAudioQuality, cachedAudioSource, dropCachedAudio, hasCachedAudio, noteNetworkWeak, warmCache } from './audioCache'
 import { cachedCoverPath, cachedLyric, rememberCover, rememberLyric, mediaCacheVersion } from './mediaCache'
 import { isIOS } from './shellMode'
 import { installIdleTracking, userActive, waitIdle } from './idle'
@@ -927,7 +927,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
          */
         void bridge.trace(
           `cache hit idx=${index} "${track.title ?? ''}"`
-          + ` want=${Math.round(track.duration || 0)}`,
+          + ` want=${Math.round(track.duration || 0)}`
+          + ` src=${cachedAudioSource(track.id) || '?'}`,
         )
         setOnlineBusy(false)
         setOnlineSource('本地缓存')
@@ -1007,7 +1008,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
            */
           void bridge.trace(
             `pick idx=${index} "${track.title ?? ''}" <- ${r.platformName}/${r.sourceName}`
-            + ` q=${r.quality} dur=${Math.round(r.duration || 0)}`
+            + ` q=${r.quality} req=${r.requestedQuality ?? '?'} dur=${Math.round(r.duration || 0)}`
             + ` want=${Math.round(track.duration || 0)} sw=${r.switched ? 1 : 0}`
             + ` uv=${r.unverified ? 1 : 0}`
             + (r.matchedName && r.matchedName !== track.title ? ` got="${r.matchedName}"` : '')
@@ -1056,11 +1057,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
            * 缓存永远停在切换前的档位。**成功之后才丢**——离线时取不到链走不到这里，
            * 旧的缓存还是唯一的可播资源，不能先删。
            */
+          const srcTag = `${r.platformName}/${r.sourceName}`
           if (opts?.bypassCache) {
             /* 先删后存：warmCache 的去重检查是同步的，得等索引里没有这条再调它 */
-            void dropCachedAudio(track.id).then(() => warmCache(track.id, r.url, 15000, r.quality))
+            void dropCachedAudio(track.id).then(() => warmCache(track.id, r.url, 15000, r.quality, srcTag))
           } else {
-            warmCache(track.id, r.url, 15000)
+            warmCache(track.id, r.url, 15000, undefined, srcTag)
           }
         })
         .catch(e => {
@@ -2864,7 +2866,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             if (seq !== warmSeq.current) return
             const r = await resolvePlayUrl(nt, { cancel: () => seq !== warmSeq.current })
             /* await：串行落盘，避免暂停期间开一堆下载（恢复播放时抢带宽） */
-            await warmCache(nt.id, r.url, 0)
+            await warmCache(nt.id, r.url, 0, undefined, `${r.platformName}/${r.sourceName}`)
             if (seq !== warmSeq.current) return
           } catch { /* 取不到就算了，等真放到它的时候再取一次 */ }
         }
@@ -2924,6 +2926,20 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }
     const sameTrack = metaIdRef.current === t.id
     metaIdRef.current = t.id
+    /*
+     * 光「是不是同一首」挡不住串味。
+     *
+     * 2026-12-03 batch6 实测：
+     *   apply "滴嗒" playing=true  pos=0.0/235.0     ← 换歌第一拍，对
+     *   apply "滴嗒" playing=false pos=195.9/256.3   ← 两秒后，又串回鼓楼
+     * 第二次推送是 `playing` 变了触发的，此时原生状态帧还是**上一首**的
+     * （256.3 = 鼓楼、235 = 滴嗒），id 已经相同所以 firstShot 判不出来。
+     * 用时长反查这一帧属不属于当前曲：差 5 秒以上就是别人的帧，位置归零、
+     * 时长取队列元数据，宁可让卡片停在 0 秒，也别让它显示别人的进度。
+     */
+    const wantDur = t.duration || 0
+    const snapFresh = wantDur <= 0 || snapshot.duration <= 0
+      || Math.abs(snapshot.duration - wantDur) <= 5
     void bridge.invoke('smtc_update', {
       title: t.title ?? '',
       artist: t.artist ?? '',
@@ -2939,8 +2955,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
        *
        * 但「只推一次」也有代价：推的那一帧必须是**这一首**的值（见上面 metaIdRef）。
        */
-      position: sameTrack ? snapshot.position : 0,
-      duration: sameTrack && snapshot.duration > 0 ? snapshot.duration : (t.duration || 0),
+      position: sameTrack && snapFresh ? snapshot.position : 0,
+      duration: sameTrack && snapFresh && snapshot.duration > 0 ? snapshot.duration : wantDur,
     }).catch(() => { /* 系统媒体会话不可用不影响播放 */ })
     /*
      * 留痕：通知栏「切了歌但信息不跟」时，最需要分清的是
@@ -4153,7 +4169,18 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       if (excluded.current.key !== key) excluded.current = { key, ids: [] }
       if (!excluded.current.ids.includes(now)) excluded.current.ids.push(now)
     }
-    reloadOnline(false)
+    /*
+     * **必须绕过缓存**，否则「换源」是个假按钮。
+     *
+     * 缓存按曲目 id 永久定居，命中时整条取链路径都不走；用户点了换源，
+     * 播的还是磁盘上那一份（`cache hit` 一行都不出网）。「原版放出来是纯音乐、
+     * 换源也没用」就是这么来的（2026-12-03 鼓楼：K×H测试 给的
+     * `host=car-er.kuwo.cn` 是伴奏，缓存一存，换多少次源都在听同一份）。
+     *
+     * 绕过之后成功后走 `bypassCache` 分支：先 drop 旧缓存再落新的，
+     * 下一轮缓存才是新音源那份。`keepSound` 让旧的在响着的时候取新链，不中断。
+     */
+    reloadOnline(false, { bypassCache: true, keepSound: true })
   }, [queueState, reloadOnline])
 
   /** 换音质：保持进度，不清空已排除的音源（那是另一个维度的问题） */

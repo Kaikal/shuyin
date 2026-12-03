@@ -36,7 +36,7 @@ import { bridge, isAndroid, type IncomingFile } from './lib/bridge'
 import { isIOS, useShell } from './lib/shellMode'
 import { installScrollRepair } from './lib/scrollFix'
 import { statPing } from './lib/stats'
-import { enforceCacheQuota } from './lib/audioCache'
+import { enforceCacheQuota, repairMediaIndex } from './lib/audioCache'
 import { onNative, setBackHandler } from './lib/native/android'
 import { confirm } from './lib/confirm'
 import { pushIncomingPlaylist, isPlaylistFile } from './lib/incoming'
@@ -216,7 +216,10 @@ export function App() {
    * 自己会直接返回（缓存是唯一歌源，不许动），不需要这里判。
    */
   useEffect(() => {
-    const t = window.setTimeout(() => { void enforceCacheQuota() }, 60_000)
+    const t = window.setTimeout(() => {
+      void repairMediaIndex()
+      void enforceCacheQuota()
+    }, 60_000)
     return () => window.clearTimeout(t)
   }, [])
 

@@ -43,6 +43,15 @@ interface CacheEntry {
    * 早期版本的索引没有这个字段，sweep 时会补。
    */
   path?: string
+  /**
+   * 这份缓存是**谁给的**（`平台/音源脚本`，例如 `酷狗/K×H测试`）。
+   *
+   * 「原版放出来是纯音乐」这类问题最麻烦的地方就在这：缓存按 id 永久定居，
+   * 一次烂源会被固化下来，而且命中缓存时根本不出网，日志里只剩一行
+   * `cache hit`——事后完全无法回答「这是官方平台给的，还是某个聚合脚本给的」。
+   * 记下来，命中时打出来，下一份日志就能直接判。
+   */
+  src?: string
 }
 
 const INDEX_KEY = 'cache.audioIndex'
@@ -148,7 +157,7 @@ export async function cachedAudio(trackId: string, expectSec = 0, expectTitle = 
  * 恢复播放时才不会有一堆下载跟当前这首抢带宽。播放中的单首补缓存照旧
  * 不用 await（`void warmCache(...)`）。
  */
-export function warmCache(trackId: string, url: string, delay = 6000, quality?: string): Promise<number> {
+export function warmCache(trackId: string, url: string, delay = 6000, quality?: string, src?: string): Promise<number> {
   if (!bridge.isNative || !url) return Promise.resolve(0)
   if (index.has(trackId) || warming.has(trackId)) return Promise.resolve(0)
   warming.add(trackId)
@@ -173,7 +182,7 @@ export function warmCache(trackId: string, url: string, delay = 6000, quality?: 
           if (!slot) return
           const n = await bridge.downloadTrack(url, slot)
           if (n > 0) {
-            index.set(trackId, { ext, at: Date.now(), size: n, q: quality, path: slot })
+            index.set(trackId, { ext, at: Date.now(), size: n, q: quality, path: slot, src })
             persist()
             wrote = n
             /* 刚写就顺手看一眼配额：免得攒到下一次启动才削 */
@@ -211,6 +220,15 @@ export async function hasCachedAudio(trackId: string): Promise<boolean> {
 export async function cachedAudioQuality(trackId: string): Promise<string | null> {
   await boot()
   return index.get(trackId)?.q ?? null
+}
+
+/**
+ * 索引里记的「这份文件是谁给的」（同步，给日志用）。
+ *
+ * 早期写完的缓存没有这个字段，返回空串——不知道比编一个强。
+ */
+export function cachedAudioSource(trackId: string): string {
+  return index.get(trackId)?.src ?? ''
 }
 
 /**
@@ -356,6 +374,22 @@ async function sweepIndexes(): Promise<number> {
   })
   if (changed) persist()
   return dead
+}
+
+/**
+ * 启动后跑一次「索引 ↔ 文件」对账。
+ *
+ * `enforceCacheQuota` 里也会 sweep，但它前面有一堆早退条件（离线、用量没超
+ * 配额 1.1 倍），日常几乎走不到 —— 于是 `cache_prune` 删掉的 `cv_*.jpg`、
+ * `lrc_*.lrc` 在索引里一直留着指向空气，每次启动 Cover 都白渲染一次失败，
+ * 再靠 onError 自愈（2026-12-03 iPhone：一次启动 42 条封面失败）。
+ *
+ * 主动对账一次，比事后补救便宜：一次批量 stat，删掉的条目直接消失。
+ */
+export async function repairMediaIndex(): Promise<void> {
+  if (!bridge.isNative) return
+  const dead = await sweepIndexes()
+  if (dead > 0) void bridge.trace(`cache 索引对账 ${dead} 条（文件已不在）`)
 }
 
 /**

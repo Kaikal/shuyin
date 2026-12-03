@@ -878,9 +878,24 @@ export function usableQualities(track: LocalTrack | null | undefined): string[] 
     own = Array.from(new Set([...(own ?? []), ...origin.qualities]))
   }
   if (!own?.length) return QUALITY_CHOICES.filter(q => declared.has(q))
-  const both = own.filter(q => declared.has(q))
-  const out = both.length ? both : Array.from(declared)
-  return QUALITY_CHOICES.filter(q => out.includes(q))
+  /* 一个 ready 音源都没有：菜单给出来也点不动，空着比骗人好 */
+  if (!declared.size) return []
+  /*
+   * 以**平台声明**为准，音源声明只在平台什么都没说时兜底。
+   *
+   * 这里以前取的是交集 `own ∩ declared`。交集看着严谨，实际被脚本的声明质量
+   * 拖死：`supports[平台].qualitys` 是脚本作者手写的，很多只写 `['128k']`
+   * （或者只写自己常测的那一档）。一算交集，菜单永远只剩「标准」——用户
+   * 既点不到 320k/flac，连取链请求也一路按 128k 走。
+   * 2026-12-03「音质都只会显示标准音质」就是这条路：日志里整轮没有一次
+   * 320k/flac 的痕迹，只有 `pick ... q=128k`。
+   *
+   * 平台声明反过来很少缺档：服务端真有这一档才在搜索结果里给
+   * `HQFileHash` / `FORMATS` 这些字段。代价是偶发「菜单里有、点了取不到」，
+   * 而那条路本来就有降级链（`qualitiesToTry` 逐级往下）+ 一句
+   * 「找不到这个音质的音乐」，比「所有歌都只有标准」轻得多。
+   */
+  return QUALITY_CHOICES.filter(q => own.includes(q))
 }
 
 /* ------------------------------------------------------------------ */
@@ -1639,8 +1654,28 @@ export async function resolvePlayUrl(
    */
   let ownQuality = requested
   if (song.qualities?.length && !song.qualities.includes(ownQuality)) {
-    const usable = QUALITY_CHOICES.filter(q => song.qualities!.includes(q))
-    if (usable.length) ownQuality = usable[usable.length - 1]
+    /*
+     * 平台说「这首歌没有这一档」时，还得再看一眼音源脚本。
+     *
+     * 平台声明来自搜索接口的 `HQFileHash` / `FORMATS` 这类字段，接口一降级
+     * （风控、老版本通道）这些字段就整体缺失，声明里只剩 128k；而脚本手里
+     * 有 hash，照样能取到 320k。以前这里只认平台声明，于是用户在设置里
+     * 选了超清也会被这里悄悄打回标准——「音质只显示标准」的另一半原因。
+     *
+     * 脚本声明了就先按用户的档位试一次：真取不到还有降级链，落到能取的那档
+     * 并提示一句，比连试都不试强。
+     */
+    const srcCanDo = sourceManager.qualitysFor(song.source).includes(ownQuality)
+    /*
+     * 但只信「平台明显没报全」的那种情况：声明里只有一档（典型就是只剩 128k），
+     * 说明接口字段整体缺失。平台报了两档以上时它的声明就是真值——
+     * 那时还塞高档进去，等于每首都白等一轮注定失败的取链。
+     */
+    const trustScript = song.qualities.length <= 1 && srcCanDo
+    if (!trustScript) {
+      const usable = QUALITY_CHOICES.filter(q => song.qualities!.includes(q))
+      if (usable.length) ownQuality = usable[usable.length - 1]
+    }
   }
 
   const key = urlKeyOf(track.id, requested)

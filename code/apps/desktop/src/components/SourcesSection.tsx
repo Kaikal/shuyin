@@ -22,7 +22,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { ALL_PLATFORMS, type LoadedSource } from '@shuyin/lx-provider'
 import { bridge } from '../lib/bridge'
-import { getPreferredQuality, qualityLabel, setPreferredQuality, sourceManager } from '../lib/online'
+import { getPreferredQuality, qualityLabel, QUALITY_CHOICES, setPreferredQuality, sourceManager } from '../lib/online'
 import { usePlayer } from '../lib/PlayerProvider'
 import { KEYS, settings } from '../lib/settings'
 import { IconFolder, IconImport, IconRefresh, IconTrash } from './icons'
@@ -31,7 +31,13 @@ import { ChipMenu } from './ChipMenu'
 import { HelpTip } from './HelpTip'
 import { confirm } from '../lib/confirm'
 
-const FALLBACK_QUALITY = ['128k', '320k', 'flac']
+/**
+ * 「优先音质」里**无论脚本怎么写都要列出来**的档位。
+ *
+ * 只放常用有损三档：脚本漏写声明时用户至少还能选到超清。无损以上不进这里——
+ * 那些真要平台支持才行，列出来大概率点了取不到。
+ */
+const FALLBACK_QUALITY = ['128k', '192k', '320k']
 
 /**
  * 这个链接像不像「仓库目录」而不是「单个脚本直链」。
@@ -484,7 +490,20 @@ export function QualitySection() {
     const collect = () => {
       const set = new Set<string>()
       for (const p of ALL_PLATFORMS) for (const q of sourceManager.qualitysFor(p)) set.add(q)
-      if (set.size) setQualitys([...set])
+      /*
+       * **常用档位不能因为脚本没写就消失。**
+       *
+       * 音源脚本的 `qualitys` 是作者手写的，很多只写了 `['128k']`。以前这里
+       * 是「脚本声明了什么就只列什么」：脚本漏写 → 设置页只剩一个「标准」，
+       * 用户点它 → 偏好落盘成 128k → 之后每首歌都按 128k 取链，
+       * 播放条的音质菜单也跟着只剩标准（2026-12-03「音质都只显示标准」）。
+       *
+       * 常用有损档（标准 / 高清 / 超清）始终列出来：真取不到时降级链会落到
+       * 能取的那一档并提示一句，这比「连选都不能选」好。无损以上仍然只由
+       * 脚本声明决定——那些档位取不到的概率高得多，不适合先给出来。
+       */
+      for (const q of FALLBACK_QUALITY) set.add(q)
+      if (set.size) setQualitys(QUALITY_CHOICES.filter(q => set.has(q)))
     }
     collect()
     return sourceManager.subscribe(collect)

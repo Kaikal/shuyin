@@ -11,7 +11,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.1.batch6";
+pub const BUILD_TAG: &str = "1.0.1.batch7";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -1447,9 +1447,30 @@ fn cache_audio_dir(app: &AppHandle) -> PathBuf {
 /// scope 只增不减：换目录后再 allow 一次，旧目录留在 scope 里无害。
 fn allow_cache_scope(app: &AppHandle) {
     let scope = app.asset_protocol_scope();
-    let _ = scope.allow_directory(default_cache_dir(app), true);
+    let mut dirs: Vec<PathBuf> = vec![default_cache_dir(app)];
     if let Some(d) = read_cache_override(app) {
-        let _ = scope.allow_directory(d, true);
+        dirs.push(d);
+    }
+    for d in dirs {
+        let _ = scope.allow_directory(&d, true);
+        /*
+         * iOS / macOS 的 `/var` 与 `/private/var`。
+         *
+         * `app_data_dir()` 走 NSApplicationSupport，报出来是
+         * `/var/mobile/.../Library/Application Support/<bundle>`；
+         * 而缓存目录建好之后 `canonicalize`（也是 `convertFileSrc` 发出去、
+         * asset 协议拿回来比对的那一份）是 `/private/var/mobile/...`。
+         * scope 是纯字符串 glob，两个写法互不匹配 —— 结果不是「某张图裂」，
+         * 是**整个目录的图全裂**：2026-12-03 iPhone 启动后一次 42 条
+         * `resource.error IMG asset://localhost/%2Fprivate%2Fvar%2F...`。
+         *
+         * 两种写法都登记，谁匹配上算谁的。
+         */
+        if let Ok(c) = std::fs::canonicalize(&d) {
+            if c != d {
+                let _ = scope.allow_directory(&c, true);
+            }
+        }
     }
 }
 
