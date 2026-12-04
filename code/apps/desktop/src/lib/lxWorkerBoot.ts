@@ -80,7 +80,7 @@ export function buildWorkerSource(rawScript: string): string {
       setTimeout(function () { settle(id, new Error('请求超时')) }, 14000)
     },
     utils: { crypto: {}, buffer: {} }
-  }
+  };
 
   // 补上 lx.utils：md5 / aesEncrypt / buffer 三件是脚本取链签名的必备能力。
   // 早先是空对象，用到它们的脚本直接 TypeError（杰翔的网易 eapi 就挂在上面）。

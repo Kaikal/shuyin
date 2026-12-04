@@ -16,7 +16,9 @@
  * 这里只做同步实现：Web Crypto 是异步的，而脚本调用是同步的，用不了。
  */
 export const LX_UTILS_SOURCE = String.raw`
-(function (lx) {
+/* 开头的分号不能省：上一句若以 } 结尾，紧跟左括号会被解析成函数调用表达式，
+   真机上报的就是「(intermediate value)(intermediate value)」加载失败。 */
+;(function (lx) {
   'use strict'
 
   /* ---------------- buffer ---------------- */
@@ -316,5 +318,5 @@ export const LX_UTILS_SOURCE = String.raw`
     aesEncrypt: aesEncrypt,
     randomBytes: randomBytes
   }
-})(globalThis.lx)
+})((typeof self !== 'undefined' ? self : globalThis).lx)
 `

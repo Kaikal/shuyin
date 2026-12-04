@@ -1193,7 +1193,9 @@ const HOST_SHIM: &str = r#"
 
   /* lx.utils：md5 / aesEncrypt / buffer 是脚本取链签名的必备能力。
      早先是空对象，用到它们的脚本直接 TypeError（杰翔的网易 eapi 就挂在上面）。 */
-(function (lx) {
+/* 开头的分号不能省：上一句若以 } 结尾，紧跟 ( 会被解析成函数调用表达式
+   —— 真机上就是 `{(intermediate value)(intermediate value)}` 加载失败。 */
+;(function (lx) {
   'use strict'
 
   /* ---------------- buffer ---------------- */
@@ -1493,7 +1495,7 @@ const HOST_SHIM: &str = r#"
     aesEncrypt: aesEncrypt,
     randomBytes: randomBytes
   }
-})(globalThis.lx)
+})((typeof self !== 'undefined' ? self : globalThis).lx)
 
 
   /* pump 每拍调一次：把已完成的请求交给对应的 promise */
