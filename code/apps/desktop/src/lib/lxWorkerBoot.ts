@@ -7,6 +7,8 @@
  * 注入的 `__SHUYIN_SCRIPT__` 是 `JSON.stringify(脚本体)`：
  * 用「间接 eval」在全局作用域执行，与洛雪宿主的行为一致（脚本依赖顶层声明可见）。
  */
+import { LX_UTILS_SOURCE } from './lxUtilsSource'
+
 export function buildWorkerSource(rawScript: string): string {
   const literal = JSON.stringify(rawScript)
     // U+2028 / U+2029 在旧引擎里会截断字符串字面量
@@ -28,14 +30,23 @@ export function buildWorkerSource(rawScript: string): string {
     }).join(' ')
   }
 
-  // 脚本自己打的日志转给主线程，音源管理页可见
+  // 脚本自己打的日志转给主线程，音源管理页可见。
+  // 分组/计时这类方法也必须存在：有的脚本开头就调 console.group，
+  // 缺了直接 TypeError 整脚本加载失败（huibq 就是这样）。
+  var noop = function () {}
   self.console = {
     log: function () { post({ type: 'log', text: fmt(arguments) }) },
     info: function () { post({ type: 'log', text: fmt(arguments) }) },
     warn: function () { post({ type: 'log', text: fmt(arguments) }) },
     error: function () { post({ type: 'log', text: fmt(arguments) }) },
     debug: function () { post({ type: 'log', text: fmt(arguments) }) },
-    trace: function () { post({ type: 'log', text: fmt(arguments) }) }
+    trace: function () { post({ type: 'log', text: fmt(arguments) }) },
+    group: function () { post({ type: 'log', text: fmt(arguments) }) },
+    groupCollapsed: function () { post({ type: 'log', text: fmt(arguments) }) },
+    groupEnd: noop,
+    table: function () { post({ type: 'log', text: fmt(arguments) }) },
+    dir: function () { post({ type: 'log', text: fmt(arguments) }) },
+    time: noop, timeEnd: noop, timeLog: noop, count: noop, assert: noop
   }
 
   function settle(id, err, response) {
@@ -70,6 +81,10 @@ export function buildWorkerSource(rawScript: string): string {
     },
     utils: { crypto: {}, buffer: {} }
   }
+
+  // 补上 lx.utils：md5 / aesEncrypt / buffer 三件是脚本取链签名的必备能力。
+  // 早先是空对象，用到它们的脚本直接 TypeError（杰翔的网易 eapi 就挂在上面）。
+${LX_UTILS_SOURCE}
 
   self.addEventListener('message', function (ev) {
     var m = ev.data || {}
