@@ -299,8 +299,8 @@ impl ScriptHost {
          * 这样既有优先级，又不会因为第一条慢就把已经拿到的地址扔掉。
          */
         const GRACE: Duration = Duration::from_millis(2_500);
-        let grace = Instant::now() + GRACE;
-        let deadline = Instant::now() + per;
+        let grace = wall_ms() + GRACE.as_millis() as u64;
+        let deadline = wall_ms() + per.as_millis() as u64;
         let mut fallback: Option<String> = None;
         let total = wait.len();
         let mut taken: Vec<bool> = vec![false; total];
@@ -315,7 +315,7 @@ impl ScriptHost {
                     Ok(Ok(url)) if !url.is_empty() => {
                         taken[i] = true;
                         // 首选直接交付：用户配的顺序就是答案
-                        if i == 0 || Instant::now() >= grace || fallback.is_some() {
+                        if i == 0 || wall_ms() >= grace || fallback.is_some() {
                             return Ok(url);
                         }
                         // 非首选、还在宽限窗里：先压着，继续等首选
@@ -339,7 +339,7 @@ impl ScriptHost {
             // 首选已经定局（成功会直接 return / 失败会从 alive 里消失）：
             // 这时候再压着 fallback 就没意义了
             if let Some(u) = &fallback {
-                if (total > 0 && taken[0]) || Instant::now() >= grace {
+                if (total > 0 && taken[0]) || wall_ms() >= grace {
                     return Ok(u.clone());
                 }
             }
@@ -350,7 +350,7 @@ impl ScriptHost {
                 }
                 break;
             }
-            if Instant::now() >= deadline {
+            if wall_ms() >= deadline {
                 if let Some(u) = fallback {
                     return Ok(u);
                 }
@@ -456,7 +456,7 @@ fn load_script(
         ctx.eval::<(), _>(code.as_bytes())
             .map_err(|e| format!("脚本执行出错: {}", js_err(&ctx, e)))?;
         // 有些脚本在 setTimeout 里才 send('inited')：给它几拍
-        pump(&ctx, Instant::now() + Duration::from_millis(3_000));
+        pump(&ctx, wall_ms() + 3_000);
         Ok(())
     })?;
     let inited = ctx.with(|ctx| -> Result<serde_json::Value, String> {
@@ -497,10 +497,11 @@ fn resolve_in(
         }
     }
     let ladder = quality_ladder(inited, platform, quality);
-    let deadline = Instant::now() + Duration::from_millis(budget_ms);
+    /* 墙钟（见 `wall_ms` 的注释：Instant 在 iOS 进程挂起期间不走） */
+    let deadline = wall_ms() + budget_ms;
     let mut last = String::from("取链失败");
     for q in ladder {
-        if Instant::now() >= deadline {
+        if wall_ms() >= deadline {
             return Err(format!("{last}（已超时）"));
         }
         let payload = serde_json::json!({
@@ -549,12 +550,12 @@ fn quality_ladder(inited: &serde_json::Value, platform: &str, wanted: &str) -> V
 fn call_handler(
     ctx: &Ctx<'_>,
     payload: &serde_json::Value,
-    deadline: Instant,
+    deadline_at: u64,
 ) -> Result<String, String> {
     let lit = json_literal(payload);
     ctx.eval::<(), _>(format!("globalThis.__lx_start({lit})").as_bytes())
         .map_err(|e| format!("调用处理器失败: {}", js_err(ctx, e)))?;
-    pump(ctx, deadline);
+    pump(ctx, deadline_at);
     let done: bool = ctx.eval("globalThis.__lx_state.done").unwrap_or(false);
     if !done {
         return Err("处理器没有在预算内返回".into());
@@ -572,7 +573,7 @@ fn call_handler(
 /// HTTP 是异步的：请求线程把结果放进收件箱，这里每拍 `__lx_harvest()` 一次，
 /// 把 promise resolve 掉，紧接着的 `execute_pending_job()` 就会跑 `.then`。
 /// 顺序不能反——先收割再跑微任务，否则这一拍的结果要等到下一拍（多 12ms）。
-fn pump(ctx: &Ctx<'_>, deadline: Instant) {
+fn pump(ctx: &Ctx<'_>, deadline_at: u64) {
     loop {
         while ctx.execute_pending_job() {}
         if ctx.eval::<bool, _>("globalThis.__lx_state.done").unwrap_or(true) {
@@ -587,7 +588,7 @@ fn pump(ctx: &Ctx<'_>, deadline: Instant) {
         if ctx.eval::<bool, _>("globalThis.__lx_state.done").unwrap_or(true) {
             return;
         }
-        if Instant::now() >= deadline {
+        if wall_ms() >= deadline_at {
             // 超时也把状态标成已决，免得下一轮读到上一首的残留
             let _ = ctx.eval::<(), _>("globalThis.__lx_state.done = true");
             return;
@@ -596,6 +597,20 @@ fn pump(ctx: &Ctx<'_>, deadline: Instant) {
         let ms = if left > 0 || pending() > 0 { 4 } else { 12 };
         std::thread::sleep(Duration::from_millis(ms));
     }
+}
+
+/// 墙钟毫秒。
+///
+/// **超时一律用它，不用 `Instant`**：iOS 把进程挂起时 `mach_absolute_time`
+/// （`Instant` 的底层）跟着停，等进程被唤醒，deadline 一看「还没到」——
+/// 2026-12-04 日志里那条 `srchost resolve 星海音乐源 fail 400559ms`
+/// 就是这么来的：真实墙钟过去 400 秒，脚本却以为自己只跑了 20 秒。
+/// 墙钟在挂起期间照走，醒来立刻认输，不再白等一轮。
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// 还在路上的请求数。

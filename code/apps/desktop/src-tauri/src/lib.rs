@@ -11,7 +11,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.1.batch10";
+pub const BUILD_TAG: &str = "1.0.1.batch11";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -181,14 +181,48 @@ fn log_file_in(dir: &std::path::Path) -> PathBuf {
     dir.join(format!("app-{day}.log"))
 }
 
-/// 往指定目录追加一行日志（带秒级时间戳）。不给 AppHandle 的调用方
-/// （音频线程 `player::log`、音源宿主）也走这里。
-pub(crate) fn write_log_at(dir: &std::path::Path, line: &str) {
+/*
+ * ---- 日志镜像（临时排障功能，**上线前删掉**）----
+ *
+ * 用户 2026-12-04：「播一会就停」要抓现场日志，可 iOS 的日志在 App 沙箱
+ * `cache/logs` 里，只有点设置页「导出日志」才拷到「文件」App 能看到的
+ * `Documents/疏音`。而这个 App **一打开就会继续播放**，等日志导出来现场早没了
+ * （用户原话：「每次打开应用他又会播放，然后有干扰判断」）。
+ *
+ * 所以排障期把每一行**同时**写一份到 `Documents/疏音/logs/`：
+ * 人在「文件」App 里直接看，全程不用启动疏音、不会打断正在发生的问题。
+ *
+ * 正式版把 `LOG_MIRROR_ENABLED` 置 false（或整段删掉）——
+ * 每行多开一次文件，长期开着没必要。
+ */
+const LOG_MIRROR_ENABLED: bool = cfg!(target_os = "ios");
+
+/// 镜像目录。启动时由 `init_log_mirror` 注入（音频线程没有 AppHandle）。
+static LOG_MIRROR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+/// 启动时调一次：算出「文件」App 里那个镜像目录。
+fn init_log_mirror(app: &AppHandle) -> Option<PathBuf> {
+    if !LOG_MIRROR_ENABLED {
+        return None;
+    }
+    #[cfg(target_os = "ios")]
+    {
+        // 与「导出日志」的目标同源：Documents/疏音
+        Some(default_download_dir(app).join("logs"))
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = app;
+        None
+    }
+}
+
+/// 追加一行到某个目录的当天日志（不做清理，调用方负责）。
+fn append_line_at(dir: &std::path::Path, ts: u64, line: &str) {
     use std::io::Write;
     if std::fs::create_dir_all(dir).is_err() {
         return;
     }
-    maybe_prune_logs(dir);
     let path = log_file_in(dir);
     /* 单日上限 8MB：一天的 trace 再密也到不了，真到了就是有东西在刷屏 */
     if let Ok(meta) = std::fs::metadata(&path) {
@@ -197,10 +231,6 @@ pub(crate) fn write_log_at(dir: &std::path::Path, line: &str) {
         }
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
         /*
          * 整行先拼好再一次 write_all：fmt 直接往 File 上写会拆成多次
          * write 调用，两个线程（音频线程 relay / 前端 trace）同时落日志
@@ -209,6 +239,23 @@ pub(crate) fn write_log_at(dir: &std::path::Path, line: &str) {
          */
         let mut buf = format!("[{ts}] {line}\n").into_bytes();
         let _ = f.write_all(&mut buf);
+    }
+}
+
+/// 往指定目录追加一行日志（带秒级时间戳）。不给 AppHandle 的调用方
+/// （音频线程 `player::log`、音源宿主）也走这里。
+pub(crate) fn write_log_at(dir: &std::path::Path, line: &str) {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    maybe_prune_logs(dir);
+    append_line_at(dir, ts, line);
+    /* 排障期镜像：同一行、同一时间戳，写进「文件」App 可见的目录 */
+    if let Some(Some(mirror)) = LOG_MIRROR.get() {
+        if mirror.as_path() != dir {
+            append_line_at(mirror, ts, line);
+        }
     }
 }
 
@@ -4100,6 +4147,12 @@ pub fn run() {
                 /* 老版本那份 app.log（iOS 上还在下载目录里）搬过来并删掉 */
                 migrate_legacy_logs(app.handle(), &dir);
                 crate::player::set_log_dir(dir);
+                /* 排障期：日志再实时镜像一份到「文件」App 能直接看到的地方 */
+                let mirror = init_log_mirror(app.handle());
+                let _ = LOG_MIRROR.set(mirror.clone());
+                if let Some(m) = &mirror {
+                    append_log(app.handle(), &format!("log.mirror -> {}", m.display()));
+                }
             }
             /* 封面/音频缓存的目录要进 asset scope（自选目录不在 conf 写死的范围里） */
             allow_cache_scope(app.handle());
@@ -4251,7 +4304,12 @@ pub fn run() {
                      */
                     if crate::sleep::due() {
                         if let Some(p) = handle.try_state::<Player>() {
-                            p.pause();
+                            /*
+                             * 定时关闭：用户是要睡了，别开「暂停保活」。
+                             * 保活会让 AudioUnit 整夜渲染静音；而且那一刻锁屏卡
+                             * 留着也没人点。真停，让系统正常回收。
+                             */
+                            p.pause_now();
                         }
                         append_log(&handle, "sleep: timer fired -> pause");
                         /* 定时关闭也是「应用内暂停」：卡片同样要当场翻成 ▶ */

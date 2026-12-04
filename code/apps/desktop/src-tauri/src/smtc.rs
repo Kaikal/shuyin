@@ -641,13 +641,17 @@ mod apple {
                             };
                             let (_, playing, pos, dur) = p.state_lite();
                             /*
-                             * 顺序有讲究：先 `pause()`（它会清掉「想续播」的意图），
+                             * 顺序有讲究：先 `pause_now()`（它会清掉「想续播」的意图），
                              * 再把「打断前在不在播」写回去。反了就被自己抹掉。
                              *
                              * 这里**不走 `dispatch("pause")`**：那条路是给系统卡/
                              * 耳机用的，语义是「用户主动暂停」，会把意图清干净。
+                             *
+                             * 也**不能用 `pause()`**：用户暂停在 iOS 上会开「静音保活」
+                             * （不停 AudioUnit，为的是锁屏卡别消失）。别人的 App 正要
+                             * 起播，我们占着硬件会让它没声——中断这条路必须真停。
                              */
-                            p.pause();
+                            p.pause_now();
                             p.note_interruption(playing);
                             p.mark_audio_interrupted();
                             reapply(false, pos, dur);
@@ -714,6 +718,66 @@ mod apple {
                 object: std::ptr::null_mut::<AnyObject>(),
                 queue: std::ptr::null_mut::<AnyObject>(),
                 usingBlock: &block
+            ];
+        }
+    }
+
+    /*
+     * App 进/出后台：决定「暂停时要不要静音保活」。
+     *
+     * 用户 2026-12-04 反馈：暂停一会儿、App 在后台没打开，通知栏/锁屏那条
+     * 「正在播放」就没 了。根因是暂停时我们把 AudioUnit 真停了 → 没有音频输出
+     * → iOS 把进程挂起 → 系统回收那张卡。反过来只要还有静音渲染，进程活着，
+     * 卡就一直挂着、随时能从锁屏点回来。
+     *
+     * 但不能无脑保活：前台暂停时用户就看着 App，白白渲染静音只是耗电，还多一层
+     * 「系统认为在出声」的干扰。所以两边都要知道：
+     * · 后台按的暂停 → 直接保活（`Cmd::Pause` 里读 `app_bg`）；
+     * · 前台按的暂停 → 真停；等真进后台了再补开（`Player::hold_paused`）；
+     * · 回到前台 → 音频线程 tick 把保活收掉。
+     */
+    #[cfg(target_os = "ios")]
+    fn observe_app_lifecycle(app: &AppHandle) {
+        use std::ptr::NonNull;
+        use tauri::Manager;
+        unsafe {
+            let center: *mut AnyObject =
+                objc2::msg_send![class!(NSNotificationCenter), defaultCenter];
+            if center.is_null() {
+                return;
+            }
+            /* 进后台 */
+            let h1 = app.clone();
+            let bg = block2::StackBlock::new(move |_n: NonNull<AnyObject>| unsafe {
+                if let Some(p) = h1.try_state::<crate::player::Player>() {
+                    p.set_background(true);
+                    p.hold_paused();
+                }
+                crate::append_log(&h1, "app: entered background");
+            });
+            let name = ns("UIApplicationDidEnterBackgroundNotification");
+            let _: Retained<AnyObject> = objc2::msg_send![
+                center,
+                addObserverForName: &*name,
+                object: std::ptr::null_mut::<AnyObject>(),
+                queue: std::ptr::null_mut::<AnyObject>(),
+                usingBlock: &bg
+            ];
+            /* 回前台 */
+            let h2 = app.clone();
+            let fg = block2::StackBlock::new(move |_n: NonNull<AnyObject>| unsafe {
+                if let Some(p) = h2.try_state::<crate::player::Player>() {
+                    p.set_background(false);
+                }
+                crate::append_log(&h2, "app: entered foreground");
+            });
+            let name2 = ns("UIApplicationWillEnterForegroundNotification");
+            let _: Retained<AnyObject> = objc2::msg_send![
+                center,
+                addObserverForName: &*name2,
+                object: std::ptr::null_mut::<AnyObject>(),
+                queue: std::ptr::null_mut::<AnyObject>(),
+                usingBlock: &fg
             ];
         }
     }
@@ -1322,6 +1386,7 @@ mod apple {
             setup_audio_session()?;
             unsafe { begin_remote_events() };
             observe_interruptions(app);
+            observe_app_lifecycle(app);
             observe_route_changes(app);
             /*
              * 上一轮进程留在系统里的「正在播放」卡，iOS 会一直挂着（灵动岛 /
