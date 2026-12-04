@@ -801,6 +801,39 @@
 }
 .src-state.ready { color: #7FD0A0; background: rgba(127, 208, 160, 0.16); }
 .src-state.error { color: var(--sy-error); background: var(--sy-error-a16); }
+/*
+ * 体检结论徽标 / 依据行。
+ *
+ * 「失效」只把整块**压暗**，不套红框：红框是「加载失败」的语义（脚本自己起不来），
+ * 而域名挂了是另一回事——脚本还活着，只是它要连的站没了。压暗 + 一句原因，
+ * 用户能一眼分出「这个我不能用了」和「这个刚刚报错了」。
+ */
+.src-health {
+  flex: none;
+  font-size: 9.5px;
+  padding: 2px 6px;
+  border-radius: var(--sy-radius-pill);
+  color: var(--sy-text-3);
+  background: var(--sy-text-1-a08);
+}
+.src-health.ok { color: #7FD0A0; background: rgba(127, 208, 160, 0.14); }
+.src-health.weak { color: #E8C07A; background: rgba(232, 192, 122, 0.16); }
+.src-health.down { color: var(--sy-error); background: var(--sy-error-a12); }
+/*
+ * 压暗的是**信息**，不是整块：父级 opacity 会把「为什么灰」那行一起吃掉，
+ * 而那句话恰恰是唯一需要在灰底上读清楚的东西。
+ */
+.src-item.unhealthy .src-name,
+.src-item.unhealthy .src-sub,
+.src-item.unhealthy .src-out { opacity: 0.5; }
+.src-health-note {
+  margin-top: 3px;
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--sy-text-4);
+}
+.src-health-note.weak { color: #E8C07A; }
+.src-health-note.down { color: var(--sy-error); }
 .src-sub {
   margin-top: 3px;
   font-size: 10.5px;

@@ -2856,6 +2856,36 @@ fn take_next_prefetch(sh: &Shared) -> Option<PrefetchItem> {
     let cur = sh.index.load(Ordering::SeqCst);
     let base = sh.pf_base.load(Ordering::SeqCst);
     let mut q = sh.prefetch.lock().ok()?;
+    /*
+     * **`base > cur` 只有一个含义：下标往回走了 —— 换队列（新队列从 0 起）
+     * 或者用户点了前面那首。这张表属于「另一条时间线」，整张作废。**
+     *
+     * 这一条是 2026-12-04 用户报「音频和歌曲信息对不上」的根因修复。
+     * 当时的现场（`app-2026-12-04.log`）：
+     *
+     *   `pf plan base=15/41 -> [16,17,18,19,20,21]`   ← 41 首的旧歌单
+     *   `trace load ep=7 idx=0 why=list`              ← 用户切到 1314 首的新歌单
+     *   `end idx=0 ...` → 原生曲终接歌
+     *   `card idx=16 "伪装"`                           ← 播的是**旧歌单**第 16 首
+     *
+     * 前端那一轮预取表在切队列后被 iOS 冻死（`pf 换歌打断 … 旧=0` 直到 20 分钟
+     * 后才出现），原生手里只有旧表。而下面的「按 `> cur` 清」对 `base=15, cur=0`
+     * 是**无效**的：旧表每一项都 > 0，全被保留，队头 `16` 被当成本队列的下一首。
+     * 声音是旧歌单的，界面按新队列显示 → 用户看到的「信息对不上」。
+     *
+     * 判据为什么成立：表只能往**后**用（`base` 是递表那一刻的下标，之后 `cur`
+     * 只会往前）。`base > cur` 在单曲循环里不会出现（那时 `base == cur`），
+     * 正常前进里也不会出现。宁可退回去现场取链（几秒），也不能放错一首歌。
+     */
+    if base != usize::MAX && base > cur {
+        let dropped = q.len();
+        q.clear();
+        log_line(&format!(
+            "pf stale-back cur={cur} base={base} drop={dropped} -> relay"
+        ));
+        sh.pf_base.store(usize::MAX, Ordering::SeqCst);
+        return None;
+    }
     if base != cur {
         /*
          * 注意这里一定要按「> cur」清，而不是「有没有 cur+1」：
@@ -3769,6 +3799,36 @@ mod tests {
         assert_eq!(sh.prefetch.lock().unwrap().len(), 1);
         sh.index.store(17, Ordering::SeqCst);
         assert_eq!(take_next_prefetch(&sh).map(|i| i.index), Some(18));
+    }
+
+    /// **换队列（新歌单从 0 起）后，旧歌单的表必须整张作废。**
+    ///
+    /// 2026-12-04 用户报「音频和歌曲信息对不上」的现场：
+    /// 41 首的旧歌单递过 `base=15` 的表 `[16..21]`，用户切到 1314 首的新歌单
+    /// （`load idx=0`），前端那一轮预取被 iOS 冻死没递新表。曲终时
+    /// `cur=0 / base=15`——旧逻辑按「摘掉 ≤ cur」清，表里每一项都 > 0 全留下，
+    /// 队头 16 被当成本队列的下一首：声音是旧歌单第 16 首，界面显示新队列第 16 首。
+    #[test]
+    fn prefetch_dropped_when_queue_replaced() {
+        let sh = Shared::default();
+        sh.index.store(0, Ordering::SeqCst);
+        seed(&sh, vec![pf(16), pf(17), pf(18)], 15);
+        assert!(take_next_prefetch(&sh).is_none());
+        assert_eq!(sh.prefetch.lock().unwrap().len(), 0);
+        /* 起点打回「不可信」，免得下一首又拿这张空表去比 */
+        assert_eq!(sh.pf_base.load(Ordering::SeqCst), usize::MAX);
+    }
+
+    /// 从没递过表（`pf_base == usize::MAX`）时不能走「往后索引」的清理分支，
+    /// 否则 MAX > cur 恒成立、表被白清。
+    #[test]
+    fn prefetch_without_base_still_works() {
+        let sh = Shared::default();
+        sh.index.store(3, Ordering::SeqCst);
+        if let Ok(mut q) = sh.prefetch.lock() {
+            q.push_back(pf(4));
+        }
+        assert_eq!(take_next_prefetch(&sh).map(|i| i.index), Some(4));
     }
 
     /// 单曲循环：表里每一项都是当前这首，起点一路跟着。

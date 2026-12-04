@@ -85,6 +85,62 @@ class Bridge(private val web: WebView) {
     }
 
     /**
+     * **网络车道**：`net_request` / `probe_audio_url` 专用。
+     *
+     * 2026-12-04 真机现场（华为 ALN-AL00）：播放中 `app_version` 要等 **3.7 秒**、
+     * 空闲时 23ms；`net_request` 到同一台 QQ 接口空闲时 155ms、播放中 4~6s。
+     * 也就是说「歌加载不出来」和「设置里点什么都要等半天」是**同一件事**：
+     * 取链/预取那几十个请求把 12 条共享线程全占了，队尾排到 5 秒预算之外，
+     * 前端判超时 → 提示「网络不稳」→ 再重试 → 队更长。
+     *
+     * 拆成独立车道之后：
+     *   · 设置、导入、扫描这些**人点一下就该动**的命令回到空池，立刻执行；
+     *   · 网络请求有自己的 24 条（全是 IO 等待，不占 CPU），预取 6 首也塞不满。
+     *
+     * 队列**有界**：宁可让排在末尾的那条快速失败（前端本来就有重试与兜底），
+     * 也不要把队列堆成几十秒——排队超时比拒绝更糟，因为它把「网慢」伪装成
+     * 「音源没有了」，用户无从判断。
+     */
+    private val netExec = java.util.concurrent.ThreadPoolExecutor(
+        24, 24, 30, java.util.concurrent.TimeUnit.SECONDS,
+        java.util.concurrent.ArrayBlockingQueue(256),
+        { r -> Thread(r, "shuyin-net").apply { isDaemon = true } },
+        java.util.concurrent.ThreadPoolExecutor.AbortPolicy(),
+    )
+
+    /**
+     * **交互车道**：拉起系统选择器 / 登录窗这类「等人操作」的命令。
+     *
+     * 这类命令的模型是「挂起线程等回调」：选目录/选歌单最长等 600 秒，
+     * 平台登录等 31 分钟（见 dispatch 里各自的 `latch.await`）。
+     * 它们原来跑在共享池里——用户点两三次「更改下载路径」，池里就有两三根线程
+     * 各睡十分钟，再叠上取链请求，整个 App 就「点什么都没反应」了。
+     *
+     * 所以单独一条可扩展车道：**阻塞多久都不影响别人**。
+     * 用 [uiBusy] 保证同一时刻只有一个选择器（Android 的 ActivityResult
+     * 只认最后一次请求，同时开两个必然有一个永远等不到回调）。
+     */
+    private val uiExec = Executors.newCachedThreadPool { r ->
+        Thread(r, "shuyin-ui").apply { isDaemon = true }
+    }
+    private val uiBusy = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** 网络请求计数（每 32 条记一次队列深度，见 [call]） */
+    private val netSeq = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** 交互命令的统一入口：同一时刻只放一个进去，剩下的立刻告诉用户 */
+    private fun uiLane(block: () -> Any?): Any? {
+        if (!uiBusy.compareAndSet(false, true)) {
+            throw IllegalStateException("已经有一个选择窗口打开着，请先完成或返回")
+        }
+        try {
+            return block()
+        } finally {
+            uiBusy.set(false)
+        }
+    }
+
+    /**
      * 走 [ctrl] 的命令：都是「用户按了一下，必须立刻生效」的。
      *
      * 判据不是命令大小，而是**延时的可见性**：暂停慢 1 秒用户就听出来了，
@@ -97,6 +153,22 @@ class Bridge(private val web: WebView) {
 
     /** 下载进度表：dest → [已写, 总量] */
     private val dl = ConcurrentHashMap<String, LongArray>()
+
+    /**
+     * 走 [netExec] 的命令：**只有出网**。
+     *
+     * 判据是「会阻塞在 socket 上」——这些才是把共享池占满的元凶。
+     */
+    private val NETWORK = setOf("net_request", "probe_audio_url")
+
+    /**
+     * 走 [uiExec] 的命令：会**等人操作**（系统选择器 / 登录窗 / 分享面板）。
+     *
+     * 共同特征：`latch.await` 少则几秒、多则 31 分钟，绝不能和取链、扫描抢线程。
+     */
+    private val INTERACTIVE = setOf(
+        "import_source_files", "download_pick_dir", "pick_playlist_file", "platform_login",
+    )
 
     init {
         PlaybackService.emit = { name, json -> emit(name, json) }
@@ -138,27 +210,58 @@ class Bridge(private val web: WebView) {
             JSONObject()
         }
         /*
-         * 分车道：控制命令 / 下载 / 其余（取链、搜索、扫描……）。
-         * 见 [ctrl] 与 [dlExec] 的注释——「暂停要等几秒」就是混道造成的。
+         * 分车道：控制 / 网络 / 交互（等人操作）/ 下载 / 其余（扫描等）。
+         * 见各车道的注释——「暂停要等几秒」「设置里点半天才弹框」都是混道造成的。
          */
         val lane = when {
             cmd in CONTROL -> ctrl
+            cmd in NETWORK -> netExec
+            cmd in INTERACTIVE -> uiExec
             cmd == "download_track" -> dlExec
             else -> pool
         }
-        lane.execute {
-            try {
-                val out = dispatch(cmd, args)
-                reply(id, true, encode(out))
-            } catch (e: Throwable) {
-                // 错误也要按 JSON 编码：前端会把它 JSON.parse 出来当提示文案
-                reply(id, false, JSONObject.quote(e.message ?: e.toString()))
+        /*
+         * 观测：网络车道排队深度。
+         *
+         * 这一轮排查最贵的一课是「没有数据」——真机上只看到「网络不稳」，
+         * 分不清是网慢、音源挂了还是自己把线程池挤爆了。记下来以后一眼能判：
+         * 队列深 = 自己堵自己（扩容/降预取）；队列空但请求慢 = 真网络问题。
+         * 每 32 条记一次，别把日志刷满。
+         */
+        if (cmd in NETWORK && netSeq.incrementAndGet() % 32 == 0) {
+            LockScreen.trace("net q=${netExec.queue.size} active=${netExec.activeCount} done=${netSeq.get()}")
+        }
+        try {
+            lane.execute {
+                try {
+                    /* 交互命令加一把「同时只许一个」的锁：系统只认最后一次 ActivityResult */
+                    val out = if (cmd in INTERACTIVE) uiLane { dispatch(cmd, args) } else dispatch(cmd, args)
+                    reply(id, true, encode(out))
+                } catch (e: Throwable) {
+                    // 错误也要按 JSON 编码：前端会把它 JSON.parse 出来当提示文案
+                    reply(id, false, JSONObject.quote(e.message ?: e.toString()))
+                }
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            /*
+             * 网络车道队列满（256 条在排队）。**立刻失败**，别排——
+             * 排队只会在 5 秒预算之外变成一个假的「取不到音源」。
+             * 前端收到这句会走它自己的重试/兜底，比烂在队列里强。
+             */
+            reply(id, false, JSONObject.quote("网络请求太密集，稍后重试"))
         }
     }
 
-    private fun reply(id: String, ok: Boolean, payload: String) {
-        val b64 = Base64.encodeToString(payload.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+    /**
+     * 日志里只写域名。
+     *
+     * 音源直链和平台接口的 URL 里带签名、token、cookie 片段，写进日志既长又敏感；
+     * 排障真正需要知道的只是「哪一家慢/哪一家 403」。
+     */
+    private fun hostOf(url: String): String =
+        url.substringAfter("://", url).substringBefore('/').take(48)
+
+    private fun reply(id: String, ok: Boolean, payload: String) {        val b64 = Base64.encodeToString(payload.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
         web.post {
             val js = "window.__syNative&&window.__syNative('$id',$ok,'$b64')"
             try { web.evaluateJavascript(js, null) } catch (_: Exception) {}
@@ -549,18 +652,50 @@ class Bridge(private val web: WebView) {
             req.optJSONObject("headers")?.let { h ->
                 for (k in h.keys()) headers[k] = h.optString(k)
             }
-            Http.request(
-                url = req.optString("url"),
-                method = req.optString("method", "GET"),
-                headers = headers,
-                body = if (req.has("body") && !req.isNull("body")) req.optString("body") else null,
-                timeoutMs = req.optInt("timeout", 10_000),
-                // 文件上传是 multipart 字节，不能走上面的文本字段（见 Http.request 的注释）
-                bodyB64 = if (req.has("bodyB64") && !req.isNull("bodyB64")) req.optString("bodyB64") else null,
-                wantBytes = req.optBoolean("wantBytes", false),
-            )
+            val url = req.optString("url")
+            val t0 = System.currentTimeMillis()
+            try {
+                Http.request(
+                    url = url,
+                    method = req.optString("method", "GET"),
+                    headers = headers,
+                    body = if (req.has("body") && !req.isNull("body")) req.optString("body") else null,
+                    timeoutMs = req.optInt("timeout", 10_000),
+                    // 文件上传是 multipart 字节，不能走上面的文本字段（见 Http.request 的注释）
+                    bodyB64 = if (req.has("bodyB64") && !req.isNull("bodyB64")) req.optString("bodyB64") else null,
+                    wantBytes = req.optBoolean("wantBytes", false),
+                ).also { r ->
+                    /*
+                     * 慢请求与非 2xx 都留一行。
+                     *
+                     * 2026-12-04 排「歌加载不出来」时，日志里只有前端那句
+                     * 「网络不稳」——分不清是网慢、接口 403、还是自己把线程池挤爆。
+                     * 记 host（不记完整 URL：里面带签名与 key）足够定位是哪家平台，
+                     * 也足够区分「3 秒才回」和「回了 404」。
+                     */
+                    val ms = System.currentTimeMillis() - t0
+                    val st = r.optInt("status", 200)
+                    if (ms > 2_500 || st >= 400) {
+                        LockScreen.trace("net ${ms}ms st=$st ${hostOf(url)}")
+                    }
+                }
+            } catch (e: Throwable) {
+                LockScreen.trace("net fail ${System.currentTimeMillis() - t0}ms ${hostOf(url)} ${e.message}")
+                throw e
+            }
         }
-        "probe_audio_url" -> Http.probe(a.optString("url"))
+        "probe_audio_url" -> {
+            val u = a.optString("url")
+            val t0 = System.currentTimeMillis()
+            Http.probe(u).also { r ->
+                val ms = System.currentTimeMillis() - t0
+                val st = r.optInt("status")
+                /* 0 = 连状态码都没拿到（DNS/连接失败）；403 是「地址失效」最常见的长相 */
+                if (ms > 2_500 || st >= 400 || st == 0) {
+                    LockScreen.trace("probe ${ms}ms st=$st got=${r.optInt("got")} ${hostOf(u)}")
+                }
+            }
+        }
         "local_audio_duration" -> Library.duration(a.optString("path"))
 
         /* ---- 版本 / 外链（更新弹窗用，和桌面端 check_update / open_url 对齐）---- */

@@ -455,9 +455,20 @@ object LockScreen {
      * 现在按天分文件、只留最近 3 天：用户报「昨天放完一首就停」时，
      * 最要紧的是能翻到昨天那份，而不是被今天的记录冲掉。
      * 想拿出来看走设置页「导出日志」，会复制到 `Download/疏音/` 下。
+     *
+     * **必须自己建目录**（2026-12-04 抓到的真 bug）：`File.appendText` 不会创建父目录，
+     * 而这个目录天生物不存在——于是 `trace()` 里那行 appendText 每次都抛
+     * FileNotFoundException，被 `catch (_: Throwable)` 吞掉。结果 74 处 trace
+     * 调用**一行都没落过盘**，设置页「导出日志」永远说「还没有日志可以导出」。
+     * 用户那句「导出日志不好使」不是排队，是这条路从来没通过。
      */
-    private fun logDir(): java.io.File? =
-        try { Sy.app.getExternalFilesDir(null)?.let { java.io.File(it, "logs") } } catch (_: Throwable) { null }
+    private fun logDir(): java.io.File? = try {
+        Sy.app.getExternalFilesDir(null)?.let { base ->
+            val dir = java.io.File(base, "logs")
+            if (!dir.exists()) dir.mkdirs()
+            if (dir.isDirectory) dir else null
+        }
+    } catch (_: Throwable) { null }
 
     private fun logFile(dir: java.io.File): java.io.File? {
         val day = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())

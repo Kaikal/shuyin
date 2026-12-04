@@ -252,6 +252,13 @@ export const KEYS = {
   sourcesDir: 'sources.dir',
   /** 被禁用的音源 id 列表 */
   sourcesOff: 'sources.disabled',
+  /**
+   * 音源体检结论（`Record<音源 id, HealthRecord>`，见 lib/sourceHealth.ts）。
+   *
+   * 单独存一条而不是塞进音源清单：清单是"用户导入了什么"（可备份可迁移），
+   * 体检是"这台机器最近观察到什么"，换机后不该跟着搬过去。
+   */
+  sourcesHealth: 'sources.health',
   /** 在线音质偏好（128k / 320k / flac …） */
   onlineQuality: 'playback.quality',
   /** 平台账号登录态（cookie + 昵称 + 头像；目前只有网易云） */

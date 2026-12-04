@@ -770,6 +770,12 @@ mod apple {
                     p.set_background(false);
                 }
                 crate::append_log(&h2, "app: entered foreground");
+                /*
+                 * 息屏期间原生接的几首，封面下载基本全废（后台网络被 iOS 掐）：
+                 * 卡片上留着「无封面」那一版。亮屏这一刻是免费的自救窗口——
+                 * 补一次当前这首的封面，用户不去打开 App 也能看到图。
+                 */
+                refetch_current_cover(&h2);
             });
             let name2 = ns("UIApplicationWillEnterForegroundNotification");
             let _: Retained<AnyObject> = objc2::msg_send![
@@ -1343,21 +1349,38 @@ mod apple {
     /// 为什么必须重推而不是只改图：`MPNowPlayingInfoCenter` 是整份覆盖的，
     /// 只有再走一次 `apply`（`reapply` 用 LAST 里的元信息）才会带上前一次
     /// 拿不到的那张 `artwork`。
+    ///
+    /// **失败必须能重试**（2026-12-04 用户报「息屏亮屏后封面不显示」）：
+    /// 原生接歌那一刻在后台，iOS 会把后台网络掐掉，第一次下载经常失败。
+    /// 以前这里用 `HashSet` 把网址永久标记成「试过了」，于是一首歌唱到底都不会
+    /// 再补 —— 用户只能重新打开 App（前端推本地路径）才有封面。
+    /// 现在记「上次尝试的时刻 + 失败次数」：60 秒后允许再试，连失 4 次才放弃
+    /// （真·坏链接不会无限起线程）。
     fn refetch_cover(cover: &str, playing: bool, pos: f64, dur: f64) {
-        use std::collections::HashSet;
+        use std::collections::HashMap;
         use std::sync::{Mutex, OnceLock};
-        static TRIED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-        let set = TRIED.get_or_init(|| Mutex::new(HashSet::new()));
+        const RETRY_GAP_MS: u64 = 60_000;
+        const MAX_FAILS: u32 = 4;
+        static TRIED: OnceLock<Mutex<HashMap<String, (u64, u32)>>> = OnceLock::new();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let set = TRIED.get_or_init(|| Mutex::new(HashMap::new()));
         {
             let Ok(mut g) = set.lock() else { return };
-            if !g.insert(cover.to_string()) {
-                return;
+            match g.get(cover) {
+                /* 刚试过、还没到重试窗口：这一次跳过 */
+                Some((at, _)) if now.saturating_sub(*at) < RETRY_GAP_MS => return,
+                Some((_, fails)) if *fails >= MAX_FAILS => return,
+                _ => {}
             }
-            /* 别让这张表无限长 */
             if g.len() > 128 {
                 g.clear();
-                g.insert(cover.to_string());
             }
+            /* 先记「正在试」，避免同一帧里连开好几个线程 */
+            let fails = g.get(cover).map(|(_, f)| *f).unwrap_or(0);
+            g.insert(cover.to_string(), (now, fails + 1));
         }
         let url = cover.to_string();
         std::thread::spawn(move || {
@@ -1368,6 +1391,39 @@ mod apple {
                 reapply(playing, pos, dur);
             }
         });
+    }
+
+    /// 回到前台时补一次封面。
+    ///
+    /// 息屏期间原生接的那几首，封面下载很可能全失败（后台网络被掐），
+    /// 卡片上于是没有图。用户亮屏但不打开 App 时，这是唯一能自救的时机
+    /// —— 只对**当前这一首**试一次，不扫历史。
+    pub fn refetch_current_cover(app: &AppHandle) {
+        let (pos, dur) = {
+            use tauri::Manager;
+            app.try_state::<crate::player::Player>()
+                .map(|pl| {
+                    let l = pl.state_lite();
+                    (l.2, l.3)
+                })
+                .unwrap_or((0.0, 0.0))
+        };
+        let Some((cover, playing)) = LAST.lock().ok().and_then(|g| {
+            g.as_ref()
+                .map(|i| (i.cover.clone(), PUSHED.load(std::sync::atomic::Ordering::Relaxed) == 1))
+        }) else {
+            return;
+        };
+        if cover.is_empty() || !cover_missing_on_disk(&cover) {
+            return;
+        }
+        crate::player::log(&format!("smtc: cover retry on foreground {}", cover));
+        /*
+         * 位置/时长取**原生真值**，不能填 0：`reapply` 把 pos/dur 原样交给
+         * `apply`，填 0 会让进度条归零、时长那一格消失——「补封面」不该顺手
+         * 把进度打回去。
+         */
+        refetch_cover(&cover, playing, pos, dur);
     }
 
     /// 一次性把远控命令挂到共享命令中心。
@@ -1593,6 +1649,15 @@ mod apple {
             put!("MPNowPlayingInfoPropertyDefaultPlaybackRate", num(1.0));
             let art = artwork(cover);
             let missing_art = art.is_none();
+            /*
+             * 真封面拿不到时补一张中立占位图（见 `coverart::placeholder` 的注释）。
+             *
+             * 不补会怎样：这份字典没 `artwork` 键，`setNowPlayingInfo` 整份覆盖，
+             * 卡上原来那张图就没了——用户看到「息屏亮屏后封面消失」。
+             * 补上之后卡片至少是完整的一块，真图下好会由 `refetch_cover` 的
+             * `reapply` 换回来。
+             */
+            let art = art.or_else(|| crate::coverart::placeholder().and_then(|p| artwork(&p)));
             if let Some(art) = art {
                 put!("artwork", art);
             }

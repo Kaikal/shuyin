@@ -73,6 +73,13 @@ export const IconTrash = wrap(<><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.2 4.5l.6 8.
 /** 导入：箭头落进托盘 */
 export const IconImport = wrap(<><path d="M8 2v7M5.4 6.6 8 9.2l2.6-2.6" /><path d="M2.8 11v1.6a1.2 1.2 0 0 0 1.2 1.2h8a1.2 1.2 0 0 0 1.2-1.2V11" /></>, '0 0 16 16')
 export const IconCheck = wrap(<path d="M3 8.2 6.5 11.7 13 4.8" />, '0 0 16 16')
+/** 音源体检：一条心电图折线（探活 / 有脉就活着） */
+export const IconPulse = wrap(
+  <>
+    <path d="M1.6 8h3L6.2 4l2.4 8 2-5.4.9 1.4h2.9" />
+  </>,
+  '0 0 16 16',
+)
 /** 收藏：五角星（收藏态由 CSS 填色） */
 export const IconStar = wrap(
   <path d="M8 2.1l1.86 3.77 4.16.6-3.01 2.94.71 4.14L8 11.59l-3.72 1.96.71-4.14L1.98 6.47l4.16-.6L8 2.1Z" />,

@@ -55,6 +55,21 @@ export interface SourceManagerOptions {
   verify?: (url: string, expect?: { duration?: number; title?: string }) => Promise<void>
 }
 
+/**
+ * 一次取链的结局，喂给上层的「音源体检」记账。
+ *
+ * 音源脚本能不能用，最硬的证据不是探活域名，而是「刚才真取到 / 真取不到」。
+ * 但这里只报事实，**判不判坏由上层决定**——「这首它没版权」也是失败，
+ * 拿它当脚本坏了会误伤（见 apps/desktop 的 sourceHealth.ts）。
+ */
+export interface SourceResultEvent {
+  sourceId: string
+  ok: boolean
+  /** 这次取的是哪首歌：同一首连试三次和「三首不同的歌都失败」不是一回事 */
+  songKey: string
+  error?: string
+}
+
 export interface GetUrlAttempt {
   sourceId: string
   sourceName: string
@@ -108,6 +123,16 @@ export class SourceManager {
   private timeoutMs: number
   private sources: LoadedSource[] = []
   private disabled = new Set<string>()
+  /**
+   * 体检判「失效」的音源。
+   *
+   * **不是禁用**：域名半边挂了不等于脚本废了，用户也还能手动切过去。
+   * 这里只做一件事——把它们排到降级链最后，别让一个死源每首都先吃掉
+   * 320ms 的错开窗 + 6s 预算，把能用的源挤到后面。
+   */
+  private unhealthy = new Set<string>()
+  /** 取链结果观察者（音源体检用）；不设就完全无副作用 */
+  onResult?: (e: SourceResultEvent) => void
   /** platform → 最近一次成功取链的音源 id，降级链按它优先 */
   private lastGood = new Map<PlatformSource, string>()
   private listeners = new Set<SourceManagerListener>()
@@ -166,6 +191,19 @@ export class SourceManager {
   setDisabled(ids: string[]) {
     this.disabled = new Set(ids)
     this.emit()
+  }
+
+  /** 设置「体检失效」名单（只影响链上的顺序，不影响能不能用） */
+  setUnhealthy(ids: string[]) {
+    const next = new Set(ids)
+    /* 没变化就别 emit：订阅方会 setState，无谓的 emit 会把设置页整块重渲染 */
+    if (next.size === this.unhealthy.size && [...next].every(id => this.unhealthy.has(id))) return
+    this.unhealthy = next
+    this.emit()
+  }
+
+  unhealthyIds(): string[] {
+    return [...this.unhealthy]
   }
 
   enabledIds(): string[] {
@@ -377,12 +415,23 @@ export class SourceManager {
     return QUALITY_ORDER.filter(q => set.has(q))
   }
 
-  /** 降级链顺序：最近成功的排最前，其余按加载顺序 */
+  /**
+   * 降级链顺序：最近成功的排最前，体检判失效的排最后，其余按加载顺序。
+   *
+   * `sort` 是稳定的，所以「既不成功过也没判失效」的那些彼此顺序不变。
+   */
   private chainFor(platform: PlatformSource): LoadedSource[] {
     const ready = this.getReadySourcesFor(platform)
     const lastId = this.lastGood.get(platform)
-    if (!lastId) return ready
-    return [...ready].sort((a, b) => (a.id === lastId ? -1 : b.id === lastId ? 1 : 0))
+    if (!lastId && !this.unhealthy.size) return ready
+    return [...ready].sort((a, b) => {
+      const ua = this.unhealthy.has(a.id) ? 1 : 0
+      const ub = this.unhealthy.has(b.id) ? 1 : 0
+      if (ua !== ub) return ua - ub
+      if (a.id === lastId) return -1
+      if (b.id === lastId) return 1
+      return 0
+    })
   }
 
   /* ---------------- 取播放链接 ---------------- */
@@ -475,6 +524,15 @@ export class SourceManager {
        * 在快速失败之后才愿意点「换源 / 重试」。
        */
       const budget = opts.budgetMs ?? 7_000
+      /*
+       * 体检记账用的「这首歌是谁」。只要**同一次播放里稳定**就够：
+       * 标题有就用标题（搜索兜底那条路一定带），没有就退到原始对象的头部。
+       */
+      const songKey = (() => {
+        let raw = ''
+        try { raw = String(JSON.stringify(musicInfo ?? '')).slice(0, 160) } catch { raw = '' }
+        return `${opts.expectTitle ?? ''}|${raw}`
+      })()
       const hardTimer = setTimeout(() => {
         if (done) return
         done = true
@@ -513,14 +571,21 @@ export class SourceManager {
             if (timer) clearTimeout(timer)
             // 记住「这个平台用哪个源成功过」，下次它排最前
             this.lastGood.set(platform, hit.sourceId)
+            this.onResult?.({ sourceId: hit.sourceId, ok: true, songKey })
             finish(() => resolve(hit))
           },
           (e: unknown) => {
+            const emsg = e instanceof Error ? e.message : String(e)
             attempts.push({
               sourceId: src.id,
               sourceName: src.name,
-              error: e instanceof Error ? e.message : String(e),
+              error: emsg,
             })
+            /*
+             * 只报「这一源这一档没成」，**不在这里判对错**。
+             * 版权没拿到、音质档不支持，同样是失败——那是上游按错误文案分的活。
+             */
+            this.onResult?.({ sourceId: src.id, ok: false, songKey, error: emsg })
             if (e instanceof SoftVerifyError) {
               soft = { url: e.url, sourceId: src.id, sourceName: src.name, quality: e.quality }
             }
@@ -535,6 +600,8 @@ export class SourceManager {
                */
               if (opts.allowUnverified && soft) {
                 this.lastGood.set(platform, soft.sourceId)
+                /* 出得来链就算这个源活着：体检那边据此解除「失效」标记 */
+                this.onResult?.({ sourceId: soft.sourceId, ok: true, songKey })
                 finish(() => resolve({ ...soft!, unverified: true }))
                 return
               }

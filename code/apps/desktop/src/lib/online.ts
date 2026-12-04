@@ -24,6 +24,7 @@ import { bridge } from './bridge'
 import { KEYS, settings } from './settings'
 import { bootPlatformAccounts, cookieOf, setProfileLoader, accountOf } from './platformAccount'
 import { bareTitle, titleMismatch, versionMismatch } from './titleMatch'
+import * as sourceHealth from './sourceHealth'
 
 /* ------------------------------------------------------------------ */
 /* 单例                                                                */
@@ -229,6 +230,20 @@ export const sourceManager = new SourceManager({
     }
   },
 })
+
+/*
+ * 音源体检接线（见 lib/sourceHealth.ts）。
+ *
+ * 两条线，方向相反：
+ *   · 取链的**真实结局** → 体检记账（最硬的证据，能抓到「域名活着但接口挂了」）；
+ *   · 体检判出的**失效名单** → SourceManager，只用来把它们排到降级链末尾。
+ *
+ * 两边互不 import：体检模块不认识 SourceManager，这里做唯一的粘合点。
+ */
+sourceHealth.bindTargets(() =>
+  sourceManager.list().map(s => ({ id: s.id, name: s.name, outbound: s.outbound })))
+sourceManager.onResult = e => sourceHealth.note(e)
+sourceHealth.subscribe(() => sourceManager.setUnhealthy(sourceHealth.downIds()))
 
 /**
  * 「一条音源都没有」——没导入，或者导入了但全被关掉。

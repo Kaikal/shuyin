@@ -25,7 +25,8 @@ import { bridge } from '../lib/bridge'
 import { getPreferredQuality, qualityLabel, QUALITY_CHOICES, setPreferredQuality, sourceManager } from '../lib/online'
 import { usePlayer } from '../lib/PlayerProvider'
 import { KEYS, settings } from '../lib/settings'
-import { IconFolder, IconImport, IconRefresh, IconTrash } from './icons'
+import * as sourceHealth from '../lib/sourceHealth'
+import { IconFolder, IconImport, IconPulse, IconRefresh, IconTrash } from './icons'
 import { Modal } from './Modal'
 import { ChipMenu } from './ChipMenu'
 import { HelpTip } from './HelpTip'
@@ -76,6 +77,16 @@ export function SourcesSection() {
   /** 仓库目录预检结果：非空时弹窗切到「确认导入」这一步 */
   const [repoItems, setRepoItems] = useState<Array<{ name: string; url: string }> | null>(null)
   const [repoLabel, setRepoLabel] = useState('')
+  /**
+   * 体检结论快照（`Record<源 id, HealthRecord>`）。
+   *
+   * 不能直接读 `sourceHealth.recordOf`——那个对象是原地改的，React 看不见变化。
+   * 订阅里重建一份快照，`verdictOf` 在渲染时再算：它依赖 `okAt` 的 30 分钟窗口，
+   * 快照时间点算出来的结果会过期。
+   */
+  const [health, setHealth] = useState<Record<string, sourceHealth.HealthRecord>>({})
+  /** 体检进度：null = 没在跑 */
+  const [probing, setProbing] = useState<{ done: number; total: number } | null>(null)
 
   /* 数据目录 / 禁用列表：从存档或应用目录来（音质已挪到「播放」页，见 QualitySection） */
   useEffect(() => {
@@ -93,6 +104,40 @@ export function SourcesSection() {
     setSources(s.sources)
     setLoading(s.loading)
   }), [])
+
+  /** 订阅体检结论（体检模块自己会在后台改记录，比如取链失败后补一次探测） */
+  useEffect(() => {
+    void sourceHealth.load()
+    return sourceHealth.subscribe(() => {
+      const next: Record<string, sourceHealth.HealthRecord> = {}
+      for (const s of sourceManager.list()) {
+        const r = sourceHealth.recordOf(s.id)
+        if (r) next[s.id] = { ...r }
+      }
+      setHealth(next)
+    })
+  }, [])
+
+  const runCheck = useCallback(async (ids: string[] = []) => {
+    setMsg(null)
+    setProbing({ done: 0, total: 0 })
+    try {
+      await sourceHealth.check(ids, (done, total) => setProbing({ done, total }))
+      const scope = ids.length ? ids : sourceManager.list().map(s => s.id)
+      const vs = scope.map(id => sourceHealth.verdictOf(sourceHealth.recordOf(id)))
+      const down = vs.filter(v => v === 'down').length
+      const weak = vs.filter(v => v === 'weak').length
+      setMsg(down
+        ? { text: `体检完成：${down} 个音源域名已失效${weak ? `，${weak} 个可疑` : ''}`, bad: true }
+        : weak
+          ? { text: `体检完成：${weak} 个音源可疑（域名部分不可达）` }
+          : { text: '体检完成：域名都能访问' })
+    } catch (e) {
+      setMsg({ text: e instanceof Error ? e.message : String(e), bad: true })
+    } finally {
+      setProbing(null)
+    }
+  }, [])
 
   const reloadAll = useCallback(async (target?: string) => {
     if (!dataDir) return
@@ -275,6 +320,8 @@ export function SourcesSection() {
     bad: sources.filter(s => s.status === 'error').length,
     loading: sources.filter(s => s.status === 'loading').length,
   }
+  /** 体检判失效的个数（只影响概览那句话，不影响上面三个数字的口径） */
+  const downCount = sources.filter(s => sourceHealth.verdictOf(health[s.id]) === 'down').length
 
   return (
     <section className="set-group" data-pane="source" data-sec="sources">
@@ -307,7 +354,10 @@ export function SourcesSection() {
             ? '还没导入音源：搜索、歌单、歌词照常可用，点播放时才需要它'
             : stat.ready === 0
               ? '当前没有可用音源，在线歌曲点播放会提示'
-              : '音源只负责取播放直链，搜索 / 歌单 / 歌词走平台官方接口'}
+              : downCount > 0
+                /* 失效的源还在链上、还能手动选，所以这里说的是「排到末尾」而不是「已禁用」 */
+                ? `${downCount} 个音源的域名已失效，取链时排到最后（仍可在列表里手动停用 / 删除）`
+                : '音源只负责取播放直链，搜索 / 歌单 / 歌词走平台官方接口'}
         </p>
       </div>
 
@@ -344,6 +394,9 @@ export function SourcesSection() {
             <span className="set-sub">改脚本后点「重新加载」生效</span>
           </span>
         <span className="set-ctl src-maint">
+          <button className="ghost-btn" disabled={!sources.length || !!probing} onClick={() => void runCheck()}>
+            <IconPulse width={13} height={13} /> {probing ? `体检中 ${probing.done}/${probing.total || '…'}` : '音源体检'}
+          </button>
           <button className="ghost-btn" disabled={!dataDir || loading} onClick={() => void reloadAll()}>
             <IconRefresh width={13} height={13} /> 重新加载
           </button>
@@ -366,8 +419,16 @@ export function SourcesSection() {
       <div className="src-list">
         {sources.map(s => {
           const off = disabled.includes(s.id)
+          const rec = health[s.id]
+          const hv = sourceHealth.verdictOf(rec)
+          const hvLabel = hv === 'ok' ? '正常' : hv === 'weak' ? '可疑' : hv === 'down' ? '失效' : ''
+          const busyCheck = sourceHealth.isChecking(s.id)
           return (
-            <div key={s.id} className={'src-item' + (s.status === 'error' ? ' bad' : '') + (off ? ' off' : '')}>
+            <div
+              key={s.id}
+              className={'src-item' + (s.status === 'error' ? ' bad' : '') + (off ? ' off' : '')
+                + (hv === 'down' ? ' unhealthy' : '')}
+            >
               <div className="src-main">
                 <div className="src-name">
                   {s.name}
@@ -375,6 +436,11 @@ export function SourcesSection() {
                   <span className={'src-state ' + s.status}>
                     {s.status === 'ready' ? '可用' : s.status === 'loading' ? '加载中' : '故障'}
                   </span>
+                  {hvLabel && (
+                    <span className={'src-health ' + hv} title={sourceHealth.reasonOf(rec)}>
+                      {busyCheck ? '体检中' : hvLabel}
+                    </span>
+                  )}
                 </div>
                 <div className="src-sub">
                   {s.status === 'error'
@@ -383,6 +449,13 @@ export function SourcesSection() {
                       ? s.supports.map(x => x.source).join(' · ')
                       : '未声明支持的平台'}
                 </div>
+                {/*
+                 * 结论的依据。只在「有话说」时出现：正常的不写，省得每行都挂一句废话。
+                 * 判「失效」时这段是用户唯一能看懂「凭什么灰了」的地方，必须给全。
+                 */}
+                {(hv === 'weak' || hv === 'down') && (
+                  <div className={'src-health-note ' + hv}>{sourceHealth.reasonOf(rec)}</div>
+                )}
                 {s.outbound.length > 0 && (
                   <div className="src-out" title={s.outbound.join('\n')}>
                     会外联：{s.outbound.slice(0, 4).join('、')}{s.outbound.length > 4 ? ' 等' : ''}
@@ -392,6 +465,9 @@ export function SourcesSection() {
               <div className="src-acts">
                 <button className="ghost-btn" disabled={busy === s.id} onClick={() => void reloadAll(s.id)}>
                   {busy === s.id ? '重试中…' : '重试'}
+                </button>
+                <button className="ghost-btn" disabled={busyCheck || !!probing} onClick={() => void runCheck([s.id])}>
+                  {busyCheck ? '体检中' : '体检'}
                 </button>
                 <button className="ghost-btn" onClick={() => toggle(s.id)}>
                   {off ? '启用' : '停用'}

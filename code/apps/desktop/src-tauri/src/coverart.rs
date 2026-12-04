@@ -53,6 +53,43 @@ pub fn resolve(cover: &str) -> Option<Art> {
     art
 }
 
+/// 一张「没有封面」时用的中立占位图（深灰渐变 + 一道圆环），生成一次后落盘复用。
+///
+/// 为什么需要它：`MPNowPlayingInfoCenter` 的 nowPlayingInfo 是**整份覆盖**的，
+/// 某一次推过去的字典里没有 `artwork`，系统卡上原本那张图就被抹掉了。
+/// 原生接歌那一刻在后台，封面还没下到本地——这一推就是「无图」，
+/// 用户看到的是「息屏亮屏后专辑封面不见了」（2026-12-04）。
+/// 给一张中性的灰图，至少不会白成一块，也不会像「沿用上一首封面」那样张冠李戴。
+pub fn placeholder() -> Option<String> {
+    let dir = std::env::temp_dir().join("shuyin-art");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("placeholder.png");
+    if std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false) {
+        return Some(path.to_string_lossy().to_string());
+    }
+    const N: u32 = 512;
+    let c = N as f32 / 2.0;
+    let mut img = image::RgbaImage::new(N, N);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        let dx = x as f32 + 0.5 - c;
+        let dy = y as f32 + 0.5 - c;
+        /* 归一化半径：0 = 正中，1 = 四角 */
+        let r = (dx * dx + dy * dy).sqrt() / c;
+        /* 径向渐变底：中心略亮，压着锁屏的纯黑背景也不至于看不见 */
+        let mut v = 0.17 - 0.07 * r.min(1.0);
+        /* 一圈细环，给个「这里是封面位」的暗示 */
+        if (r - 0.42).abs() < 0.012 {
+            v = 0.60;
+        }
+        let b = (v * 255.0).round().clamp(0.0, 255.0) as u8;
+        *px = image::Rgba([b, b, b.saturating_add(6), 255]);
+    }
+    image::DynamicImage::ImageRgba8(img)
+        .save_with_format(&path, image::ImageFormat::Png)
+        .ok()?;
+    Some(path.to_string_lossy().to_string())
+}
+
 fn is_remote(s: &str) -> bool {
     s.starts_with("http://") || s.starts_with("https://")
 }
@@ -162,6 +199,20 @@ mod tests {
     fn empty_cover_is_none() {
         assert!(resolve("").is_none());
         assert!(resolve("   ").is_none());
+    }
+
+    /// 占位图必须生成得出来、且是一张真图（不是 0 字节）。
+    /// 它只在「真封面拿不到」时兜底，生成失败也不该让播放停下——所以这里
+    /// 只断言一次生成成功，调用方那边是 `Option` 兜住的。
+    #[test]
+    fn placeholder_is_generated() {
+        let p = placeholder().expect("占位图应该能生成");
+        assert!(std::path::Path::new(&p).is_file());
+        assert!(std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0) > 1000);
+        /* 第二次直接命中磁盘那份 */
+        assert_eq!(placeholder().as_deref(), Some(p.as_str()));
+        /* 能当封面用（artwork 走的就是这条） */
+        assert!(resolve(&p).is_some());
     }
 
     #[test]

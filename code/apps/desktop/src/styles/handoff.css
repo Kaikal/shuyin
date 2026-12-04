@@ -2514,6 +2514,8 @@ html[data-shell='phone'] .settings-page .src-name {
   line-height: 1.35;
 }
 html[data-shell='phone'] .settings-page .src-name .src-state { flex: none; }
+html[data-shell='phone'] .settings-page .src-name .src-health { flex: none; font-size: 10.5px; padding: 3px 7px; }
+html[data-shell='phone'] .settings-page .src-health-note { font-size: 11px; line-height: 1.5; }
 html[data-shell='phone'] .settings-page .src-ver { font-size: 10.5px; }
 html[data-shell='phone'] .settings-page .src-sub { font-size: 11.5px; margin-top: 5px; }
 html[data-shell='phone'] .settings-page .src-out { font-size: 10.5px; margin-top: 4px; line-height: 1.4; }

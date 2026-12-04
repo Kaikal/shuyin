@@ -2361,6 +2361,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    */
   const pfSentSig = useRef('')
   const pfSentAt = useRef(0)
+  /**
+   * 上一次「算预告表」时队列里都有哪些歌（只比 id，不含下标）。
+   *
+   * 队列内容真变了（换歌单 / 重排 / 删歌）就把原生那张表清掉——见下面那条 effect。
+   * `null` = 还没比过（首帧），别拿空串去和真队列比。
+   */
+  const pfQueueFp = useRef<string | null>(null)
   const queueRef = useRef(queueState)
   /*
    * 镜像只在**状态真的变化之后**对齐，不在渲染期赋值。
@@ -2490,12 +2497,30 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         const i = cursor++
         if (i >= plan.length || seq !== prefetchSeq.current) return
         const t = plan[i].track
+        /*
+         * 封面要么给**本地已落盘的绝对路径**，要么给网址，但绝不给空串。
+         *
+         * 原生曲终接歌发生在后台（WebView 早冻住了），封面只能由它自己下载
+         * （`coverart::resolve`，6 秒超时）。iOS 后台网络一掐，这次下载就失败，
+         * 随后 `smtc::apply` 推的是一份**没有 artwork** 的整份覆盖 —— 系统卡上的
+         * 封面直接被抹掉，要等用户重新打开 App（前端推本地路径）才回来。
+         * 2026-12-04 用户报的「息屏亮屏后封面不显示，除非再次打开应用」就是它。
+         *
+         * 所以这里优先给本地副本（读文件必成），没副本的顺手让它落盘
+         * （`rememberCover(url, 0)` 立即下载，下一轮递表就能给路径了）。
+         *
+         * 另外 `??` 挡不住空串：`t.cover` 是 `''` 时会直接落到原生手里，
+         * `resolve("")` 返回 None，和没封面一模一样。这里用 `||`，一次筛干净。
+         */
+        const imgUrl = t.cover || effectiveSong(t.id)?.img || ''
+        const coverPath = cachedCoverPath(imgUrl)
+        if (imgUrl && !coverPath) rememberCover(imgUrl, 0)
         const head = {
           index: plan[i].index,
           title: t.title,
           artist: t.artist,
           album: t.album,
-          cover: t.cover ?? effectiveSong(t.id)?.img ?? '',
+          cover: coverPath || imgUrl,
           fav: favs.has(t.id),
           duration: t.duration || 0,
         }
@@ -2744,6 +2769,24 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     if (!isAndroid && !isIOS) return
     window.clearTimeout(prefetchTimer.current)
     /*
+     * **队列内容换了 → 原生手里那张表当场作废，不能等新表算出来。**
+     *
+     * 2026-12-04 用户报「音频和歌曲信息对不上」：切到 1314 首新歌单后，
+     * 这一轮 `buildPrefetch` 被 iOS 冻死（`pf 换歌打断 … 旧=0` 隔了 20 分钟才出现），
+     * 原生一直攥着上一张歌单 `base=15` 的表，曲终照着它接 → 声音是旧歌单第 16 首，
+     * 界面按新队列显示第 16 首。现在两头都堵：原生那边 `base > cur` 一律作废，
+     * 这边在「队列内容变了」的第一时间把表清空（同步 IPC，冻结前一定落得下）。
+     *
+     * 指纹**不含 index**：切一首歌不会换队列，表还能用；只有歌单/顺序/删除真的变了
+     * 才清，免得每换一首就白扔一批已经取到的直链。
+     */
+    const fp = queueRef.current.queue.map(t => t.id).join(',')
+    if (pfQueueFp.current !== null && pfQueueFp.current !== fp) {
+      void bridge.trace(`pf 清表 换队列 旧=${pfQueueFp.current.length}字 新=${fp.length}字`)
+      void bridge.invoke('next_prefetch', { items: [], base: null }).catch(() => { /* 桌面端没有这条命令 */ })
+    }
+    pfQueueFp.current = fp
+    /*
      * **不再要求「当前这首已经出声」**（2026-12-04 定案，`app-2026-12-04(2).log`）。
      *
      * 原来这里 `if (!snapshot.playing) return`：用户跳着点歌（第 8 首 → 第 12 首）时，
@@ -2821,6 +2864,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           })
           .filter(Boolean) as unknown as Array<Record<string, unknown>>
         if (!items.length) return
+        /*
+         * 递过去了没有，必须留痕。
+         *
+         * 2026-12-04 的日志里，切到 1314 首的新歌单后**一条 `chain recv` 都没有**
+         * （还停在 41 首那张旧原料上）。原生 relay 于是按旧原料「找当前下标那一项」，
+         * 新队列的 16 和旧歌单的 16 撞上 —— 一样的错歌。
+         * 这条日志和原生的 `chain recv` 成对看，能立刻分清「前端没发」还是「发太大被丢」。
+         */
+        const t0 = Date.now()
+        const approx = JSON.stringify(items).length
         await bridge.invoke('native_chain', {
           payload: {
             scripts: nativeScripts(),
@@ -2829,11 +2882,37 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             /* 走到窗口末尾回到第一项：队列本来就会回绕，原生据此永远接得下去 */
             loop: true,
           },
-        }).catch(() => { /* 桌面端没有这条命令时静默 */ })
-      } catch {
+        }).then(
+          () => { void bridge.trace(`chain push items=${items.length} ~${approx}字 ${Date.now() - t0}ms`) },
+          (e: unknown) => {
+            void bridge.trace(`chain push 失败 items=${items.length} ~${approx}字 ${Date.now() - t0}ms ${(e as Error)?.message ?? String(e)}`)
+          },
+        )
+      } catch (e) {
         /* 原料凑不齐不影响正常播放：原生接不上会退回老路 */
+        void bridge.trace(`chain push 出错 ${(e as Error)?.message ?? String(e)}`)
       }
   }, [onlineQuality, advance])
+
+  /**
+   * 把原生的「取链原料」清空。
+   *
+   * 换歌单时必须做：原料表里是**上一张歌单**的歌（`index` 从 0 排），
+   * 原生 relay 找「当前下标那一项」时，两条队列的下标会撞在一起，接出来是
+   * 别的歌（2026-12-04 用户报的「音频和歌曲信息对不上」）。
+   *
+   * 清空之后原生 relay 只会打一句 `relay 无下一项 … chain=0` 然后把局面交回
+   * 前端 —— 宁可短暂接不上，也不能放错歌。
+   */
+  const clearChain = useCallback(() => {
+    if (!isIOS) return
+    void bridge.invoke('native_chain', {
+      payload: { scripts: [], cookies: {}, items: [], loop: false },
+    }).then(
+      () => { void bridge.trace('chain 清空（换队列）') },
+      () => { /* 桌面端没有这条命令 */ },
+    )
+  }, [])
 
   /*
    * 最新一版挂到 ref：`visibilitychange` 那条 effect 是空依赖，拿不到新闭包。
@@ -3478,8 +3557,22 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     loadedRef.current = trackKey(t)
     resumePos.current = 0
     commitQueue(rest)
+    /*
+     * **换歌单这一拍就把原生那张预告表清空**（同步 IPC，不等下一轮取链）。
+     *
+     * 用户点「播放全部」时一定在前台，这一句发得出去；而下一轮 `buildPrefetch`
+     * 要 await 取链，点完就熄屏的话它可能整轮卡在后台。
+     * 旧表留着会怎样：原生曲终按 `base=旧下标` 的表接歌 —— 新队列从 0 起、
+     * 旧表每一项都大于 0，`take_next_prefetch` 里「摘掉 ≤ cur」一条都摘不掉，
+     * 队头被当成本队列的下一首，**声音是上一张歌单的歌**（2026-12-04 用户报的
+     * 「音频和歌曲信息对不上」）。原生侧也已加 `base > cur` 整表作废兜底。
+     */
+    void bridge.invoke('next_prefetch', { items: [], base: null }).catch(() => { /* 桌面端没有这条命令 */ })
+    pfQueueFp.current = rest.queue.map(x => x.id).join(',')
+    /* 取链原料同理：旧的原料是上一张歌单的歌，下标会和新队列撞上（见 clearChain） */
+    clearChain()
     startLoad(t, rest.index, { why: 'list' })
-  }, [])
+  }, [clearChain])
 
   /**
    * 单曲播放：**插到当前播放的下一首**再播，不替换队列。
