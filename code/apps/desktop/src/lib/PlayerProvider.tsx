@@ -630,6 +630,19 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    */
   const seekGuard = useRef<{ target: number; until: number } | null>(null)
   /**
+   * 切歌之后、原生认账之前的「位置闸门」。
+   *
+   * `startLoad` 会在点下去那一拍把进度条拉回 0，但 `player://state` 是 250ms 一帧
+   * 接着推的，而这时原生手里装的还是**上一首**——每一帧都带着上一首的位置。
+   * 于是刚归零的进度条在半秒内被推回原处，用户看到的就是「切歌了进度条没动」；
+   * 更糟的是取链慢/失败时 `salvage` 会拿 `snapshot.position` 当续播点，
+   * 上一首的 1:30 就变成新歌的起点 —— **从中间开始播**。
+   *
+   * 所以归零的同时立牌，直到原生报出这一首的 `index` 才把位置交回给它。
+   * 墙钟计时（`Date.now`）：挂起期间照走，不会因为进程被冻而永久卡住。
+   */
+  const posGate = useRef<{ index: number; until: number }>({ index: -1, until: 0 })
+  /**
    * 「这一首取链失败了」的记录，专供**网络恢复后自动重来一次**。
    *
    * 断网 / 刚重连那几秒里，所有平台的搜索都会超时（真机日志：
@@ -837,7 +850,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      */
     if (!opts?.restore && !opts?.startAt) {
       seekGuard.current = null
+      /*
+       * 立牌：从这一拍起，原生帧里的 position 一律不作数，直到它报出这一首。
+       * 20 秒是取链的最坏预算（单轮 ≤11s）+ 起播缓冲，再久就是原生没认账，
+       * 那时候宁可让它自己报位置，也不能把进度条钉死在 0。
+       */
+      posGate.current = { index, until: Date.now() + 20_000 }
       commitSnapshot({ ...snapRef.current, position: 0, duration: track.duration || 0, buffered: 0 })
+    } else {
+      /* 带 startAt / restore 的轮次本来就要停在指定位置，别让上一轮的牌继续生效 */
+      posGate.current = { index: -1, until: 0 }
     }
     /*
      * `startAt` 支持函数形式：**在真正下发的那一刻**再取位置。
@@ -1663,6 +1685,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           if (p.error) setLastError(p.error)
           return
         }
+        /* 帧里的时长默认作数；切歌闸门期间会被换成新歌的（见下） */
+        let durShown = p.duration
         if (!scrubRef.current) {
           /*
            * seek 之后的位置：三个信号一起判。
@@ -1685,6 +1709,44 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             }
           }
           /*
+           * 切歌闸门（见 posGate）：原生报出这一首之前，帧里的 position 全是上一首的旧账。
+           *
+           * 两种情形要分开：
+           *   · 用户此刻在拖进度（`seekGuard` 还在）—— 那是他主动要的位置，闸门让路；
+           *   · 否则一律压成 0，**把「从中间开始播」的地基也一起拆掉**：
+           *     `salvage` 重试是按 `snapshot.position` 续播的，这里的值干净了，
+           *     失败换源重试就是从 0 起，不会再接着上一首的 1:30 往下唱。
+           */
+          if (!seekGuard.current) {
+            const pg = posGate.current
+            if (pg.until > Date.now()) {
+              /*
+               * 只认「下标对上 **且** 位置已经从头起」两条同时成立。
+               *
+               * 只比下标不够：安卓的 `index` 在 `setQueue`/`play` 那一刻就换成了新歌，
+               * 而真正换源还要等解码器重开——这段里帧里的 index 是新的、position
+               * 还是上一首的 85 秒（真机抓过 `state=2 position=85000`）。
+               * 照 index 就解除，等于闸门从没关过。
+               */
+              if (p.index === pg.index && p.position < 5) {
+                /* 原生认下这一首、而且是从头起的：位置从此它说了算 */
+                posGate.current = { index: -1, until: 0 }
+                pos = p.position
+              } else {
+                pos = 0
+                /*
+                 * 时长同理：这一帧的 `duration` 还是上一首的，照着它画进度条，
+                 * 新歌第 3 秒会显示成「已播 3/230」里那个 230 是别人的。
+                 * 用 `startLoad` 写进去的新歌时长顶住，等原生认账再交回去。
+                 */
+                durShown = snapRef.current.duration
+              }
+            } else if (pg.until !== 0) {
+              /* 超时没兑现：别把进度条永久钉在 0 */
+              posGate.current = { index: -1, until: 0 }
+            }
+          }
+          /*
            * **手指还在屏幕上就别推位置了。**
            *
            * `snapshot` 是**整个应用**共用的上下文：位置一变，`Ctx.Provider` 的 value
@@ -1697,12 +1759,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
            * 播放态 / 时长 / 缓冲这些「变了要马上反映」的字段照旧提交。
            */
           if (userActive(400)) {
-            commitSnapshot({ ...snapRef.current, playing: settlePlaying(p.playing), duration: p.duration, volume: p.volume, buffered: p.buffered ?? 0 })
+            commitSnapshot({ ...snapRef.current, playing: settlePlaying(p.playing), duration: durShown, volume: p.volume, buffered: p.buffered ?? 0 })
           } else {
-            commitSnapshot({ ...snapRef.current, playing: settlePlaying(p.playing), position: pos, duration: p.duration, volume: p.volume, buffered: p.buffered ?? 0 })
+            commitSnapshot({ ...snapRef.current, playing: settlePlaying(p.playing), position: pos, duration: durShown, volume: p.volume, buffered: p.buffered ?? 0 })
           }
         } else {
-          commitSnapshot({ ...snapRef.current, playing: settlePlaying(p.playing), duration: p.duration, volume: p.volume, buffered: p.buffered ?? 0 })
+          commitSnapshot({ ...snapRef.current, playing: settlePlaying(p.playing), duration: durShown, volume: p.volume, buffered: p.buffered ?? 0 })
         }
         /*
          * 播放失败：**弹提示之外，必须有人接着往下走**。
