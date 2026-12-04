@@ -21,7 +21,7 @@ import { favRecOf, useFavs } from './favTracks'
 import { recordHistory } from './history'
 import {
   coverForTrack, effectiveSong, ensureRegistry, forgetSubstitute, getPreferredQuality, isCacheCopyTrack, isOnlineTrack, nativeChainItem,
-  nativeCookies, nativeScripts, NoSourceError, onlineLyric, pinSongs,
+  nativeCookies, nativeScripts, NoSourceError, noteQualityWorks, onlineLyric, pinSongs,
   qualityDropMatters, resolvePlayUrl, songOf, sourceManager, trackOfId,
   usableQualities,
 } from './online'
@@ -450,6 +450,23 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    * 全局偏好只由「设置 → 播放 → 优先音质」改。
    */
   const qualityPickRef = useRef<Map<string, string>>(new Map())
+  /**
+   * 最近一次**真的取到链并播起来**的档位。
+   *
+   * 音质切换失败时要靠它回退：`onlineQuality` 在切换开始时就被置 null 了，
+   * 拿它当 prev 常常是空的——回退没有落点，只能整首跳过
+   * （2026-12-04「选了母带，一首都加载不出来，直接就跳了」）。
+   */
+  const lastGoodQualityRef = useRef<string | null>(null)
+  /**
+   * 「短曲终」计数（trackKey → 次数）。
+   *
+   * 元数据说 178 秒的歌，原生在 21 秒处报 EOF——拉流中途断开时 rodio 会把它
+   * 当成自然结束。照常规 advance 就是用户说的「播放一半突然停了、直接跳走」
+   * （2026-12-04 日志 `end idx=1 pos=21.57/178.20`）。这种要**换源续播**，
+   * 换两次还短才认命跳下一首。
+   */
+  const shortEnd = useRef<{ key: string; n: number }>({ key: '', n: 0 })
   /**
    * 当前在线曲目已失败的音源 id（换源时排除，避免反复试同一个死源）。
    * 带上曲目标识：换歌必须复位，否则会一直排除上一个曲目的失败源。
@@ -951,7 +968,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
          */
         void cachedAudioQuality(track.id)
           .then(q => qualityPickRef.current.get(track.id) ?? q ?? getPreferredQuality())
-          .then(q => { if (seq === onlineSeq.current) setOnlineQuality(q) })
+          .then(q => {
+            if (seq !== onlineSeq.current) return
+            setOnlineQuality(q)
+            /* 缓存里存着这份 = 这个档位以前确实取到过 */
+            if (q) { lastGoodQualityRef.current = q; noteQualityWorks(track.id, q) }
+          })
           .catch(() => {})
         loadedRef.current = trackKey(track)
         void bridge.playFile(hit, index, { ...opts, startAt: startAtNow(), autoplay: (opts?.autoplay ?? true) && !autoCancel.current, epoch: ep })
@@ -992,6 +1014,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           setOnlineSource(r.unverified ? `${r.sourceName} · 未校验` : r.sourceName)
           // 存原始 key（320k / flac …）：音质下拉的 option value 用它，存中文标签会对不上
           setOnlineQuality(r.quality)
+          /* 「这档真的取到过」是菜单最硬的依据（平台声明经常缺档，脚本声明普遍虚高） */
+          lastGoodQualityRef.current = r.quality
+          noteQualityWorks(track.id, r.quality)
           setOnlineVia(r.switched ? r.platformName : null)
           /*
            * 兜底到的音频，歌手可能不是原曲目的人（翻唱 / 重制）。
@@ -1798,7 +1823,34 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             queueRef.current = { ...queueRef.current, index: up }
             setQueueState(s => (s.index === up ? s : { ...s, index: up }))
           }
-          if (typeof at === 'number' && at >= 0 && up == null && at !== cur) {
+          /*
+           * **短曲终 = 流被截断，不是这首放完了。**
+           *
+           * 2026-12-04 日志：`end idx=1 pos=21.57/178.20`——元数据 178 秒的歌在
+           * 21 秒处报 EOF（拉流中途断开时 rodio 会当成自然结束）。照常规 advance
+           * 就是用户说的「播放一半突然停了，接着就跳下一首」。这里交给 salvage：
+           * 换源、从断点续播；同一条链换两次都短才认命跳走。
+           */
+          const dur = p.duration || 0
+          const posS = p.position || 0
+          let shortHandled = false
+          if (up == null && dur > 45 && posS > 3 && posS < dur - 15) {
+            const t0 = queueRef.current.queue[queueRef.current.index]
+            const k = t0 ? trackKey(t0) : ''
+            const g = shortEnd.current
+            const n = g.key === k ? g.n + 1 : 1
+            shortEnd.current = { key: k, n }
+            if (n <= 2) {
+              void bridge.trace(
+                `end short pos=${posS.toFixed(1)}/${dur.toFixed(1)} n=${n} -> 换源续播`,
+              )
+              salvageRef.current?.(`short-end:${n}`)
+              shortHandled = true
+            }
+          }
+          if (shortHandled) {
+            /* 已经交给 salvage，不要再 advance（否则续播和下一首打架） */
+          } else if (typeof at === 'number' && at >= 0 && up == null && at !== cur) {
             void bridge.trace(`ended ignored at=${at} cur=${cur}`)
           } else {
             /*
@@ -4245,7 +4297,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
        没声音」的体感主要就来自那段静音（2026-11-21）。 */
     /* 手选的档位只记在**这一首**上：全局偏好由设置页管，见 qualityPickRef 的注释 */
     qualityPickRef.current.set(t.id, q)
-    void reloadOnline(true, { bypassCache: true, fallbackQuality: prev ?? undefined, keepSound: true })
+    /*
+     * 回退落点：这一步现在**必须**有值。
+     *
+     * `prev`（当前曲目显示的档位）在切换开始时就被置 null 了，实测常常是空的；
+     * 那样 `fallbackQuality` 传下去是 undefined，失败分支就一路走到「跳过整首」。
+     * 用「最近一次真的播起来的档位」补上，最差也落到标准档——
+     * 用户要的是「这首歌别停」，不是「切不了就跳走」。
+     */
+    const fallback = prev ?? lastGoodQualityRef.current ?? '128k'
+    void reloadOnline(true, { bypassCache: true, fallbackQuality: fallback, keepSound: true })
   }, [queueState, reloadOnline, resumeIntent])
 
   const refreshLibrary = useCallback(async () => {

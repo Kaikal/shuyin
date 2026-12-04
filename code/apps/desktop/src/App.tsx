@@ -34,7 +34,6 @@ import { useSpectrumPos } from './lib/spectrumPos'
 import { useTheme } from './lib/ThemeProvider'
 import { bridge, isAndroid, type IncomingFile } from './lib/bridge'
 import { isIOS, useShell } from './lib/shellMode'
-import { installScrollRepair } from './lib/scrollFix'
 import { statPing } from './lib/stats'
 import { enforceCacheQuota, repairMediaIndex } from './lib/audioCache'
 import { onNative, setBackHandler } from './lib/native/android'
@@ -551,20 +550,19 @@ export function App() {
   }, [])
 
   /*
-   * 滚动容器「滑了没反应」的兜底（见 lib/scrollFix.ts）。
+   * 滚动兜底**已停用**（2026-12-04）。
    *
-   * 用户 2026-12-03：我的 / 歌单广场 / 同步过来的歌单 / 搜索，全都有「一个方向
-   * 滑不动」。这类失灵在 WebKit 里没有稳定触发条件（可滚动区域缓存失同步），
-   * 静态改 CSS 只能赌，所以再装一层**以结果为准**的补丁：手势走完容器一点没动、
-   * 而按方向算又没到头，就修一次可滚动区域并按位移自己滚过去。
+   * 原来在 touchmove 里判「走了 32px 而 scrollTop 没动」就接管跟手。实测日志
+   * （batch8）里这条在**正常滚动**时也疯狂命中——iOS 的 scrollTop 是下一帧才提交的，
+   * touchmove 同步读到的还是旧值，于是每一次上滑都被判成「浏览器没给我们滚」，
+   * 随后 `resyncScroll`（关开 overflowY = 重建滚动层）+ 写 scrollTop 和浏览器
+   * 自己的滚动互相打架，表现就是「往下滑能滑但很卡」。用户原话：
+   * 「歌单列表滑动又回来卡顿了，你别又改了往上滑滑不动」。
    *
-   * 原生正常滚动的路径完全不受影响（scrollTop 变了就直接放行，惯性还在系统那边）。
-   * 桌面没有触摸，不装。
+   * 「只能单向滑」的真病根是 `.page` 上那条 `-webkit-overflow-scrolling: touch`
+   * （老式 UIScrollView 不可嵌套），已经撤掉了，这里不需要再补。
+   * `resyncScroll` 仍然保留，只在**数据整体换掉**时修一次（那时候本来就要重排）。
    */
-  useEffect(() => {
-    if (!isIOS && !isAndroid && !window.matchMedia?.('(pointer: coarse)')?.matches) return
-    installScrollRepair(line => { void bridge.trace(line) })
-  }, [])
 
   /* ---------- 检查更新 ----------
    * 启动后再查，先把首屏和曲库扫描让出来，别跟它们抢带宽。

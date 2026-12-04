@@ -250,6 +250,16 @@ class PlaybackService : Service() {
     private var errSkipSeq = 0
 
     /**
+     * 「短曲终」记账：`(下标, 连续次数)`，和 iOS `player.rs` 里的 `short_end` 同一套。
+     *
+     * 服务端提前关连接时 ExoPlayer 把它当自然结束（[onCompletion]），照常规接下一首
+     * 就是「这首歌放了几秒就没了、直接跳走」。先拿同一个源从断点重开，同一首连断
+     * 两次才认命；换歌时按新下标清零。
+     */
+    private var shortEndIdx = -1
+    private var shortEndN = 0
+
+    /**
      * 「网络断了，正在等它回来」。
      *
      * 在线曲目的音频是边下边放的，系统一休眠就容易把网掐掉（Doze、华为省电、
@@ -814,21 +824,57 @@ class PlaybackService : Service() {
                 updateNotif()
             } else {
                 /*
-                 * 有预告就直接接上，**没有才**交给前端。
+                 * **短曲终 = 流被掐断，不是这首放完了**（2026-12-04，与 iOS 的
+                 * `end short` 同构）。
                  *
-                 * 顺序不能反：先问 JS 再兜底都会留一个空档，而空档正是"停在两首
-                 * 之间"的那几秒。接上时不能置 `endedFlag`——一置前端就会再 advance
-                 * 一次，等于跳过一首。
+                 * 服务端提前关连接时 ExoPlayer 报的是 ENDED 而不是 error：元数据
+                 * 254 秒的歌 5 秒就「放完」。这里原来直接 takePrefetch 接下一首，
+                 * 用户听到的就是「放了几秒突然跳走」。
+                 *
+                 * 分母优先用 [expectDur]（前端递来的平台时长）：提前 EOF 时
+                 * `player.duration` 常常就等于已经放到的位置，拿它当分母永远判不出来。
+                 * 门槛和 iOS 一致（>45 秒的歌、过了 3 秒、离结尾还差 15 秒以上），
+                 * 同一首连断两次才认作真曲终——否则就是死循环。
                  */
-                val next = takePrefetch()
-                val left = synchronized(prefetch) { prefetch.size }
-                LockScreen.trace("end idx=$index prefetch=${if (next == null) "空" else next.index} 余=$left")
-                if (next != null) main.post { playPrefetched(next) }
-                else {
-                    endedFlag = true
-                    wantPlay = false
+                val posS = player.currentPosition / 1000.0
+                val durS = maxOf(expectDur, player.duration / 1000.0)
+                if (shortEndIdx != index) {
+                    shortEndIdx = index
+                    shortEndN = 0
+                }
+                val short = durS > 45.0 && posS > 3.0 && posS + 15.0 < durS
+                if (short && shortEndN < 2) {
+                    shortEndN += 1
+                    LockScreen.trace(
+                        "end short idx=$index pos=${posS.toInt()}/${durS.toInt()} " +
+                            "n=$shortEndN -> 同源断点重开",
+                    )
+                    /* 同源、断点：`open` 拿的就是当前的 trackPath/trackUrl，不重新取链 */
+                    main.post { open(posS, true, durS, "short-end") }
                     push()
                     updateNotif()
+                } else {
+                    if (short) {
+                        LockScreen.trace("end short idx=$index 连续 $shortEndN 次都断 -> 认作真曲终")
+                    }
+                    shortEndN = 0
+                    /*
+                     * 有预告就直接接上，**没有才**交给前端。
+                     *
+                     * 顺序不能反：先问 JS 再兜底都会留一个空档，而空档正是"停在两首
+                     * 之间"的那几秒。接上时不能置 `endedFlag`——一置前端就会再 advance
+                     * 一次，等于跳过一首。
+                     */
+                    val next = takePrefetch()
+                    val left = synchronized(prefetch) { prefetch.size }
+                    LockScreen.trace("end idx=$index prefetch=${if (next == null) "空" else next.index} 余=$left")
+                    if (next != null) main.post { playPrefetched(next) }
+                    else {
+                        endedFlag = true
+                        wantPlay = false
+                        push()
+                        updateNotif()
+                    }
                 }
             }
         }

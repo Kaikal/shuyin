@@ -897,8 +897,20 @@ function rememberQualities(trackId: string, qs: readonly string[] | undefined | 
   for (const q of qs) s.add(q)
 }
 
-export function usableQualities(track: LocalTrack | null | undefined): string[] {
-  if (!track || !isOnlineTrack(track)) return []
+/**
+ * 记一笔「这首歌**实际取到过**这个档位」。
+ *
+ * 平台声明经常缺档（酷狗那批 `own=[128k]`，实际 320k/flac 照样能取），
+ * 而脚本声明又普遍虚高（写满 9 档）。两者都不可全信，取链成功才是硬证据：
+ * 它证明这条链路真的走通了。记进来之后，用户下次打开菜单看到的就是
+ * 自己**用过、能用**的档位，而不是一堆猜测出来的选项。
+ */
+export function noteQualityWorks(trackId: string, q: string | null | undefined) {
+  if (!q) return
+  rememberQualities(trackId, [q])
+}
+
+export function usableQualities(track: LocalTrack | null | undefined): string[] {  if (!track || !isOnlineTrack(track)) return []
   // 兜底换过平台的话，档位要按**真正出链的那个平台**算，否则菜单里还是原来平台的档位。
   // 但**不能只按它算**——兜底平台往往只声明标准档，取并集前的行为就是
   // 「切一次标准，高音质选项整个消失」（2026-11-21 实测）。原平台与兜底平台
@@ -918,8 +930,14 @@ export function usableQualities(track: LocalTrack | null | undefined): string[] 
   rememberQualities(track.id, own)
   const mem = qualityMemory.get(track.id)
 
-  /* 一个 ready 音源都没有：菜单给出来也点不动，空着比骗人好 */
-  if (!declared.size) return mem ? QUALITY_CHOICES.filter(q => mem.has(q)) : []
+  /*
+   * 一个 ready 音源都没有时也不要返回空数组。
+   *
+   * `qualityChoicesFor([])` 的语义是「还没就绪」→ 返回**全部 9 档**，
+   * 于是音源没装好的那几秒里菜单会给出母带 / 全景声，点了必然失败。
+   * 给标准档更诚实：至少是降级链的终点，点了会明确报「没有音源」。
+   */
+  if (!declared.size) return ['128k']
 
   /*
    * 以**平台声明**为准，音源声明只在平台什么都没说时兜底。
@@ -939,20 +957,19 @@ export function usableQualities(track: LocalTrack | null | undefined): string[] 
   const cand = new Set<string>(own ?? [])
   if (mem) for (const q of mem) cand.add(q)
   /*
-   * 只剩一档 = 接口字段整体缺失（风控 / 老通道 / 按低档取链时返回的精简结果），
-   * 不能当「这首歌真的只支持这一档」。此时把脚本声明的档位补进来——
-   * 与取链侧 `trustScript` 同一个判据，否则一次降档取链就能把菜单永久砍窄，
-   * 而且会话记忆是空的（刚启动）时没有别的东西能救。
-   * 补进来的档位点不到会提示「找不到这个音质的音乐，已切回原音质」，不影响播放。
+   * **不把脚本声明的档位补进菜单**（2026-12-04 撤销前一天加的那条）。
+   *
+   * `supports[平台].qualitys` 是脚本作者手写的全集，和「这首歌有没有母带」无关。
+   * batch8 日志里酷狗这批歌全是 `own=[128k]`、`decl=[128k,…,master]`，补完菜单
+   * 从 1 档变成 9 档；用户选了「母带」→ 取链取不到 → 整首被跳过。
+   * 用户原话：「我选了母带，然后音乐一首都加载不出来，直接就跳了」。
+   *
+   * 菜单只列**平台报过、或实际取到过**的档位（后者见 noteQualityWorks）。
+   * 想试更高音质就在设置里选，取链的降级链会自动落到能取的那一档，
+   * 而不是先在菜单里给一堆点不动的选项。
    */
-  if (own?.length === 1 && declared.size > 1) {
-    for (const q of declared) cand.add(q)
-  }
-  if (!cand.size) return QUALITY_CHOICES.filter(q => declared.has(q))
-  /*
-   * 标准档永远留着：它是降级链的终点，任何歌都能落回这一档，
-   * 「加载失败后先听个响」最需要的就是它。
-   */
+  if (!cand.size) return ['128k']
+  /* 标准档永远留着：它是降级链的终点，任何歌都能落回这一档 */
   cand.add('128k')
   const out = QUALITY_CHOICES.filter(q => cand.has(q))
   /*

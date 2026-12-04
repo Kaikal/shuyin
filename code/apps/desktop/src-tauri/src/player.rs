@@ -1146,6 +1146,19 @@ pub struct Shared {
     /// 还是「立刻接下一首」——看门狗每 2 秒轮询一次 `player_state`，这个时刻就是
     /// 判断 JS 是否还在跑最直接的凭据（不用新加心跳接口）。
     pub js_at: Mutex<Option<Instant>>,
+    /// 当前这首的播放源。
+    ///
+    /// 只给「短曲终自愈」用：流被服务端提前掐断（元数据 254 秒、5 秒就 EOF）时，
+    /// 要拿同一个源从断点重开一次，不能干等着换源（后台换源可能几分钟才回来）。
+    pub cur_src: Mutex<Option<TrackSrc>>,
+    /// 短曲终记账：`(下标, 连续次数)`。同一首连断两次就认作真曲终，避免死循环。
+    pub short_end: Mutex<(usize, u32)>,
+    /// 曲终接歌的「静默保活」截止时刻（Unix 毫秒，0 = 没在保活）。
+    ///
+    /// iOS 一旦没有音频输出就把整个进程挂起，后台接歌的取链线程和看门狗**全被冻住**，
+    /// 直到用户亮屏才一起醒来（2026-12-04 13:00 日志：静默 43 分钟）。
+    /// 所以曲终先不停 AudioUnit，让它空转静音把进程吊住；到点还不成就收手。
+    pub hold_until: AtomicU64,
 }
 
 impl Default for Shared {
@@ -1181,6 +1194,9 @@ impl Default for Shared {
             interrupt_resume: AtomicBool::new(false),
             pause_at: Mutex::new(None),
             js_at: Mutex::new(None),
+            cur_src: Mutex::new(None),
+            short_end: Mutex::new((usize::MAX, 0)),
+            hold_until: AtomicU64::new(0),
         }
     }
 }
@@ -1283,6 +1299,25 @@ impl Player {
             let mut stall_tries = 0u32;
 
             loop {
+                /*
+                 * 曲终「静默保活」到点收手（来龙去脉见 Ended 分支里的 HOLD_MS 注释）。
+                 *
+                 * 挂在每 200ms 一次的 tick 上就够了：不用另起线程，也不会漏。
+                 * 只要还有歌在播（`playing`）就不清——保活只管「没有声音可放」的窗口。
+                 */
+                #[cfg(target_os = "ios")]
+                {
+                    let until = sh.hold_until.load(Ordering::SeqCst);
+                    if until > 0 && now_ms() >= until && !sh.playing.load(Ordering::SeqCst) {
+                        sh.hold_until.store(0, Ordering::SeqCst);
+                        let _ = stream.pause_stream();
+                        sh.ended.store(true, Ordering::SeqCst);
+                        log_line(&format!(
+                            "end: 静默保活 {}s 到点没接上 -> 停输出交给前端",
+                            HOLD_MS / 1000
+                        ));
+                    }
+                }
                 match rx.recv_timeout(Duration::from_millis(200)) {
                     Ok(Cmd::Play { src, index, duration_hint, start_at, autoplay, epoch }) => {
                         /*
@@ -1307,6 +1342,11 @@ impl Player {
                         /* 新的加载：上一次「用户按暂停」的记号不再代表当前意图 */
                         *sh.pause_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         let path = src.as_str().to_string();
+                        /* 记下这一首的源：短曲终（流被掐断）时要拿它从断点重开 */
+                        *sh.cur_src.lock().unwrap_or_else(|e| e.into_inner()) = Some(src.clone());
+                        /* 新的一首已经接上：曲终的静默保活到此结束 */
+                        #[cfg(target_os = "ios")]
+                        sh.hold_until.store(0, Ordering::SeqCst);
                         let remote = src.is_remote();
                         sh.seeking.store(false, Ordering::SeqCst);
                         stall_pos = -1.0;
@@ -1567,6 +1607,13 @@ impl Player {
                         if let Some(s) = sink.as_ref() {
                             s.pause();
                         }
+                        /*
+                         * 用户明确按了暂停：曲终那套「静默保活」立刻作废。
+                         * 不然 120 秒之后主循环会把 `ended` 立起来，前端一看
+                         * 「上一首放完了」就自己接下一首——用户刚说了别放。
+                         */
+                        #[cfg(target_os = "ios")]
+                        sh.hold_until.store(0, Ordering::SeqCst);
                         /* 用户明确说「停」：延时兜底线程看到这个就不许自己开播 */
                         *sh.pause_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                         let pos = current_position(&sh);
@@ -1971,16 +2018,28 @@ impl Player {
                         sh.playing.store(false, Ordering::SeqCst);
                         sh.spectrum.clear();
                         /*
-                         * iOS：曲终 sink 已空、流还在跑静音——若不停硬件，
-                         * 接歌的间隙（relay 1~3s）和「播完就停」的收尾里，
-                         * 系统仍认定 App 在出声，灵动岛/锁屏按钮停在 ⏸。
-                         * 后面无论接哪首（Cmd::Play）都会先把 AudioUnit 拉回来。
+                         * **曲终先别停 AudioUnit —— 这是「后台一直加载不出来」的真凶。**
+                         *
+                         * 以前这里无条件 `pause_stream()`，为的是「播完就停」时锁屏
+                         * 按钮别停在 ⏸。代价是：iOS 一旦没有音频输出就**把整个进程
+                         * 挂起**，后台 relay 取链线程、8 秒看门狗、所有计时全被冻住，
+                         * 直到用户把 App 拎到前台才一起醒来。
+                         *
+                         * 2026-12-04 13:00 日志正是这个样子：`end idx=7 pos=5.44/254.00`
+                         * 之后整整 43 分钟一行日志都没有，用户一亮屏，看门狗立刻打印
+                         * 「relay 8s 没接上」、`pick` 两秒内就成功——同一张网络，
+                         * 后台冻着 / 前台秒回。用户的原话：
+                         * 「在后台听歌，那首歌一直加载不出来，打开应用立马就加载出来了」。
+                         *
+                         * 现在曲终保持输出（渲染静音）把进程吊住，接上下一首
+                         * 由 `Cmd::Play` 直接接管；真要停的时候（定时关闭 / 接不上 /
+                         * 用户暂停）在各自分支里再停硬件。空转有 `HOLD_MS` 上限，
+                         * 到点由主循环收手，不会一直耗电。
                          */
                         #[cfg(target_os = "ios")]
-                        let _ = stream.pause_stream();
-                        let dur = *sh.duration.lock().unwrap_or_else(|e| e.into_inner());
-                        *sh.position_base.lock().unwrap_or_else(|e| e.into_inner()) = dur;
-                        *sh.played.lock().unwrap_or_else(|e| e.into_inner()) = (dur, Instant::now());
+                        sh.hold_until.store(now_ms() + HOLD_MS, Ordering::SeqCst);
+                        *sh.position_base.lock().unwrap_or_else(|e| e.into_inner()) = dur0;
+                        *sh.played.lock().unwrap_or_else(|e| e.into_inner()) = (dur0, Instant::now());
                         *sh.started_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         /*
                          * **定时关闭「播完这首」：曲终就是「播完」的准点。**
@@ -1993,8 +2052,69 @@ impl Player {
                         if crate::sleep::stop_after_track() {
                             sh.auto.store(-1, Ordering::SeqCst);
                             sh.ended.store(true, Ordering::SeqCst);
+                            /* 真的要停：收掉保活，把硬件停干净（锁屏卡跟着收） */
+                            #[cfg(target_os = "ios")]
+                            {
+                                sh.hold_until.store(0, Ordering::SeqCst);
+                                let _ = stream.pause_stream();
+                            }
                             log_line("sleep: end-of-track -> stop");
                             continue;
+                        }
+                        /*
+                         * **短曲终：流被掐断，不是真的放完了。**
+                         *
+                         * 2026-12-04 两次实测：`end idx=1 pos=21.57/178.20`、
+                         * `end idx=7 pos=5.44/254.00` —— 元数据 178 / 254 秒，
+                         * 20 秒、5 秒就报 EOF（服务端提前关连接，或缓存片段残缺）。
+                         * 以前一律当「放完了」直接接下一首，用户听到的就是
+                         * 「这首歌放了五秒就没了，然后卡住」。
+                         *
+                         * 这里先拿**同一个源**从断点重开，连断两次才认命往下走。
+                         * 门槛（≤45 秒的歌不管、前 3 秒不管、离结尾还差 15 秒以上）
+                         * 是照着「真歌不会这样收尾」定的，正常的短歌/彩蛋不受影响。
+                         */
+                        {
+                            let idx0 = sh.index.load(Ordering::SeqCst);
+                            let short = dur0 > 45.0 && pos0 > 3.0 && pos0 + 15.0 < dur0;
+                            if short {
+                                let n = {
+                                    let mut g = sh.short_end.lock().unwrap_or_else(|e| e.into_inner());
+                                    if g.0 != idx0 {
+                                        *g = (idx0, 0);
+                                    }
+                                    g.1 += 1;
+                                    g.1
+                                };
+                                let src = sh.cur_src.lock().ok().and_then(|g| g.clone());
+                                if n <= 2 {
+                                    if let Some(src) = src {
+                                        log_line(&format!(
+                                            "end short idx={idx0} pos={pos0:.2}/{dur0:.2} n={n} -> 同曲从断点续播"
+                                        ));
+                                        let _ = tx_self.send(Cmd::Play {
+                                            src,
+                                            index: idx0,
+                                            duration_hint: dur0,
+                                            start_at: pos0,
+                                            autoplay: true,
+                                            /* 流断自救：内部动作，不带代号 */
+                                            epoch: 0,
+                                        });
+                                        continue;
+                                    }
+                                } else if let Ok(mut g) = sh.short_end.lock() {
+                                    *g = (idx0, 0);
+                                    log_line(&format!(
+                                        "end short idx={idx0} 连续 {n} 次都断 -> 认作真曲终"
+                                    ));
+                                }
+                            } else if let Ok(mut g) = sh.short_end.lock() {
+                                /* 真曲终：清掉记账，下一首重新数 */
+                                if g.0 != idx0 {
+                                    *g = (idx0, 0);
+                                }
+                            }
                         }
                         /*
                          * **先问预告表：有下一首就自己接，不交给前端。**
@@ -2088,6 +2208,15 @@ impl Player {
                                 log_line("end: relay 8s 没接上 -> 立 ended 交给前端");
                             });
                             continue;
+                        }
+                        /*
+                         * 链里根本没有下一项（前端没递原料，或者真放到队列末尾）：
+                         * 再监听守也是空的，停掉保活让系统回收，别在后台空转。
+                         */
+                        #[cfg(target_os = "ios")]
+                        {
+                            sh.hold_until.store(0, Ordering::SeqCst);
+                            let _ = stream.pause_stream();
                         }
                         sh.ended.store(true, Ordering::SeqCst);
                     }
@@ -2745,9 +2874,15 @@ fn relay_fail(sh: Arc<Shared>, tx: Sender<Cmd>, gen: u64, skip: usize) {
     }
     sh.ended.store(true, Ordering::SeqCst);
     /*
-     * 后台没有前端来救，`ended` 就是**永久静音**。
-     * 地铁 / 电梯断网几十秒回来，用户以为播放器挂了。
-     * 这里挂一个有限次数的自愈重试：网回来了就接着放。
+     * 这时候手里一首能播的都没有。**保活还得续上**：`relay_retry_later` 要等网
+     * 回来才有戏，而 iOS 一旦没有音频输出就把进程挂起，那个重试线程跟着冻死。
+     * 续 `HOLD_MS` 的静默输出给它机会，到点由主循环收手。
+     */
+    #[cfg(target_os = "ios")]
+    sh.hold_until.store(now_ms() + HOLD_MS, Ordering::SeqCst);
+    /*
+     * 后台没有前端来救，`ended` 就是**永久静音**。地铁 / 电梯断网几十秒回来，
+     * 用户以为播放器挂了。这里挂一个有限次数的自愈重试：网回来了就接着放。
      */
     relay_retry_later(sh.clone(), tx.clone());
 }
@@ -2793,14 +2928,6 @@ fn spawn_ahead(sh: &Arc<Shared>, tx: &Sender<Cmd>) {
     if cur == usize::MAX {
         return;
     }
-    let (scripts, cookies, item) = {
-        let Ok(chain) = sh.chain.lock() else { return };
-        let Some(item) = next_chain_item(&chain, cur) else { return };
-        (chain.scripts.clone(), chain.cookies.clone(), item)
-    };
-    if item.path.is_some() || item.raw.is_none() || scripts.is_empty() {
-        return;
-    }
     let sh2 = sh.clone();
     let tx2 = tx.clone();
     std::thread::spawn(move || {
@@ -2823,19 +2950,42 @@ fn spawn_ahead(sh: &Arc<Shared>, tx: &Sender<Cmd>) {
          * 才认命：这是这首歌在这批脚本里的固有待遇，重试也不会变。
          */
         let mut trial_skips = 0u32;
-        for attempt in 0..8u32 {
-            std::thread::sleep(Duration::from_millis(if attempt == 0 { 6_000 } else { 30_000 }));
-            {
-                let Ok(q) = sh2.prefetch.lock() else { return };
-                if !q.is_empty() {
-                    return; // 前台已经补上了，别重复取链
-                }
-            }
+        /* 表里常备几首：曲终直接接第一首，第二首是「第一首取链失败还能接着接」的余量 */
+        const AHEAD_TARGET: usize = 2;
+        for attempt in 0..10u32 {
+            std::thread::sleep(Duration::from_millis(if attempt < 2 { 6_000 } else { 20_000 }));
             if sh2.index.load(Ordering::SeqCst) != cur {
                 return; // 换过歌，这份「下一首」已经不作数
             }
             if !sh2.playing.load(Ordering::SeqCst) {
                 return; // 停了 / 曲终切换中，接力交给 relay 那条路
+            }
+            /*
+             * **不再「表非空就撒手」**（2026-12-04 定案）。
+             *
+             * 前台一次递 4 首，播掉一首少一首；表见底的那一刻正好撞上曲终，
+             * 于是只能现场取链——静音几十秒，iOS 又把进程挂起，用户看到的就是
+             * 「后台一直加载不出来」。这里改成滚动的：不足两首就补一首，
+             * 补够两首才收工（前台补上了也直接收，不抢它的配额）。
+             */
+            let have = sh2.prefetch.lock().map(|q| q.len()).unwrap_or(0);
+            if have >= AHEAD_TARGET {
+                return;
+            }
+            /* 从表尾往后接；表空就从当前这首的下一首开始 */
+            let from = sh2
+                .prefetch
+                .lock()
+                .ok()
+                .and_then(|q| q.back().map(|p| p.index))
+                .unwrap_or(cur);
+            let (scripts, cookies, item) = {
+                let Ok(chain) = sh2.chain.lock() else { return };
+                let Some(item) = next_chain_item(&chain, from) else { return };
+                (chain.scripts.clone(), chain.cookies.clone(), item)
+            };
+            if item.path.is_some() || item.raw.is_none() || scripts.is_empty() {
+                return;
             }
             let Some(raw_text) = item.raw.clone() else { return };
             let Ok(raw) = serde_json::from_str::<serde_json::Value>(&raw_text) else { return };
@@ -2924,7 +3074,8 @@ fn spawn_ahead(sh: &Arc<Shared>, tx: &Sender<Cmd>) {
                 cover: item.cover.clone(),
             });
             drop(q);
-            return;
+            /* 补到 `AHEAD_TARGET` 首才收工：下一轮会取再往后一首 */
+            continue;
         }
         let _ = tx2; // 只借通道占位：起唱由曲终那条路负责
     });
@@ -2938,6 +3089,23 @@ fn short_name(path: &str) -> String {
         .unwrap_or(path)
         .to_string()
 }
+
+/// 当前 Unix 毫秒。只用来算「保活到点没有」，不需要绝对准确。
+#[allow(dead_code)] // 只有 iOS 用（见 hold_until）
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 曲终之后允许「静默保活」的上限。
+///
+/// 这段时间里 AudioUnit 继续跑（渲染静音），iOS 不会把进程挂起，后台 relay 取链
+/// 和看门狗才有机会干活。曲终换歌正常只要 1~3 秒；给到 2 分钟是留给「网络抖一下」
+/// 的余量，再久就是真接不上了，收手让系统回收（免得后台空耗电 + 锁屏卡永远停在播放中）。
+#[allow(dead_code)] // 只有 iOS 用
+const HOLD_MS: u64 = 120_000;
 
 fn current_position(sh: &Shared) -> f64 {
     let base = *sh.position_base.lock().unwrap_or_else(|e| e.into_inner());
