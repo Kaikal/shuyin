@@ -1888,13 +1888,19 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
          * 平台守卫必须加：桌面/iOS 的快照现在也带 `pf` 字段（iOS 2026-11-24 补的），
          * 桌面没有「后台冻 JS」这回事，表空了按队列变化那条 effect 重算就够，
          * 这条心跳要是在桌面也跑，播放期间每 12 秒取一轮链——纯烧配额。
+         *
+         * **门槛从 `pf <= 0` 提前到 `pf <= 1`**（2026-12-04）：
+         * `pf` 掉到 0 的那一帧正好就是曲终那一帧，那时 `playing` 已经是 false，
+         * 上面这个条件不成立 → **表见底的那一刻永远补不上**，只能走原生 relay；
+         * iOS 后台 relay 取链全超时，用户听到的就是「放完这一首就停」。
+         * 留一首余量，表里还剩一首时前端就把下一批取好。
          */
-        if ((isAndroid || isIOS) && p.playing && typeof p.pf === 'number' && p.pf <= 0 && !loadingRef.current && !pfBusy.current) {
+        if ((isAndroid || isIOS) && p.playing && typeof p.pf === 'number' && p.pf <= 1 && !loadingRef.current && !pfBusy.current) {
           const now = Date.now()
           if (now - pfBeatAt.current > pfGap.current) {
             pfBeatAt.current = now
             const q = queueRef.current
-            void bridge.trace(`pf beat 补表 pf=0 idx=${q.index} n=${q.queue.length}`)
+            void bridge.trace(`pf beat 补表 pf=${p.pf} idx=${q.index} n=${q.queue.length}`)
             /* 表真空了：允许重取同一份计划（skip 只拦「例行重算」） */
             void buildPrefetchRef.current(q, { force: true })
           }
@@ -2279,12 +2285,17 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    * 取 2：下一首 + 再下一首兜底（第一首取链失败时表里还有一条，不至于断）。
    */
   /*
-   * 表深 4（2026-11-24 前是 2）：iOS 后台 JS 被冻住，没人补表——原生曲终
-   * 接完手里这几首就停在曲末。2 首意味着亮屏一次只能撑 3 首；4 首撑 5 首。
-   * 代价是多两次取链，有 sig-skip（同一份计划 2 分钟不重取）和 pf beat（只在
-   * 表空时补）两道闸兜着，配额开销可控。缓存命中（见下面的缓存优先）不花配额。
+   * 表深 6（2026-11-24 是 2，之后 4，2026-12-04 提到 6）。
+   *
+   * iOS 后台 JS 被冻住，没人补表——原生曲终接完手里这几首就停在曲末。
+   * 2026-12-04 实测：表里 4 首、还全被用户跳歌跳成 stale，曲终直接断；
+   * 而原生 relay（srchost）在这台机器上 5 条脚本全「取链超时」，
+   * 后台根本没有第二条路。6 首 ≈ 21 分钟，够撑过「一觉醒来还在放」的常见场景。
+   *
+   * 代价是多两次取链；有 sig-skip（同一份计划 2 分钟不重取）、pf beat
+   * （余量 ≤1 才补）两道闸兜着，缓存命中的歌（见缓存优先）完全不花配额。
    */
-  const PREFETCH_N = 4
+  const PREFETCH_N = 6
   /**
    * 取链并发度。
    *
@@ -2732,10 +2743,31 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      */
     if (!isAndroid && !isIOS) return
     window.clearTimeout(prefetchTimer.current)
-    if (!snapshot.playing) return
-    prefetchTimer.current = window.setTimeout(() => { void buildPrefetchRef.current(queueRef.current) }, 1200)
+    /*
+     * **不再要求「当前这首已经出声」**（2026-12-04 定案，`app-2026-12-04(2).log`）。
+     *
+     * 原来这里 `if (!snapshot.playing) return`：用户跳着点歌（第 8 首 → 第 12 首）时，
+     * 旧歌已停、新歌还在取链，`playing` 是 false，于是**这一轮换歌根本不排表**——
+     * 原生手里那张表还按 base=8 算，里面是 `[9,10,11,12]`，跟当前下标毫无关系。
+     * 等到第 12 首放完，`take_next_prefetch` 一看 base≠cur，按 `> cur` 清完只剩 0 项
+     * → `pf stale ... -> relay` → 后台 relay 取链又是全超时 → **这一首放完就没了**。
+     *
+     * 现在只要队列下标 / 队列 / 顺序变了就重算（取链函数本身是幂等的）。
+     * 「别跟点歌抢带宽」那条理由改由回调里的让路来守：当前这首还在取链就
+     * 1.2 秒后再试，最多让三次——正常点歌 2~4 秒就 pick 完了，不会真等到第三轮。
+     */
+    const arm = (tries: number) => {
+      prefetchTimer.current = window.setTimeout(() => {
+        if (loadingRef.current && tries < 3) {
+          arm(tries + 1)
+          return
+        }
+        void buildPrefetchRef.current(queueRef.current)
+      }, 1200)
+    }
+    arm(0)
     return () => window.clearTimeout(prefetchTimer.current)
-  }, [queueState.index, queueState.queue, queueState.repeat, queueState.order, snapshot.playing])
+  }, [queueState.index, queueState.queue, queueState.repeat, queueState.order])
 
   /*
    * 把「接下来能播的歌 + 取链原料 + 启用的音源脚本」整份递给原生。

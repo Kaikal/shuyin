@@ -2175,6 +2175,16 @@ impl Player {
                         sh.auto.store(-1, Ordering::SeqCst);
                         if relay_next(&sh, &tx_self) {
                             /*
+                             * relay 这一轮可能跑很久：5 条脚本各 30 秒预算，
+                             * 最坏 150 秒以上（2026-12-04 日志实测 190 秒还没回来）。
+                             * 保活从这一刻重新计时，别让曲终时那 120 秒先到点 ——
+                             * 一到点就 `pause_stream`，iOS 立刻挂起整个进程，
+                             * 正在跑的那一轮 relay 也跟着冻住（`end: 静默保活 120s
+                             * 到点没接上` 之后整整 84 秒零日志，就是这个形状）。
+                             */
+                            #[cfg(target_os = "ios")]
+                            sh.hold_until.store(now_ms() + HOLD_MS, Ordering::SeqCst);
+                            /*
                              * **现场取链不能是「无声等到底」。**
                              *
                              * 2026-12-03 11:34 实测：第 9 首的预告两轮探活都失败，
@@ -2775,12 +2785,15 @@ fn relay_from(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize) -> bool {
     let gen = sh.load_gen.load(Ordering::SeqCst);
     std::thread::spawn(move || {
         /*
-         * 30s：2026-11-29 app.log 实锤首条脚本一次就要跑 31s（脚本内部的
-         * 网络调用顶穿了软预算）——15.8s 的放弃线意味着三条脚本**永远**
-         * 全判超时，relay 一次都成功不了。每条脚本各一份预算的语义见
-         * srchost::resolve；曲终静等 ~92s（3×30.8）换「接得上」是划算的。
+         * 15s：这是**整条链**的等待上限，不再是每条脚本各 30s。
+         *
+         * 2026-12-04 把 srchost 改成「每条脚本一个线程、全部并发发起」之后，
+         * 5 条脚本是同时在跑的，30s 从「每条」变成了「总共」，曲终后要静音
+         * 等半分钟才接下一首。而前端 WebView 取同一首只要 1~2 秒——
+         * 原生给到 15s 已经是很宽的余量了，再久就是这条链本身有问题，
+         * 早点认输交给前端/下一轮反而更好。
          */
-        let r = host.resolve(&scripts, &item.platform, &item.quality, &raw, &cookies, 30_000);
+        let r = host.resolve(&scripts, &item.platform, &item.quality, &raw, &cookies, 15_000);
         // 期间用户自己点了别的歌：这次结果作废，绝不能把新歌顶掉
         if sh2.load_gen.load(Ordering::SeqCst) != gen {
             return;
@@ -2952,7 +2965,12 @@ fn spawn_ahead(sh: &Arc<Shared>, tx: &Sender<Cmd>) {
         let mut trial_skips = 0u32;
         /* 表里常备几首：曲终直接接第一首，第二首是「第一首取链失败还能接着接」的余量 */
         const AHEAD_TARGET: usize = 2;
-        for attempt in 0..10u32 {
+        /*
+         * 6 轮（2026-12-04 从 10 轮改小）：srchost 并发 + 单请求 10s 之后，
+         * 一轮最坏 20s，10 轮就是 200 秒还在死磕——没必要。6 轮已经能覆盖
+         * 「网络抖一段」的场景，再长就是这首歌真取不到，交给 relay/前端。
+         */
+        for attempt in 0..6u32 {
             std::thread::sleep(Duration::from_millis(if attempt < 2 { 6_000 } else { 20_000 }));
             if sh2.index.load(Ordering::SeqCst) != cur {
                 return; // 换过歌，这份「下一首」已经不作数
@@ -2989,7 +3007,8 @@ fn spawn_ahead(sh: &Arc<Shared>, tx: &Sender<Cmd>) {
             }
             let Some(raw_text) = item.raw.clone() else { return };
             let Ok(raw) = serde_json::from_str::<serde_json::Value>(&raw_text) else { return };
-            let url = match host.resolve(&scripts, &item.platform, &item.quality, &raw, &cookies, 30_000) {
+            // ahead 是提前补表、不等曲终，给宽一点（20s）不伤体感
+            let url = match host.resolve(&scripts, &item.platform, &item.quality, &raw, &cookies, 20_000) {
                 Ok(u) => u,
                 Err(e) => {
                     log_line(&format!(
@@ -3102,10 +3121,13 @@ fn now_ms() -> u64 {
 /// 曲终之后允许「静默保活」的上限。
 ///
 /// 这段时间里 AudioUnit 继续跑（渲染静音），iOS 不会把进程挂起，后台 relay 取链
-/// 和看门狗才有机会干活。曲终换歌正常只要 1~3 秒；给到 2 分钟是留给「网络抖一下」
-/// 的余量，再久就是真接不上了，收手让系统回收（免得后台空耗电 + 锁屏卡永远停在播放中）。
+/// 和看门狗才有机会干活。曲终换歌正常只要 1~3 秒；给到 4 分钟是因为**一轮 relay
+/// 的最坏耗时就是 4 分钟级别**：5 条脚本各 30 秒预算串行试 + 探活，2026-12-04
+/// 日志里实测 190 秒才聚合出「全部取链超时」。原来给 120 秒，正好在 relay
+/// 还没回来时就到点停输出 → iOS 立刻挂起进程 → 那一轮取链白跑，用户听到的就是
+/// 「这一首放完就停了」。到点仍没接上就收手，免得后台空耗电 + 锁屏卡停在播放中。
 #[allow(dead_code)] // 只有 iOS 用
-const HOLD_MS: u64 = 120_000;
+const HOLD_MS: u64 = 240_000;
 
 fn current_position(sh: &Shared) -> f64 {
     let base = *sh.position_base.lock().unwrap_or_else(|e| e.into_inner());
