@@ -5780,6 +5780,34 @@ html[data-shell='phone'][data-wide='1'] .page {
   padding-bottom: calc(var(--phone-dock) + 8px);
 }
 
+/*
+ * **自己滚动的容器也要给迷你播放条让出那一截。**
+ *
+ * 宽屏（平板）上播放条是居中的一颗胶囊，它**盖住内容区的一截**：页面底沿只让
+ * 到标签栏上方（86px），胶囊顶在 ~152px，中间那 66px 里内容是从胶囊**背后**滚
+ * 过去的——胶囊两侧看得见，胶囊底下看不见（用户 2026-11-20：「迷你播放条没覆盖
+ * 的地方，后面的内容还是显示被遮挡了」；这条就是那次定的规矩）。
+ *
+ * 页面自己滚动时，`.page` 的 padding-bottom 已经把这段补上了（见上面那条）。
+ * 但**页面里自己滚的容器**（歌单广场的卡片区 / 我的 / 搜索结果 / 下载 / 曲库 /
+ * 歌单详情 / 设置）拿不到那份 padding —— 它们的最后一行会被胶囊从中间切掉半行
+ * （用户 2026-12-05 实报：歌单广场的歌名被迷你播放条切掉一半）。
+ *
+ * 这里给这些容器各补一段底部留白：滚到底时最后一行停在胶囊**上沿**之上。
+ *
+ * 只在宽屏加：窄屏的页面底沿（146）本来就在播放条上沿（132）之上，内容压根
+ * 不会伸到播放条底下，加了只是多出一截空白的滚动行程。
+ */
+html[data-shell='phone'][data-wide='1'] .home-scroll,
+html[data-shell='phone'][data-wide='1'] .sq-scroll,
+html[data-shell='phone'][data-wide='1'] .sr-list,
+html[data-shell='phone'][data-wide='1'] .dlp-list,
+html[data-shell='phone'][data-wide='1'] .lib-table,
+html[data-shell='phone'][data-wide='1'] .detail-body,
+html[data-shell='phone'][data-wide='1'] .settings-page {
+  padding-bottom: calc(var(--phone-dock) + 8px);
+}
+
 /* 页面大标题：手机 26 在平板上显得单薄 */
 html[data-shell='phone'][data-wide='1'] .page h1 {
   font-size: 30px;
