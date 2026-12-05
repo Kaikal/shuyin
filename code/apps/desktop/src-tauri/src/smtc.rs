@@ -437,6 +437,36 @@ pub fn ensure_session() {
 #[cfg(not(target_os = "ios"))]
 pub fn ensure_session() {}
 
+/// 不管三七二十一，重新激活一次音频会话（iOS）。
+///
+/// `ensure_session` 是幂等的：category 已是 playback 且 `isActive` 为真就直接
+/// 返回。但**拔耳机之后那个 `isActive` 可能还是 true，声音却已经进了死路**
+/// （2026-12-05：用户摘耳机→歌停→再戴上按播放，锁屏卡显示在播、一点声没有）。
+/// 这时候要的是「再要一次会话」，不是「看一眼觉得没事就走」。
+#[cfg(target_os = "ios")]
+pub fn ensure_session_hard() {
+    apple::reactivate_hard();
+}
+
+#[cfg(not(target_os = "ios"))]
+pub fn ensure_session_hard() {}
+
+/// 读一次当前输出口，跟上次记账比；变了就返回 true（iOS）。
+///
+/// 通知那一路**在本机实测里一次都没到过**：2026-12-05 用户摘耳机，整份日志
+/// 里 `[route]` 零行，只有系统发来的 `smtc.rcc pause`。所以不能只靠通知，
+/// 得有一个自己的心跳去读 `AVAudioSession.currentRoute.outputs[0]`。
+/// 250ms 一拍、五个 msg_send，代价可以忽略。
+#[cfg(target_os = "ios")]
+pub fn route_flap() -> bool {
+    apple::route_flap()
+}
+
+#[cfg(not(target_os = "ios"))]
+pub fn route_flap() -> bool {
+    false
+}
+
 /// 锁屏/控制中心那颗 ♥ 的「实心 / 空心」。
 ///
 /// 系统不认我们在卡片里写的任何字段——那颗键是 `MPRemoteCommandCenter.likeCommand`
@@ -674,6 +704,50 @@ mod apple {
     #[cfg(target_os = "ios")]
     pub(super) fn reactivate() {
         let _ = setup_audio_session();
+    }
+
+    /// 强行再激活一次（不看 `isActive` 那份缓存判断，见 `ensure_session_hard`）。
+    pub(super) fn reactivate_hard() {
+        unsafe {
+            let Some(session_cls) = cls("AVAudioSession") else {
+                return;
+            };
+            let sess: *mut AnyObject = objc2::msg_send![session_cls, sharedInstance];
+            if sess.is_null() {
+                return;
+            }
+            let mut err: *mut AnyObject = std::ptr::null_mut();
+            let ok: bool = objc2::msg_send![sess, setActive: true error: &mut err];
+            crate::player::log(&format!("audio: session reactivate (hard) ok={ok}"));
+        }
+    }
+
+    /// 轮询版的路由变化检测：读当前输出口，和 `LAST_OUT` 比。
+    #[cfg(target_os = "ios")]
+    pub(super) fn route_flap() -> bool {
+        let Some(now) = (unsafe { current_out() }) else {
+            return false;
+        };
+        /* 先 clone 出来再比：`*g = Some(now)` 会就地 drop 那个 String，
+           拿着它的 `&str` 去比较的同时赋值是借用冲突。 */
+        let prev = LAST_OUT.lock().ok().and_then(|g| g.clone());
+        match prev {
+            Some(p) if p == now => false,
+            Some(p) => {
+                crate::player::log(&format!("[route] poll {p} -> {now}"));
+                if let Ok(mut g) = LAST_OUT.lock() {
+                    *g = Some(now);
+                }
+                true
+            }
+            /* 还没有基准（init 那条 snapshot 没读到）：只记下，不算变化 */
+            None => {
+                if let Ok(mut g) = LAST_OUT.lock() {
+                    *g = Some(now);
+                }
+                false
+            }
+        }
     }
 
     /// 让 App 接收远控事件（锁屏/控制中心/耳机线的按钮都经由此路）
@@ -1383,13 +1457,20 @@ mod apple {
                 reapply(false, s.position, s.duration);
             }
             "playpause" => {
-                if s.playing {
+                /*
+                 * 「在播」这个判断要打折扣：拔耳机 / 被打断之后 `s.playing` 仍是
+                 * true，可声音早就没了。这时候用户按一下耳机键，本意是「放」，
+                 * 照 `s.playing` 判就会再暂停一次——用户按两下都没声
+                 * （2026-12-05 用户报「系统显示在播、就是没音乐」）。
+                 */
+                if s.playing && !p.interrupted() {
                     p.pause();
                     clear_route_intent();
+                    reapply(false, s.position, s.duration);
                 } else {
                     p.resume();
+                    reapply(true, s.position, s.duration);
                 }
-                reapply(!s.playing, s.position, s.duration);
             }
             /*
              * 收藏：收藏列表只有前端有一份。

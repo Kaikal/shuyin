@@ -11,7 +11,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.1.batch17";
+pub const BUILD_TAG: &str = "1.0.1.batch18";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -4302,6 +4302,25 @@ pub fn run() {
                      * 这个循环本来就是 250ms 一拍、且只在 iOS/桌面跑，
                      * 正好当定时器的对表线程（安卓那份在 PlaybackService 里对表）。
                      */
+                    /*
+                     * iOS：自己盯着输出口有没有变（拔耳机 / 蓝牙断开 / 重新接上）。
+                     *
+                     * 通知那一路在本机实测里一次都没到过——2026-12-05 用户摘耳机，
+                     * 整份日志里 `[route]` 零行，只有系统发来的 `smtc.rcc pause`。
+                     * 所以不能只挂 `AVAudioSessionRouteChangeNotification`。
+                     *
+                     * 读到变化只置一个记号，真正的动作交给下一次 `resume()`：
+                     * 那一刻 iOS 已经把 AudioUnit 停掉/改道，cpal 的 `stream.playing`
+                     * 却还是 true（`play_stream()` 幂等空操作），只有重建流能救。
+                     */
+                    #[cfg(target_os = "ios")]
+                    {
+                        if crate::smtc::route_flap() {
+                            if let Some(p) = handle.try_state::<Player>() {
+                                p.note_route_flap();
+                            }
+                        }
+                    }
                     if crate::sleep::due() {
                         if let Some(p) = handle.try_state::<Player>() {
                             /*

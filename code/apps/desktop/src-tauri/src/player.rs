@@ -1198,6 +1198,16 @@ pub struct Shared {
     ///   「别把卡收走，我随时点回来」。
     /// 另外「前台暂停后锁屏离开」由 `Cmd::HoldPause` 补开（见 smtc 的 App 状态观察）。
     pub app_bg: AtomicBool,
+    /// 输出口变过（拔耳机 / 蓝牙断开 / 重新接上），而且**还没重建过输出流**。
+    ///
+    /// 由 250ms 心跳轮询 `AVAudioSession.currentRoute` 置位（见 `smtc::route_flap`），
+    /// `resume()` 看到它就重建流。
+    ///
+    /// 为什么要这个记号：拔耳机之后 iOS 会把 AudioUnit 停掉/改道，而 cpal 那边
+    /// `stream.playing` 仍是 true —— 我们调 `play_stream()` 是**幂等空操作**，
+    /// `sink.play()` 照样让进度往前走，用户看到的却是「锁屏显示在播、一点声没有」
+    /// （2026-12-05 用户实测）。重建流（= 重启应用做的那件事）是唯一可靠解法。
+    pub route_flapped: AtomicBool,
 }
 
 impl Default for Shared {
@@ -1241,6 +1251,7 @@ impl Default for Shared {
             hold_spent: AtomicBool::new(false),
             stream_running: AtomicBool::new(true),
             app_bg: AtomicBool::new(false),
+            route_flapped: AtomicBool::new(false),
         }
     }
 }
@@ -1918,8 +1929,8 @@ impl Player {
                         stall_pos = -1.0;
                         stall_at = Instant::now();
                         stall_tries = 0;
-                        /* 会话可能仍是 deactivate 状态，先要回来 */
-                        crate::smtc::ensure_session();
+                        /* 会话可能仍是 deactivate 状态，先要回来（强行要，不看缓存判断） */
+                        crate::smtc::ensure_session_hard();
                         let rebuilt = OutputStreamBuilder::open_default_stream();
                         match rebuilt {
                             Ok(ns) => {
@@ -2683,13 +2694,21 @@ impl Player {
         self.shared.audio_interrupted.store(true, Ordering::SeqCst);
     }
 
-    /// 被打断过、还没重建输出流。
+    /// 被打断过、或者输出口变过（都意味着「这条输出流不可信」）。
     ///
     /// 远控层用它判断「状态帧里的 `playing` 是不是假的」：中断期间 AudioUnit
-    /// 已被系统停用，我们这边 `playing` 可能还没来得及翻面——只看它就会
-    /// 跳过恢复，用户按了播放却一点声没有。
+    /// 已被系统停用、拔耳机后输出被改道，两种情况下我们这边 `playing` 都还是
+    /// true——只看它就会跳过恢复，用户按了播放却一点声没有。
     pub fn interrupted(&self) -> bool {
         self.shared.audio_interrupted.load(Ordering::SeqCst)
+            || self.shared.route_flapped.load(Ordering::SeqCst)
+    }
+
+    /// 输出口变了（拔耳机 / 蓝牙断开 / 重新接上）：下次 resume 重建输出流。
+    ///
+    /// 由 250ms 心跳轮询调用，见 `smtc::route_flap`。
+    pub fn note_route_flap(&self) {
+        self.shared.route_flapped.store(true, Ordering::SeqCst);
     }
 
     /// 恢复播放。返回值 = 「原生手里到底有没有播放器」。
@@ -2706,13 +2725,24 @@ impl Player {
              * iOS 被别的 App / 来电打断过：AudioUnit 已被系统停用，普通
              * `sink.play()` 救不回来（这正是「打断后再也播不起来、除非重启」
              * 的根因）。这一路改走重建输出流，从打断时的进度续上。
+             *
+             * **拔耳机 / 蓝牙断开走的是同一条**：那种情况下 cpal 的
+             * `stream.playing` 还是 true，`play_stream()` 幂等空操作，于是
+             * 「界面在播、进度在走、一点声没有」。判据不能靠通知（实测不来），
+             * 靠 250ms 心跳轮询输出口的变化（`route_flapped`）。
              */
-            if self.shared.audio_interrupted.swap(false, Ordering::SeqCst) {
+            let interrupted = self.shared.audio_interrupted.swap(false, Ordering::SeqCst);
+            let flapped = self.shared.route_flapped.swap(false, Ordering::SeqCst);
+            if interrupted || flapped {
                 let at = {
                     let (p, _) = *self.shared.played.lock().unwrap_or_else(|e| e.into_inner());
                     p
                 };
-                log_line(&format!("resume -> rebuild stream (was interrupted) at={at:.1}"));
+                log_line(&format!(
+                    "resume -> rebuild stream (interrupted={interrupted} route_flapped={flapped}) at={at:.1}"
+                ));
+                /* 会话可能已经是「active 但没声」的状态：强制再要一次 */
+                crate::smtc::ensure_session_hard();
                 let _ = self.tx.send(Cmd::RebuildStream { resume: true, start_at: at });
                 return has;
             }
