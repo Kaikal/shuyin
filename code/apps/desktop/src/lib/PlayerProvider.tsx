@@ -278,6 +278,56 @@ function hasNativeSource(live: LiveProbe | null): boolean {
 }
 
 /**
+ * 歌词统一入口。
+ * 本地曲目：同名 .lrc / 内嵌 → lrclib 兜底；
+ * 在线曲目：直接问平台（网易云/QQ/酷我/酷狗的歌词接口都通了），
+ *           拿不到再退回 lrclib，避免「在线歌全部没歌词」。
+ * `retry` 交给自动重试用：重试要真的重新打接口，不能命中空结果记录。
+ *
+ * **放在模块级**（不在组件里）：歌词预告（`pushLyricsForPlan`）要用同一份入口——
+ * 它走 lrclib 的话，在线歌几乎都拿不到词（lrclib 对中文歌只有纯文本歌词），
+ * 平台接口才有时间轴。两条路必须同源，否则「App 里有词、岛上没词」。
+ */
+async function lyricsFor(t: LocalTrack, retry = false): Promise<LyricsDoc> {
+  if (!isOnlineTrack(t)) return loadLyrics(t, { retry })
+  /*
+   * 断网也要有词：先看上次在线拿到的那份有没有落盘（见 `mediaCache`）。
+   * 在线曲目的音频已经能离线播（`audioCache`），歌词却每次都得重新联网，
+   * 结果就是「没网时歌在响、词是空的」（用户 2026-11 反馈）。
+   * 只有用户点「重新加载」（retry）时才无条件走网络并覆盖存量。
+   */
+  if (!retry) {
+    const saved = await cachedLyric(t.id).catch(() => null)
+    if (saved) {
+      const lines = parseLrc(saved)
+      if (lines.length) return { source: 'online', lines, plain: saved }
+      if (saved.trim()) return { source: 'online', lines: plainLyricLines(saved), plain: saved }
+    }
+  }
+  /*
+   * 平台歌词（按歌曲 id 精确取）。**只有这一路拿到的词才落盘**：
+   * 跨平台兜底 / lrclib 的结果是按歌名模糊匹配来的——歌名对得上、
+   * 时间轴却可能是另一个版本（MV / 加长版 / DJ 版）的，高亮全错。
+   * 缓存是**永久性**的（见 mediaCache），模糊结果一旦落盘就再也
+   * 不会自愈（2026-11-21 平板「海屿你歌词对不上」就是这么来的：
+   * 本平台偶尔失败一次，别家那份错时间轴的词存了一辈子）。
+   * 模糊结果只在**本次会话**显示，下次播再重新问——本平台恢复后
+   * 自然拿到对的那份。
+   */
+  const r = await onlineLyric(t)
+  if (r.text.trim()) {
+    const lines = parseLrc(r.text)
+    if (r.exact) void rememberLyric(t.id, r.text, retry)
+    return lines.length
+      ? { source: 'online', lines, plain: r.text }
+      : { source: 'online', lines: plainLyricLines(r.text), plain: r.text }
+  }
+  /* lrclib 兜底同样不落盘（按歌名模糊匹配，无法核对时间轴） */
+  const fallback = await forceOnlineLyrics(t).catch(() => null)
+  return fallback ?? { source: 'none', lines: [], plain: '' }
+}
+
+/**
  * 歌词预告：一次递几首。
  *
  * 跟直链的 6 首对齐就够——后台连着放的那几首，卡上要有词。
@@ -293,8 +343,8 @@ const LYRIC_PREFETCH_N = 6
  * 所以在**前台**（预告表就是在前台算的）顺手把这几首的词也拉下来递过去。
  *
  * 三条规矩：
- *   · 只递**带时间轴**的词——纯文本歌词（lrclib 的 plainLyrics）没有时间戳，
- *     锁屏卡按秒数取句只会取到错的行；
+ *   · 用 `lyricsFor`（在线歌问**平台**接口）——lrclib 对中文歌基本只有纯文本歌词，
+ *     没有时间轴，卡上按秒数取句会取到错的行；
  *   · **不 await**：取链那条命脉不能等歌词（`next_prefetch` 已经递出去了），
  *     歌词晚一步到不影响出声，晚很多步才影响卡上有没有词；
  *   · 拉不到就跳过——原生那边还有自己找 lrclib 的一条兜底。
@@ -302,7 +352,7 @@ const LYRIC_PREFETCH_N = 6
 async function pushLyricsForPlan(plan: { index: number; track: LocalTrack }[]): Promise<void> {
   const items: Array<{ title: string; artist: string; lines: { t: number; x: string }[] }> = []
   for (const { track } of plan.slice(0, LYRIC_PREFETCH_N)) {
-    const doc = await loadLyrics(track).catch(() => null)
+    const doc = await lyricsFor(track).catch(() => null)
     const lines = (doc?.lines ?? []).filter(l => l.time >= 0)
     if (!lines.length) continue
     items.push({
@@ -2317,50 +2367,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, [queueState])
 
   /**
-   * 歌词统一入口。
-   * 本地曲目：同名 .lrc / 内嵌 → lrclib 兜底；
-   * 在线曲目：直接问平台（网易云/QQ/酷我/酷狗的歌词接口都通了），
-   *           拿不到再退回 lrclib，避免「在线歌全部没歌词」。
-   * `retry` 交给下面那次自动重试用：重试要真的重新打接口，不能命中空结果记录。
+   * 歌词统一入口搬到模块级了（`lyricsFor`）：歌词预告（`pushLyricsForPlan`）
+   * 要用同一份入口——走 lrclib 的话在线歌几乎都拿不到带时间轴的词。
    */
-  const lyricsFor = useCallback(async (t: LocalTrack, retry = false): Promise<LyricsDoc> => {
-    if (!isOnlineTrack(t)) return loadLyrics(t, { retry })
-    /*
-     * 断网也要有词：先看上次在线拿到的那份有没有落盘（见 `mediaCache`）。
-     * 在线曲目的音频已经能离线播（`audioCache`），歌词却每次都得重新联网，
-     * 结果就是「没网时歌在响、词是空的」（用户 2026-11 反馈）。
-     * 只有用户点「重新加载」（retry）时才无条件走网络并覆盖存量。
-     */
-    if (!retry) {
-      const saved = await cachedLyric(t.id).catch(() => null)
-      if (saved) {
-        const lines = parseLrc(saved)
-        if (lines.length) return { source: 'online', lines, plain: saved }
-        if (saved.trim()) return { source: 'online', lines: plainLyricLines(saved), plain: saved }
-      }
-    }
-    /*
-     * 平台歌词（按歌曲 id 精确取）。**只有这一路拿到的词才落盘**：
-     * 跨平台兜底 / lrclib 的结果是按歌名模糊匹配来的——歌名对得上、
-     * 时间轴却可能是另一个版本（MV / 加长版 / DJ 版）的，高亮全错。
-     * 缓存是**永久性**的（见 mediaCache），模糊结果一旦落盘就再也
-     * 不会自愈（2026-11-21 平板「海屿你歌词对不上」就是这么来的：
-     * 本平台偶尔失败一次，别家那份错时间轴的词存了一辈子）。
-     * 模糊结果只在**本次会话**显示，下次播再重新问——本平台恢复后
-     * 自然拿到对的那份。
-     */
-    const r = await onlineLyric(t)
-    if (r.text.trim()) {
-      const lines = parseLrc(r.text)
-      if (r.exact) void rememberLyric(t.id, r.text, retry)
-      return lines.length
-        ? { source: 'online', lines, plain: r.text }
-        : { source: 'online', lines: plainLyricLines(r.text), plain: r.text }
-    }
-    /* lrclib 兜底同样不落盘（按歌名模糊匹配，无法核对时间轴） */
-    const fallback = await forceOnlineLyrics(t).catch(() => null)
-    return fallback ?? { source: 'none', lines: [], plain: '' }
-  }, [])
 
   /* 歌词：跟随当前曲目加载（本地优先，miss 后在线），全应用共享 */
   const currentId = currentTrack(queueState)?.id ?? null
