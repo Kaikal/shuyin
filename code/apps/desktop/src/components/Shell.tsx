@@ -343,10 +343,11 @@ export function PlayBar({ onOpenQueue, queueOpen, onOpenNow, onOpenDetail, onOpe
                     </span>
                   )}
                 </div>
-                <div className="pb-sub on-glass">
-                  {p.loading
+                <div className={'pb-sub on-glass' + (p.trackError ? ' is-err' : '')}>
+                  {/* 这一首放不了：提示就写在这行（本来就是歌词位），不再弹屏幕上方 */}
+                  {p.trackError ?? (p.loading
                     ? '正在加载…'
-                    : p.onlineBusy ? '正在解析播放地址…' : (lyricLine ?? `${p.onlineActual?.singer || t.artist} · ${t.album}`)}
+                    : p.onlineBusy ? '正在解析播放地址…' : (lyricLine ?? `${p.onlineActual?.singer || t.artist} · ${t.album}`))}
                 </div>
                 </div>
                 {/* 横滑时从边缘顶进来的「下一首 / 上一首」：滑到一半就能看见它是什么歌 */}

@@ -11,7 +11,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.1.batch19";
+pub const BUILD_TAG: &str = "1.0.1.batch20";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -1104,6 +1104,17 @@ fn smtc_update(
             None => (playing, 0.0),
         }
     };
+    /*
+     * 缺省位置取引擎真值，不是 0。
+     *
+     * 卡上第一行现在是「当前这句歌词」，定位全靠这个秒数——老前端（或者
+     * 某条不需要位置的调用）不传时落到 0，就会被当成前奏，卡上顶一个
+     * 「♪」不动。取真值最稳，也只是多一次内存读。
+     *
+     * 换歌归零不在这里立「挂起记号」：前端推 0 的这一刻也可能是用户在拖
+     * 进度条（拖到 0），拿它当换歌会把心跳冻住几十秒。真正需要挡的是原生
+     * 接歌那条慢路径（取链 1~9 秒），见 `player.rs` 的 `relay_dir`。
+     */
     smtc::update(
         &app,
         title,
@@ -1111,13 +1122,6 @@ fn smtc_update(
         album,
         playing,
         cover.unwrap_or_default(),
-        /*
-         * 缺省位置取引擎真值，不是 0。
-         *
-         * 卡上第一行现在是「当前这句歌词」，定位全靠这个秒数——老前端（或者
-         * 某条不需要位置的调用）不传时落到 0，就会被当成前奏，卡上顶一个
-         * 「♪」不动。取真值最稳，也只是多一次内存读。
-         */
         position.unwrap_or(engine_pos),
         duration.unwrap_or(0.0),
         fav.unwrap_or(false),
@@ -4407,8 +4411,17 @@ pub fn run() {
                     #[cfg(any(target_os = "ios", target_os = "macos"))]
                     {
                         if let Some(p) = handle.try_state::<Player>() {
-                            let (_, playing, pos, dur) = p.state_lite();
-                            if playing && dur > 0.0 && !crate::smtc::card_held() {
+                            let (idx, playing, pos, dur) = p.state_lite();
+                            /*
+                             * 刚换歌、引擎还没换过去：这时候 `pos` 是**上一首**的
+                             * 秒数。卡上刚被 `card_for_parts` 归零，照这个推就是把
+                             * 进度条拽回上一首——用户 2026-12-05 报的「锁屏点下一
+                             * 首，进度条不会立马归零」。见 `smtc::mark_pending`。
+                             */
+                            let pending = crate::smtc::card_pending_for(
+                                usize::try_from(idx).unwrap_or(usize::MAX),
+                            );
+                            if playing && dur > 0.0 && !crate::smtc::card_held() && !pending {
                                 /*
                                  * 歌词换句那一刻也要立刻推。
                                  *

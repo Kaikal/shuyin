@@ -412,6 +412,34 @@ pub fn card_held() -> bool {
     false
 }
 
+/// 换歌挂起：从「卡推到 0」到「引擎真的换过去」之间，心跳不许拿旧歌的位置覆盖它。
+/// 参数是换歌**之前**引擎播的那一首（见 `apple::mark_pending`）。
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub fn mark_pending(cur: usize) {
+    apple::mark_pending(cur);
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+pub fn mark_pending(_cur: usize) {}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub fn card_pending_for(cur: usize) -> bool {
+    apple::card_pending_for(cur)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+pub fn card_pending_for(_cur: usize) -> bool {
+    false
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub fn clear_pending() {
+    apple::clear_pending();
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+pub fn clear_pending() {}
+
 /// 歌词换句了没有：心跳据此立刻重推，不等 1 秒的进度节拍。
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn lyric_turn(pos: f64) -> bool {
@@ -1286,6 +1314,57 @@ mod apple {
         }
     }
 
+    /// 记下「换歌之前引擎播的是哪一首」，心跳拿它判「引擎换过去了没有」。
+    ///
+    /// 为什么需要它（2026-12-05 用户报「锁屏点下一首，系统播放条上的进度条
+    /// 不会立马归零」）：换歌那一刻 `card_for_parts` 已经把卡推成 0 秒，可引擎
+    /// 手里还是**上一首**（取链要 1~9 秒，旧歌继续响）。250ms 对表线程每秒取
+    /// `state_lite()` 补一次进度，取到的就是旧歌的 68.8 秒 —— 刚归零的卡又被
+    /// 推回 68.8，用户看到的就是「点了下一首，进度条还停在上一首的位置」。
+    ///
+    /// 记号里存的是**旧**下标：引擎还停在那儿 = 位置不可信，别喂；引擎换了
+    /// （不管换成目标还是用户另点的）就解封，恢复正常对表。
+    static PENDING: std::sync::Mutex<Option<(usize, std::time::Instant)>> =
+        std::sync::Mutex::new(None);
+
+    /// 换歌开始：`cur` = 此刻引擎还在播的那一首（不是目标下标）。
+    pub fn mark_pending(cur: usize) {
+        if let Ok(mut g) = PENDING.lock() {
+            *g = Some((cur, std::time::Instant::now()));
+        }
+    }
+
+    /// 心跳问一句「现在能不能喂位置」。`cur` = 引擎此刻播的下标。
+    ///
+    ///   · 还是换歌前那一首 → true（别喂，卡停在刚推的 0）；
+    ///   · 引擎已经换过去了 → 解封，返回 false（新的位置就是新歌的，可以喂）；
+    ///   · 30 秒还没换（取链卡死、整轮全废）→ 解封，让心跳把真值推上去，
+    ///     不能因为这枚记号把卡永久冻在 0 秒上。
+    pub fn card_pending_for(cur: usize) -> bool {
+        let Ok(mut g) = PENDING.lock() else { return false };
+        match *g {
+            Some((base, at)) => {
+                if cur == base && at.elapsed().as_secs_f64() < 30.0 {
+                    return true;
+                }
+                *g = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// 这一轮换歌收尾（接上了 / 全废了）：解封，心跳恢复推真值。
+    pub fn clear_pending() {
+        if let Ok(mut g) = PENDING.lock() {
+            *g = None;
+        }
+    }
+
+    /// `refetch_cover` 补完封面后要用原生真值重推，而那条路径只有 `AppHandle` 能取到。
+    /// 在 `init` 里存一份（Now Playing 是进程级的，一个进程一个句柄就够）。
+    static APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+
     #[derive(Clone)]
     struct LastInfo {
         /// 这条元信息的「代」。每次**显式**推送（`apply`）自增；
@@ -1742,8 +1821,26 @@ mod apple {
             let ok = crate::coverart::resolve(&url).is_some();
             crate::player::log(&format!("smtc: cover prefetch {}", if ok { "ok" } else { "fail" }));
             if ok {
-                /* 下载完成后重推：这时 lookup 命中，封面就上卡了 */
-                reapply(playing, pos, dur);
+                /*
+                 * 重推用**此刻的引擎真值**，不要用调用方传进来的那一组。
+                 *
+                 * 换歌那一刻传进来的是 0（`card_for_parts` 刚把卡归零），而封面
+                 * 下载要一两秒——这期间新歌早就在响了，拿 0 重推会把进度条拽回
+                 * 起点（用户看到「进度条自己往回跳」）。暂停态同理：旧 `playing`
+                 * 会把卡片画成在播。
+                 */
+                let (pl, ps, du) = APP
+                    .get()
+                    .and_then(|a| {
+                        use tauri::Manager;
+                        a.try_state::<crate::player::Player>()
+                            .map(|p| {
+                                let l = p.state_lite();
+                                (l.1, l.2, l.3)
+                            })
+                    })
+                    .unwrap_or((playing, pos, dur));
+                reapply(pl, ps, if du > 0.0 { du } else { dur });
             }
         });
     }
@@ -1787,6 +1884,8 @@ mod apple {
         if INSTALLED.get().is_some() {
             return Ok(());
         }
+        /* 补封面那条后台线程要按真值重推，见 `APP` 的注释 */
+        let _ = APP.set(app.clone());
         /*
          * iOS 的三件前置：配音频会话、注册中断观察、接管远控事件。
          * MediaPlayer / AVFoundation 两端都先拉进进程——`class!` 查不到类会 panic。

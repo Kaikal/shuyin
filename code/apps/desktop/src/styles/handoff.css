@@ -6302,3 +6302,35 @@ html[data-shell='phone'][data-wide='1'] .settings-page .set-tabs {
   }
 }
 
+
+/*
+ * 手机 / 车机：这一首放不了 → 提示写在歌词位，不弹顶部横条。
+ *
+ * 占的是原来「歌词 / 暂无歌词」那一块，所以切歌时版面一个像素都不跳；
+ * 用错误色区分「没歌词」和「放不了」，字号沿用各位置原来的空态字号。
+ */
+html[data-shell='phone'] .imm-mp-lyr .imp-empty.is-err .t { color: var(--sy-error); }
+html[data-shell='phone'] .imm-mini-lyrics .iml-empty.is-err .iml-empty-t { color: var(--sy-error); }
+html[data-shell='car'] .imm-car-lyr .icl-empty.is-err { color: var(--sy-error); }
+
+/*
+ * 整屏歌词页 / 播放页右栏 / 全屏歌词：这块地方本该是歌词，放不了就写在这儿。
+ * 居中偏上，字号比正文歌词小一档——它是提示，不是内容。
+ */
+.lyr-err {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 24px 12%;
+  text-align: center;
+}
+.lyr-err-t {
+  font-size: 15px;
+  line-height: 1.5;
+  color: var(--sy-error);
+}
+html[data-shell='phone'] .imm-mp-lyricbody > .lyr-err {
+  /* 手机歌词页：贴着可见区域中上，别被底部的控制行压住 */
+  padding-bottom: 4%;
+}

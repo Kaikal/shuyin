@@ -161,6 +161,14 @@ interface PlayerCtx {
   removeTrack(id: string): Promise<void>
   /** 播放失败提示（一次性；UI 读走后自动清理） */
   lastError: string | null
+  /**
+   * 「当前这一首加载失败」的一句话，贴在歌词位上显示（播放条副标题 / 播放页歌词带 /
+   * 歌词页）。空 = 没失败。
+   *
+   * 为什么要和 `lastError` 分开：`lastError` 是顶部那条带「重试 / 换源 / 停止」
+   * 的横条，适合整轮失败；单曲失败切歌时一条条往上冒太吵（用户 2026-12-05 反馈）。
+   */
+  trackError: string | null
   clearError(): void
   /**
    * **用户按「停止」**：把这一轮取链连同它派生出来的自动行为一起撤掉。
@@ -308,6 +316,20 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const [lastTruncated, setLastTruncated] = useState(false)
   const [scanScope, setScanScope] = useState<ScanScope>('fast')
   const [lastError, setLastError] = useState<string | null>(null)
+  /**
+   * 「这一首放不了」的提示，**不走顶部提示条**，而是贴在歌词位上。
+   *
+   * 用户 2026-12-05 的要求：加载失败一次就弹一条横在屏幕上方，切歌频繁时
+   * 一串串往上冒，很烦。播放器本来就有现成的位置——播放条副标题、播放页的
+   * 歌词带、整屏歌词页，都是「这会儿在唱什么」的位置，把「唱不了了」写在
+   * 那儿最合乎直觉，也不用另开一块 UI。
+   *
+   * 与 `lastError` 的分工：
+   *   · `lastError` 是**整轮 / 整队列**的毛病（都放不了、超时换源、试听片段…），
+   *     它带着「重试 / 换源 / 停止」三个按钮，仍然走顶部那条；
+   *   · `trackError` 只描述**当前这一首**，5 秒后自动切下一首，不需要按钮。
+   */
+  const [trackError, setTrackError] = useState<string | null>(null)
   const [lyrics, setLyrics] = useState<LyricsDoc | null>(null)
   const [lyricsLoading, setLyricsLoading] = useState(false)
   /**
@@ -415,7 +437,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
          * 什么都没有；再点可能还是什么都没有。现在把它交给兜底出口：先按当前
          * 进度重载一次（多半是取链 / 建流卡住），还不行就跳下一首。
          */
-        setLastError('加载超时，正在换源重试…')
+        setTrackError('加载超时，正在换源重试…')
         salvageRef.current?.('loadtimeout')
       }).catch(() => {
         /* 连原生都问不到：同样按失败处理，别让这一首把播放停住 */
@@ -824,6 +846,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     /* 试听重试的记忆跟着曲目走：换一首就清零，别把上一首跳过的平台带过来 */
     if (trialSkip.current.key !== key) trialSkip.current = { key, platform: null }
     curLoad.current = { track, index }
+    /* 新的一轮开始：上一首的失败提示不能赖在这首上（见 trackError 的注释） */
+    setTrackError(null)
     /*
      * 这一轮取链的序号：任何新的一轮都会 +1，旧一轮在下一个 await 边界自己退出
      * （见 online.ts 的 cancel）。**必须在所有定时器/副作用之前取**，
@@ -983,6 +1007,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         pullFail.current = 0
         retryTries.current = { key: '', n: 0 }
         setLastError(null)
+        setTrackError(null)
         /*
          * 缓存命中也要把音质选中态补上：这条路不走 resolvePlayUrl，
          * `onlineQuality` 以前一直没人设置，音质下拉「没有对应选中」。
@@ -1030,6 +1055,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           retryTries.current = { key: '', n: 0 }
           /* 上一首的失败提示不能赖在新歌上：取链成功就撤掉 */
           setLastError(null)
+          setTrackError(null)
           lastSourceId.current = r.sourceId
           lastPlatform.current = r.platform
           /* 未校验的地址要标出来：用户听出「有点不对劲」时，界面上得有据可查 */
@@ -1160,7 +1186,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
            */
           if (e instanceof NoSourceError) {
             if (loadedRef.current === key) loadedRef.current = null
-            setLastError(detail)
+            /* 也一样贴在歌词位：这句话恰恰最需要被看见，又不该在顶部反复弹 */
+            setTrackError(detail)
             void bridge.trace(`nosource idx=${index} kind=${e.kind} msg=${detail}`)
             return
           }
@@ -1217,9 +1244,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           /* 取链失败也要留痕：不然「点了下一首就没声音」只能靠猜是网络还是音源 */
           void bridge.trace(
             `loadfail ep=${ep} idx=${index} why=${why} pull=${pullFail.current} skip=${canSkip ? 1 : 0}`
-            + ` msg=${detail.slice(0, 70)}`,
+            + ` name="${name}" msg=${detail.slice(0, 70)}`,
           )
-          setLastError(canSkip ? `「${name}」${detail}　3 秒后自动切到下一首` : `「${name}」${detail}`)
+          /*
+           * 提示改贴在**歌词位**（播放条副标题 / 播放页的歌词带 / 歌词页），
+           * 不再弹屏幕上方那条横条——切歌频繁时它一串串往上冒，用户 2026-12-05
+           * 明确说「太烦了」。原文案里那句「3 秒后自动切到下一首」也一并收掉：
+           * 自动切歌的节奏（3 秒 / 连续失败 800ms）一个字没动，只是不再把秒数
+           * 写在界面上——连着挂几首时实际是 800ms，写 3 秒反而是假话。
+           */
+          setTrackError(canSkip ? '加载失败 · 即将切到下一首' : '加载失败')
           /*
            * 留一个「网回来就自己重来」的记号。
            *
@@ -1682,7 +1716,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           // Rust 侧还没加载音频（恢复出来的是时长未知的曲目）：
           // 只同步音量，别让空转的 0:00 / 0:00 覆盖掉恢复出来的进度
           setSnapshot(s => ({ ...s, volume: p.volume }))
-          if (p.error) setLastError(p.error)
+          if (p.error) setTrackError(p.error)
           return
         }
         /* 帧里的时长默认作数；切歌闸门期间会被换成新歌的（见下） */
@@ -1778,7 +1812,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
          * 落盘的那份），还不行就跳下一首。
          */
         if (p.error) {
-          setLastError(p.error)
+          setTrackError(p.error)
           const at = typeof p.index === 'number' ? p.index : -1
           /*
            * 报错的是不是「我正在等的这首」。
@@ -3539,6 +3573,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     if (snapshot.playing) {
       pullFail.current = 0
       rescue.current = { key: '', n: 0 }
+      /* 出声了就说明这首能放：歌词位上那句「加载失败」必须当场撤掉 */
+      setTrackError(null)
       /*
        * **不清 `deadKeys`。**
        *
@@ -3559,7 +3595,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     return () => window.clearTimeout(t)
   }, [onlineNotice])
 
-  const clearError = useCallback(() => setLastError(null), [])
+  const clearError = useCallback(() => { setLastError(null); setTrackError(null) }, [])
 
   /**
    * 用户按「停止」：真的把机器停下来。
@@ -3602,6 +3638,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     snapRef.current = { ...snapRef.current, playing: false }
     setSnapshot(s => (s.playing ? { ...s, playing: false } : s))
     setLastError(null)
+    setTrackError(null)
     void bridge.trace('stop user')
     void bridge.stop()
   }, [bumpEpoch, stopLoading])
@@ -4443,6 +4480,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     failRetry.current = null
     retryTries.current = { key: '', n: 0 }
     setLastError(null)
+    setTrackError(null)
     reloadOnline(false)
   }, [reloadOnline])
 
@@ -4600,6 +4638,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     setScrubbing: (b: boolean) => { scrubRef.current = b },
     addToQueue, addManyToQueue, reorder, remove, removeTracks, clear, refreshLibrary, scan, rescan, removeTrack,
     lastError, clearError, stopPlayback, lyrics, lyricsLoading, reloadLyrics,
+    trackError,
     sleep, setSleep, audioGuard, setAudioGuard,
   }), [queueState, snapshot, scanning, scanProgress, library, libraryVersion, lastScanAt, lastRoots,
     lastSkipped, lastTruncated, scanScope, loading,
@@ -4609,7 +4648,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     muted, toggleMute, nudgeVolume,
     addToQueue, addManyToQueue, reorder, remove,
     removeTracks, clear,
-    refreshLibrary, scan, rescan, removeTrack, lastError, clearError, stopPlayback, lyrics, lyricsLoading, reloadLyrics,
+    refreshLibrary, scan, rescan, removeTrack, lastError, trackError, clearError, stopPlayback, lyrics, lyricsLoading, reloadLyrics,
     sleep, setSleep, audioGuard, setAudioGuard])
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>

@@ -2413,6 +2413,7 @@ impl Player {
                                     n.cover.clone(),
                                     n.duration,
                                     n.index,
+                                    0.0,
                                 );
                                 log_line(&format!("auto -> idx={} \"{}\"", n.index, n.title));
                                 let _ = tx_self.send(Cmd::Play {
@@ -3046,20 +3047,31 @@ fn card_for(item: &crate::srchost::ChainItem) {
         item.cover.clone(),
         item.duration,
         item.index,
+        /* 换歌：卡上进度归零（否则会带着上一首的位置，见用户 2026-12-05 反馈） */
+        0.0,
     );
 }
 
 /// 同 [`card_for`]，但元信息是零散字段（预告表和原料链是两个结构体）。
-fn card_for_parts(title: String, artist: String, album: String, cover: String, dur: f64, index: usize) {
+///
+/// `position` = 卡上要摆的已播秒数。换歌一律传 0；只有「整轮取链全废、卡片
+/// 要退回实际在播的那首」才传引擎真值——那时候歌根本没换，写 0 等于把进度条
+/// 抹掉（见 `relay_fail`）。
+fn card_for_parts(
+    title: String,
+    artist: String,
+    album: String,
+    cover: String,
+    dur: f64,
+    index: usize,
+    position: f64,
+) {
     let Some(app) = APP.get().cloned() else { return };
     let idx = index as i64;
     /*
-     * **放后台线程**：封面常常只有一个网址，要现下载（一两秒）。
-     * 这一行在音频线程上跑，堵住它就是「切歌时咔一下」。
+     * **放后台线程**：这一行在音频线程上跑，读封面 / 建字典都可能堵住它。
      */
     std::thread::spawn(move || {
-        let art = crate::coverart::resolve(&cover);
-        let path = art.map(|a| a.path).unwrap_or_default();
         /*
          * 播放态**照实取**，不要写死 true。
          *
@@ -3074,15 +3086,53 @@ fn card_for_parts(title: String, artist: String, album: String, cover: String, d
         };
         crate::append_log(
             &app,
-            &format!(
-                "card idx={idx} \"{title}\" art={} playing={}",
-                if path.is_empty() { "none" } else { "ok" },
-                playing,
-            ),
+            &format!("card idx={idx} \"{title}\" pos={position:.1} playing={playing}"),
         );
+        /*
+         * **先把卡摆正（歌名 + 进度），再去补封面。**
+         *
+         * 用户 2026-12-05：锁屏点下一首，系统播放条上的进度条不会立马归零。
+         * 以前这里先 `coverart::resolve`（只有网址时要下载，一两秒，弱网更久）
+         * 再 update —— 那几秒里卡上还是上一首的进度；现在 update 先跑（`artwork`
+         * 走同步缓存，没命中就占位图，见 `apply_inner`），封面下好再补一次。
+         */
+        crate::smtc::update(
+            &app,
+            title.clone(),
+            artist.clone(),
+            album.clone(),
+            playing,
+            cover.clone(),
+            position,
+            dur,
+            false,
+        );
+        let art = crate::coverart::resolve(&cover);
+        let Some(a) = art else { return };
+        /*
+         * 补封面用的是**显式推送**（元信息代数 +1）。要是这期间用户又切了歌，
+         * 这一推就会把新歌的名字盖回旧的——所以先看引擎还在不在这一首上。
+         */
+        use tauri::Manager;
+        let Some(p) = app.try_state::<Player>() else { return };
+        let l = p.state_lite();
+        if l.0 != idx {
+            return;
+        }
+        crate::append_log(&app, &format!("card idx={idx} art=ok"));
         /* 最后一个 false = 「这首收没收藏」：原生这一刻不知道（收藏列表只在前端），
            先按未收藏画，前端那条 `smtc_update` 到了会覆盖成真值。 */
-        crate::smtc::update(&app, title.clone(), artist.clone(), album.clone(), playing, path, 0.0, dur, false);
+        crate::smtc::update(
+            &app,
+            title,
+            artist,
+            album,
+            l.1,
+            a.path,
+            if l.2 > 0.0 { l.2 } else { position },
+            if l.3 > 0.0 { l.3 } else { dur },
+            false,
+        );
     });
 }
 
@@ -3162,6 +3212,14 @@ fn relay_dir(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize, dir: Dir) -> bool 
             APP.get().and_then(|app| crate::cache_lookup_any(app, &item.id))
         });
     if let Some(p) = local {
+        /*
+         * 换歌那一刻起，心跳**不许**再拿「引擎此刻的位置」覆盖卡片。
+         *
+         * 引擎还在播上一首（本地文件也要等下一拍才切），`state_lite()` 报的是旧歌
+         * 的秒数；不挡住的话，刚归零的卡一秒后又被推回上一首的位置——用户
+         * 2026-12-05 报的「锁屏点下一首，进度条不归零」就是这个。
+         */
+        crate::smtc::mark_pending(cur);
         sh.relayed.store(item.index as i64, Ordering::SeqCst);
         card_for(&item);
         log_line(&format!("relay(local) -> idx={} \"{}\"", item.index, item.title));
@@ -3198,6 +3256,8 @@ fn relay_dir(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize, dir: Dir) -> bool 
      * **只动卡片，不动 `relayed`**：取链可能失败，失败时前端要是已经按
      * 「原生接到了第 N+1 首」对齐过队列，就会白白跳过一首（用户看到「少了一首」）。
      */
+    /* 同上：取链要 1~9 秒，这期间引擎还在播上一首，心跳不能拿它的位置覆盖归零 */
+    crate::smtc::mark_pending(cur);
     card_for(&item);
 
     let sh2 = sh.clone();
@@ -3205,15 +3265,20 @@ fn relay_dir(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize, dir: Dir) -> bool 
     let gen = sh.load_gen.load(Ordering::SeqCst);
     std::thread::spawn(move || {
         /*
-         * 15s：这是**整条链**的等待上限，不再是每条脚本各 30s。
+         * 9s：这是**整条链**的等待上限。
          *
-         * 2026-12-04 把 srchost 改成「每条脚本一个线程、全部并发发起」之后，
-         * 5 条脚本是同时在跑的，30s 从「每条」变成了「总共」，曲终后要静音
-         * 等半分钟才接下一首。而前端 WebView 取同一首只要 1~2 秒——
-         * 原生给到 15s 已经是很宽的余量了，再久就是这条链本身有问题，
-         * 早点认输交给前端/下一轮反而更好。
+         * 2026-12-05 从 15s 收到 9s。锁屏点「下一曲」时用户能立刻感到这段等待
+         * ——旧歌还在响、卡上已经换了名，看着就像「点了没反应」。而
+         * `srchost` 那边已经改成每档均分预算、单请求 5 秒，9 秒足够把
+         * 主档位 + 降档都试一遍；再久就是这条链本身有问题，早点认输
+         * 往后跳一首，比死磕一首强。
          */
-        let r = host.resolve(&scripts, &item.platform, &item.quality, &raw, &cookies, 15_000);
+        let q = crate::srchost::cap_quality(&item.quality, "320k");
+        log_line(&format!(
+            "relay 取链 idx={} \"{}\" q={q}",
+            item.index, item.title
+        ));
+        let r = host.resolve(&scripts, &item.platform, &q, &raw, &cookies, 9_000);
         // 期间用户自己点了别的歌：这次结果作废，绝不能把新歌顶掉
         if sh2.load_gen.load(Ordering::SeqCst) != gen {
             return;
@@ -3309,6 +3374,42 @@ fn relay_fail(sh: Arc<Shared>, tx: Sender<Cmd>, gen: u64, skip: usize, dir: Dir)
         return;
     }
     sh.ended.store(true, Ordering::SeqCst);
+    /*
+     * 把卡上的名字恢复成**实际在播的这一首**。
+     *
+     * `relay_dir` 在取链之前就把卡换成了目标曲（那是对的，避免看着像卡住），
+     * 但整条退路全废之后没人再纠正它——前端在后台冻着不会管。用户看到的就是
+     * 「卡上是 A、耳朵里还是 B」，正是 2026-12-05 报的那类「歌名对不上」。
+     */
+    {
+        /*
+         * 整轮全废：卡上刚才已经被换成了目标曲（`relay_dir` 取链前就换名），
+         * 现在退回**实际在播的那一首**。
+         *
+         * 位置必须用真值：歌根本没换，写 0 等于把进度条抹掉——用户会以为
+         * 「点了一下下一首，播放被重置了」。换歌挂起记号也在这里解封。
+         */
+        crate::smtc::clear_pending();
+        let cur = sh.index.load(Ordering::SeqCst);
+        let hit = sh
+            .chain
+            .lock()
+            .ok()
+            .and_then(|c| c.items.iter().find(|i| i.index == cur).cloned());
+        if let Some(it) = hit {
+            let pos = current_position(&sh);
+            let dur = *sh.duration.lock().unwrap_or_else(|e| e.into_inner());
+            card_for_parts(
+                it.title.clone(),
+                it.artist.clone(),
+                it.album.clone(),
+                it.cover.clone(),
+                if dur > 0.0 { dur } else { it.duration },
+                it.index,
+                pos,
+            );
+        }
+    }
     /*
      * 这时候手里一首能播的都没有。**保活还得续上**：`relay_retry_later` 要等网
      * 回来才有戏，而 iOS 一旦没有音频输出就把进程挂起，那个重试线程跟着冻死。

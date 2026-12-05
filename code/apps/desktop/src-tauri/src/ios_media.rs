@@ -147,6 +147,10 @@ pub const LYRIC_INTRO: i64 = -2;
 /// 抽成纯函数是为了能在开发机（Windows）上直接跑边界用例——整个模块的
 /// 其余部分都挂在 `#[cfg(target_os = "ios")]` 上，交叉编译又不方便，
 /// 二分少写一个 `<=` 就是「歌词永远慢一句」，这种错只能靠单测兜住。
+///
+/// 非 iOS 平台只有单测会调它（`line_now` 在那边恒返回「没歌词」），
+/// 所以 `dead_code` 是预期内的。
+#[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
 pub(crate) fn line_index(ts: &[f64], pos: f64) -> i64 {
     let mut lo = 0usize;
     let mut hi = ts.len();

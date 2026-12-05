@@ -500,16 +500,36 @@ fn resolve_in(
     /* 墙钟（见 `wall_ms` 的注释：Instant 在 iOS 进程挂起期间不走） */
     let deadline = wall_ms() + budget_ms;
     let mut last = String::from("取链失败");
-    for q in ladder {
-        if wall_ms() >= deadline {
+    let slots = ladder.len().max(1);
+    for (i, q) in ladder.iter().enumerate() {
+        let left = deadline.saturating_sub(wall_ms());
+        if left == 0 {
             return Err(format!("{last}（已超时）"));
         }
+        /*
+         * **每一档均分剩余预算，别让第一档吃光全部。**
+         *
+         * 2026-12-05 日志（batch15/19）：锁屏切歌 52 次取链只有 4 次成功，
+         * 失败清一色是「音质 master 返回了空地址（已超时）」—— 20 秒预算
+         * 全被 master 这一档耗掉了。`call_handler` 是「跑到 deadline 才回来」
+         * 的抽水循环，第一档接不通就抽到点，循环进第二档时 `left == 0`，
+         * 320k / 128k 一次都没试过。
+         *
+         * 而前端那条路每档各给一份独立预算、还能逐级降，所以「前台放得出来、
+         * 锁屏放不出来」。
+         *
+         * 按「剩余预算 / 剩余档数」切：20 秒 6 档就是每档 3.3 秒，最后一档
+         * 也一定轮得到。下限 2.5 秒（够一次完整 musicUrl），上限 6 秒
+         * （只有一档时别把整轮预算都押上去傻等）。
+         */
+        let slice = (left / (slots - i) as u64).clamp(2_500, 6_000).min(left);
+        let sub_deadline = wall_ms() + slice;
         let payload = serde_json::json!({
             "source": platform,
             "action": "musicUrl",
             "info": { "type": q, "musicInfo": raw },
         });
-        match call_handler(ctx, &payload, deadline) {
+        match call_handler(ctx, &payload, sub_deadline) {
             Ok(url) if !url.is_empty() => return Ok(url),
             Ok(_) => last = format!("音质 {q} 返回了空地址"),
             Err(e) => last = format!("音质 {q}: {e}"),
@@ -518,7 +538,34 @@ fn resolve_in(
     Err(last)
 }
 
-/// 请求档 + 逐级往下（脚本没声明的档位跳过），与前端 `qualitiesToTry` 同义。
+/// 把请求音质压到 `cap` 这一档（比它高的都换成它）。
+///
+/// 「用户已经在等」的那条路（锁屏点下一曲 / 曲终接歌）用它：先按 320k 把
+/// 声音接上，别把 9 秒的等待预算耗在第一档 master 上。
+///
+/// 预取（`ahead`）**不用**它：那条路有 20 秒，按用户设的音质慢慢试。预取成功
+/// 之后接歌直接用现成的直链，音质照样是用户要的那档；只有预取没赶上、要现场
+/// 取链时，才退到 320k 保个「有声音」。
+pub fn cap_quality(wanted: &str, cap: &str) -> String {
+    let rank = |q: &str| QUALITY_ORDER.iter().position(|x| *x == q);
+    match (rank(wanted), rank(cap)) {
+        (Some(a), Some(b)) if a > b => cap.to_string(),
+        _ => wanted.to_string(),
+    }
+}
+
+/// 请求档 + 逐级往下（脚本没声明的档位跳过）。
+///
+/// ## 只留三档：请求档 → 320k → 128k
+///
+/// 前端是「每档各给 6 秒」，所以六档全试得起。原生没有那个预算：
+/// 锁屏点下一曲只等 9 秒、预取 20 秒，按全档位摊下来每档两秒多，
+/// master/atmos/hires/flac24bit 这几个几乎永远没货的档位会把时间吃干，
+/// 真正能出链的 320k 一次都轮不到——2026-12-05 那批日志就是这个形状
+/// （52 次取链 4 次成功，失败全是「master 已超时」）。
+///
+/// 砍掉中间档的代价是「本来只能出 flac 的那首歌会降到 320k」，
+/// 但换回来的是「有声音」。后台播放里这条取舍不用犹豫。
 fn quality_ladder(inited: &serde_json::Value, platform: &str, wanted: &str) -> Vec<String> {
     /*
      * inited 的形状（洛雪约定）：
@@ -533,14 +580,18 @@ fn quality_ladder(inited: &serde_json::Value, platform: &str, wanted: &str) -> V
         .map(|a| a.iter().filter_map(|v| v.as_str()).map(|s| s.to_string()).collect())
         .unwrap_or_default();
     let wanted = if wanted.is_empty() { "320k" } else { wanted };
+    let rank = |q: &str| QUALITY_ORDER.iter().position(|x| *x == q);
     let mut out = vec![wanted.to_string()];
-    if let Some(mut i) = QUALITY_ORDER.iter().position(|q| *q == wanted) {
-        while i > 0 {
-            i -= 1;
-            let q = QUALITY_ORDER[i];
-            if supported.iter().any(|s| s == q) && !out.iter().any(|o| o == q) {
-                out.push(q.to_string());
+    for q in ["320k", "128k"] {
+        /* 只往下降：请求档是 128k 时不该反手去要 320k */
+        if let (Some(a), Some(b)) = (rank(q), rank(wanted)) {
+            if a >= b {
+                continue;
             }
+        }
+        let ok = supported.is_empty() || supported.iter().any(|s| s == q);
+        if ok && !out.iter().any(|o| o == q) {
+            out.push(q.to_string());
         }
     }
     out
@@ -794,12 +845,17 @@ fn http_bridge(req: &str, jar: &HashMap<String, String>, log: &LogFn) -> String 
     };
     let method = req.options.method.unwrap_or_else(|| "GET".into()).to_uppercase();
     /*
-     * 单请求上限 10 秒（2026-12-04）。
+     * 单请求上限 5 秒（2026-12-05 从 10 秒收紧）。
      *
-     * 正常取链 1~3 秒；真到 10 秒还没回，继续等也只是把「接不上」拖成
-     * 全链静音。脚本传什么值都夹在这个区间里（有些脚本写 30000/60000）。
+     * 正常取链接口 1~3 秒就回；等满 10 秒的，几乎都是「这个域名根本连不通」
+     * （日志里成片 `Connect error: connection timed out`）。一个 `musicUrl`
+     * 脚本内部常串 4~5 个请求，单请求 10 秒意味着一个接口就要烧掉整轮预算，
+     * 于是「降档」和「换下一个源」全都没机会跑。
+     *
+     * 5 秒砍掉的是彻底连不通的那些，把省下的时间让给真正能出链的档位。
+     * 脚本传什么值都夹在这个区间里（有些脚本写 30000/60000）。
      */
-    let timeout = Duration::from_millis(req.options.timeout.unwrap_or(10_000).clamp(1_000, 12_000));
+    let timeout = Duration::from_millis(req.options.timeout.unwrap_or(5_000).clamp(1_000, 5_000));
 
     let host = {
         let rest = req.url.split("://").nth(1).unwrap_or("");
@@ -840,12 +896,19 @@ fn http_bridge(req: &str, jar: &HashMap<String, String>, log: &LogFn) -> String 
         r = r.set(k, v);
     }
     r = r.timeout(timeout);
+    /*
+     * 计时从**发起之前**开始。
+     *
+     * 以前这行写在 `r.call()` 之后，于是 `t0.elapsed()` 恒等于 0——日志里
+     * 满屏「srchost http xxx 0ms 失败」，看着像瞬间失败，实际是等满了超时。
+     * 2026-12-05 排查「锁屏切歌成功率极低」时被这个假数字带偏过一次。
+     */
+    let t0 = Instant::now();
     let resp = match req.options.body.as_deref() {
         Some(b) => r.send_string(b),
         None => r.call(),
     };
 
-    let t0 = Instant::now();
     let resp = match resp {
         Ok(v) => v,
         // 4xx/5xx 也是「正常响应」：脚本要读 body 里的 error_code
@@ -1820,6 +1883,69 @@ mod tests {
             .resolve(&scripts, "tx", "320k", &serde_json::json!({}), &HashMap::new(), 8_000)
             .unwrap();
         assert_eq!(url, "https://example.com/preferred.mp3");
+    }
+
+    /// 压音质：只压高、不抬低。
+    #[test]
+    fn cap_quality_only_lowers() {
+        assert_eq!(cap_quality("master", "320k"), "320k");
+        assert_eq!(cap_quality("flac", "320k"), "320k");
+        assert_eq!(cap_quality("320k", "320k"), "320k");
+        /* 用户本来就设了 128k：不许偷偷往上要 */
+        assert_eq!(cap_quality("128k", "320k"), "128k");
+    }
+
+    /// 档位只留三档：请求档 → 320k → 128k（且只往下降，不往上要）。
+    ///
+    /// 2026-12-05 之前是全档位逐级降：master→atmos→hires→flac24bit→flac→320k→128k，
+    /// 预算摊到每档只剩两秒多，前四个「几乎永远没货」的档位把时间吃光，
+    /// 真正能出链的 320k 一次都轮不到。这条钉住档位形状。
+    #[test]
+    fn quality_ladder_caps_at_three() {
+        let full = serde_json::json!({
+            "sources": { "tx": { "qualitys": [
+                "128k", "320k", "flac", "flac24bit", "hires", "atmos", "atmos_plus", "master"
+            ] } }
+        });
+        assert_eq!(quality_ladder(&full, "tx", "master"), ["master", "320k", "128k"]);
+        assert_eq!(quality_ladder(&full, "tx", "flac"), ["flac", "320k", "128k"]);
+        assert_eq!(quality_ladder(&full, "tx", "320k"), ["320k", "128k"]);
+        /* 只在 128k 时不该反手去要 320k */
+        assert_eq!(quality_ladder(&full, "tx", "128k"), ["128k"]);
+        /* 脚本只声明 128k：不许硬塞它没有的 320k */
+        let only = serde_json::json!({ "sources": { "tx": { "qualitys": ["128k"] } } });
+        assert_eq!(quality_ladder(&only, "tx", "master"), ["master", "128k"]);
+    }
+
+    /// 第一档卡死不返回时，后面的档位必须还能被轮到。
+    ///
+    /// 2026-12-05 的事故就是这个：锁屏切歌 52 次取链只有 4 次成功，失败全挂在
+    /// 「音质 master 返回了空地址（已超时）」——一档把整轮预算吃光，降档形同
+    /// 虚设，320k / 128k 一次都没试过。这条用例钉住「每档均分预算」。
+    #[test]
+    fn stuck_top_quality_falls_through_to_lower() {
+        let code = r#"
+          lx.on('request', async function (payload) {
+            if (payload.info.type === 'master') {
+              await new Promise(function () {})   /* 永不返回 */
+              return ''
+            }
+            return 'https://example.com/320.mp3'
+          })
+          lx.send('inited', { sources: { tx: { qualitys: ['320k', 'master'] } } })
+        "#;
+        let host = ScriptHost::new();
+        let scripts = vec![ChainSource { name: "卡死源".into(), code: code.into() }];
+        let t = std::time::Instant::now();
+        let url = host
+            .resolve(&scripts, "tx", "master", &serde_json::json!({}), &HashMap::new(), 4_000)
+            .expect("第一档卡住也要降档拿到 320k");
+        assert_eq!(url, "https://example.com/320.mp3");
+        assert!(
+            t.elapsed().as_millis() < 4_500,
+            "降档必须在整轮预算内完成，实际 {:?}",
+            t.elapsed()
+        );
     }
 
     /// 空正文的音源不许静默跳过：必须报出「是哪个音源、空在哪」。

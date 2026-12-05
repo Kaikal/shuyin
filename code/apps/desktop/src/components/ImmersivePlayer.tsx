@@ -1670,7 +1670,11 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
           <div className="imm-solo" data-tauri-drag-region>
             <div className="imm-solo-lyrics">
               {/* Folia 动效开启时是「逐字弹出」的文字 PV；关闭时退回可滚动的普通歌词 */}
-              {foliaFx ? (
+              {p.trackError ? (
+                <div className="lyr-err" role="alert">
+                  <span className="lyr-err-t">{p.trackError}</span>
+                </div>
+              ) : foliaFx ? (
                 <FoliaLyrics
                   doc={p.lyrics}
                   loading={p.lyricsLoading}
@@ -1900,10 +1904,16 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                     点一下进歌词页。没有歌词也占位，否则整页会上下跳。 */}
                 <div
                   className="imm-mp-lyr"
-                  data-empty={miniCur ? 'false' : 'true'}
+                  data-empty={p.trackError || miniCur ? 'false' : 'true'}
+                  data-err={p.trackError ? 'true' : undefined}
                   onClick={() => setPager('lyric')}
                 >
-                  {miniCur ? (
+                  {p.trackError ? (
+                    /* 放不了就写在这块歌词位：用户 2026-12-05 要求别再弹顶部横条 */
+                    <div className="imp-empty is-err">
+                      <span className="t">{p.trackError}</span>
+                    </div>
+                  ) : miniCur ? (
                     <>
                       <div className="imp-l cur">{miniCur}</div>
                       <div className="imp-l next">{miniNext || '\u00a0'}</div>
@@ -1969,6 +1979,11 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                 <div className="imm-mp-lyricbody" data-panel={panel}>
                   {panel === 'comments' ? (
                     <Comments track={t} />
+                  ) : p.trackError ? (
+                    /* 整屏歌词页同理：这块地方现在本该是歌词，放不了就写在这儿 */
+                    <div className="lyr-err" role="alert">
+                      <span className="lyr-err-t">{p.trackError}</span>
+                    </div>
                   ) : foliaFx ? (
                     /*
                      * 手机也要 Folia。
@@ -2259,8 +2274,10 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                    * 没词也占位，避免切歌时信息块高度跳。
                    */}
                   {shellKind === 'car' && (
-                    <div className="imm-car-lyr" data-empty={miniCur ? 'false' : 'true'} aria-hidden="true">
-                      {miniCur ? (
+                    <div className="imm-car-lyr" data-empty={p.trackError || miniCur ? 'false' : 'true'} data-err={p.trackError ? 'true' : undefined} aria-hidden="true">
+                      {p.trackError ? (
+                        <div className="icl-empty is-err">{p.trackError}</div>
+                      ) : miniCur ? (
                         <>
                           <div className="icl cur">{miniCur}</div>
                           <div className="icl next">{miniNext || '\u00a0'}</div>
@@ -2323,14 +2340,19 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
               {mobile && pager === 'art' && (
                 <div
                   className="imm-mini-lyrics"
-                  data-empty={miniCur ? 'false' : 'true'}
+                  data-empty={p.trackError || miniCur ? 'false' : 'true'}
+                  data-err={p.trackError ? 'true' : undefined}
                   role="button"
                   tabIndex={0}
                   aria-label="查看整屏歌词"
                   onClick={() => setPager('lyric')}
                   onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setPager('lyric') } }}
                 >
-                  {miniCur ? (
+                  {p.trackError ? (
+                    <div className="iml-empty is-err">
+                      <span className="iml-empty-t">{p.trackError}</span>
+                    </div>
+                  ) : miniCur ? (
                     <>
                       <div className="iml-prev">{miniPrev || '\u00a0'}</div>
                       <div className="iml-cur">{miniCur}</div>
@@ -2521,6 +2543,10 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                 <div className="imm-lyric-body">
                   {panel === 'comments' ? (
                     <Comments track={t} />
+                  ) : p.trackError ? (
+                    <div className="lyr-err" role="alert">
+                      <span className="lyr-err-t">{p.trackError}</span>
+                    </div>
                   ) : foliaFx ? (
                     <FoliaLyrics
                       doc={p.lyrics}
