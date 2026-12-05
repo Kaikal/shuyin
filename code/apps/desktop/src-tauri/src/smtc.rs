@@ -1262,12 +1262,25 @@ mod apple {
 
     #[derive(Clone)]
     struct LastInfo {
+        /// 这条元信息的「代」。每次**显式**推送（`apply`）自增；
+        /// `reapply` 只沿用旧代、并在推之前核对它还新不新（见 `apply_inner`）。
+        seq: u64,
         title: String,
         artist: String,
         album: String,
         cover: String,
         fav: bool,
     }
+
+    /// 「元信息代数」。存在的唯一理由：让**重推旧元信息**永远压不掉刚推上来的新歌。
+    ///
+    /// 2026-12-05 用户报「锁屏按下一曲，音频是下一首了，歌名还是旧的那首」。
+    /// 日志里同一秒内两条：`apply "遇见"`（前端推的新歌）和
+    /// `apply "告死鸟" playing=true pos=0.5/210`（250ms 对表线程的 `reapply`：
+    /// 它读的是**旧** LAST，却带着新歌的时长）。两条跑在不同线程上，谁最后写
+    /// `MPNowPlayingInfoCenter` 谁赢——旧名一旦赢了，还把 LAST 也写回旧名，
+    /// 之后每一次对表都在维护这个错误，卡片就永远不换。
+    static META_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     /// 只翻播放状态，元信息沿用上一次推的。
     ///
@@ -1281,11 +1294,30 @@ mod apple {
          */
         let snap = {
             let Ok(g) = LAST.lock() else { return };
-            g.as_ref()
-                .map(|x| (x.title.clone(), x.artist.clone(), x.album.clone(), x.cover.clone(), x.fav))
+            g.as_ref().map(|x| {
+                (
+                    x.seq,
+                    x.title.clone(),
+                    x.artist.clone(),
+                    x.album.clone(),
+                    x.cover.clone(),
+                    x.fav,
+                )
+            })
         };
-        let Some((title, artist, album, cover, fav)) = snap else { return };
-        apply(&title, &artist, &album, playing, &cover, pos, dur, fav);
+        let Some((seq, title, artist, album, cover, fav)) = snap else { return };
+        apply_inner(
+            &title,
+            &artist,
+            &album,
+            playing,
+            &cover,
+            pos,
+            dur,
+            fav,
+            true,
+            Some(seq),
+        );
     }
 
     /// 只补进度、不写日志（1 秒一次的心跳用）。
@@ -1297,11 +1329,30 @@ mod apple {
     pub fn reapply_quiet(playing: bool, pos: f64, dur: f64) {
         let snap = {
             let Ok(g) = LAST.lock() else { return };
-            g.as_ref()
-                .map(|x| (x.title.clone(), x.artist.clone(), x.album.clone(), x.cover.clone(), x.fav))
+            g.as_ref().map(|x| {
+                (
+                    x.seq,
+                    x.title.clone(),
+                    x.artist.clone(),
+                    x.album.clone(),
+                    x.cover.clone(),
+                    x.fav,
+                )
+            })
         };
-        let Some((title, artist, album, cover, fav)) = snap else { return };
-        apply_inner(&title, &artist, &album, playing, &cover, pos, dur, fav, false);
+        let Some((seq, title, artist, album, cover, fav)) = snap else { return };
+        apply_inner(
+            &title,
+            &artist,
+            &album,
+            playing,
+            &cover,
+            pos,
+            dur,
+            fav,
+            false,
+            Some(seq),
+        );
     }
 
     /// 当前推给系统卡的歌名 / 歌手。灵动岛（Live Activity）心跳用，
@@ -1843,9 +1894,15 @@ mod apple {
         duration: f64,
         fav: bool,
     ) {
-        apply_inner(title, artist, album, playing, cover, position, duration, fav, true)
+        apply_inner(
+            title, artist, album, playing, cover, position, duration, fav, true, None,
+        )
     }
 
+    /// `expect_seq`：
+    /// * `None` —— 这是**显式**推送（前端 / 原生接歌 / 锁屏按键），代次自增；
+    /// * `Some(n)` —— 这是「沿用上一次元信息重推」（`reapply`），只在代次仍是
+    ///   `n` 时才落地。中途有人推了新歌（代次变了）就作废，绝不能把旧歌名写回去。
     fn apply_inner(
         title: &str,
         artist: &str,
@@ -1856,7 +1913,18 @@ mod apple {
         duration: f64,
         fav: bool,
         log_it: bool,
+        expect_seq: Option<u64>,
     ) {
+        use std::sync::atomic::Ordering as O;
+        let my_seq = match expect_seq {
+            Some(n) => {
+                if META_SEQ.load(O::SeqCst) != n {
+                    return;
+                }
+                n
+            }
+            None => META_SEQ.fetch_add(1, O::SeqCst) + 1,
+        };
         /*
          * 留痕：再出现「岛上/通知栏跟 App 不一致」时，先看这行——
          * `playing` 是**推过去的真值**，`pos` 是那一帧的进度。
@@ -1984,6 +2052,19 @@ mod apple {
                 let nil: *mut AnyObject = std::ptr::null_mut();
                 let _: () = objc2::msg_send![&center, setNowPlayingInfo: nil];
             } else {
+                /*
+                 * 代次再核一次，就在真正写卡之前的这几微秒里。
+                 *
+                 * 从上面建字典到这里，artwork 可能读过一次盘、`cls()` 也可能
+                 * 第一次加载类，几百微秒到几毫秒都有可能——而 `apply "遇见"`
+                 * 那条正是在这种缝里被 `reapply "告死鸟"` 盖掉的
+                 * （2026-12-05，见 `META_SEQ` 的注释）。核不过就直接走人，
+                 * 让新歌那一份赢。
+                 */
+                if matches!(expect_seq, Some(n) if META_SEQ.load(O::SeqCst) != n) {
+                    objc_autoreleasePoolPop(pool);
+                    return;
+                }
                 let _: () = objc2::msg_send![&center, setNowPlayingInfo: &*info];
                 PUSHED.store(if playing { 1 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
                 /* 记下「这一刻卡被摆到了哪儿」，250ms 对表线程据此按固定节奏补推 */
@@ -2021,6 +2102,7 @@ mod apple {
             /* 记下元信息：锁屏按键后要在原地重推状态（见 reapply） */
             if let Ok(mut g) = LAST.lock() {
                 *g = Some(LastInfo {
+                    seq: my_seq,
                     title: title.to_string(),
                     artist: artist.to_string(),
                     album: album.to_string(),
