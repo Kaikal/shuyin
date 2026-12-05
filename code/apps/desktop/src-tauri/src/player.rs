@@ -1159,13 +1159,16 @@ pub struct Shared {
     /// 直到用户亮屏才一起醒来（2026-12-04 13:00 日志：静默 43 分钟）。
     /// 所以曲终先不停 AudioUnit，让它空转静音把进程吊住；到点还不成就收手。
     pub hold_until: AtomicU64,
-    /// 用户暂停后的「静音保活」截止时刻（Unix 毫秒，0 = 没在保活）。
+    /// 用户暂停后的「暂停态补推」截止时刻（Unix 毫秒，0 = 没在补推）。
     ///
-    /// 与 `hold_until` 是同一套原理的另一个用途：暂停时若真把 AudioUnit 停掉，
-    /// iOS 几十秒后就把进程挂起，`MPNowPlayingInfoCenter` 那张卡随之消失
-    /// （用户 2026-12-04 反馈「暂停一段后，通知栏的播放条就没了」）。
-    /// 暂停时保持静音渲染 → 进程活着 → 卡一直挂着，随时能从锁屏点回来。
-    /// 系统卡上的键显示 ▶ 还是 ⏸ 由 `setPlaybackState: 2` 决定，不靠音频停不停。
+    /// 2026-12-05 起**不再靠静音渲染保活**：系统「正在播放」卡的键看的是
+    /// 真实音频输出，静音渲染会让它把暂停画成 ⏸「正在播放」，与真值相反。
+    /// 暂停时停掉 AudioUnit、只保持 `AVAudioSession` active，卡上的键才是 ▶。
+    ///
+    /// 这个截止时刻仍有用：App 还没被系统挂起的那几秒里，250ms 对表线程
+    /// 看到 `holding_pause()` 就隔几秒补推一次暂停态，把「刚停输出」这一刻
+    /// 系统可能做出的错误推断纠回来（见 `lib.rs`）。真被挂起后由系统保留
+    /// 暂停的 Now Playing，点播放时再唤醒 App。
     pub pause_hold_until: AtomicU64,
     /// 用户当前**想不想播放**（`Play` 置 true，`Pause` / `Stop` 置 false）。
     ///
@@ -1191,12 +1194,12 @@ pub struct Shared {
     pub stream_running: AtomicBool,
     /// App 当前是否在后台（iOS 用；由 `UIApplicationDidEnterBackground` 通知写）。
     ///
-    /// 决定「用户暂停」要不要开静音保活：
-    /// · 前台暂停 → 真停 AudioUnit：用户就在看着 App，锁屏卡没有意义，
-    ///   而且按钮状态、耗电都是最干净的；
-    /// · 后台暂停（锁屏卡 / 耳机线控 / 控制中心）→ 保活：这里才是用户要的
-    ///   「别把卡收走，我随时点回来」。
-    /// 另外「前台暂停后锁屏离开」由 `Cmd::HoldPause` 补开（见 smtc 的 App 状态观察）。
+    /// 只用于判断「现在是不是后台暂停」：
+    /// · 前台暂停 → 真停 AudioUnit（用户就看着 App，锁屏卡没有意义）；
+    /// · 后台暂停（锁屏卡 / 耳机线控 / 控制中心）→ 同样停 AudioUnit，
+    ///   但记下 `pause_hold_until`，让对表线程补推暂停态。**不再静音保活**，
+    ///   否则系统会把卡片推断成「正在播放」。
+    /// 另外「前台暂停后锁屏离开」由 `Cmd::HoldPause` 补记（见 smtc 的 App 状态观察）。
     pub app_bg: AtomicBool,
     /// 输出口变过（拔耳机 / 蓝牙断开 / 重新接上），而且**还没重建过输出流**。
     ///
@@ -1269,10 +1272,12 @@ enum Cmd {
         /// 比 `Shared::latest_epoch` 小 = 已经被后来的点击顶掉，直接跳过。
         epoch: u64,
     },
-    /// `hold` = 用户主动按的暂停（静音保活，锁屏卡留着）；
-    /// false = 让路（来电/别的 App 抢会话/定时关闭/停止），真停 AudioUnit。
+    /// `hold` = 用户主动按的暂停（停输出、保留暂停的卡，见 `Cmd::Pause` 的处理）；
+    /// false = 让路（来电/别的 App 抢会话/定时关闭/停止），同样停 AudioUnit。
     Pause { hold: bool },
-    /// iOS：App 刚进后台、而当前是「用户暂停」状态 → 开静音保活把锁屏卡留住。
+    /// iOS：App 刚进后台、而当前是「用户暂停」状态 → 记一笔暂停态补推。
+    ///
+    /// 不再拉静音保活（静音渲染会让系统把卡画成「正在播放」）。
     HoldPause,
     Resume,
     Stop,
@@ -1322,6 +1327,8 @@ impl Player {
                 if let Err(e) = stream.pause_stream() {
                     eprintln!("[audio] 启动时停住 AudioUnit 失败：{e}");
                 }
+                /* 硬件确实停了：记号必须跟着改，否则后面的保活会以为流还在跑 */
+                sh.stream_running.store(false, Ordering::SeqCst);
             }
             // 输出配置写日志：远程桌面/虚拟声卡下出现杂音时，先看这里的采样率/声道/缓冲
             {
@@ -1422,37 +1429,50 @@ impl Player {
                         ));
                     }
                     /*
-                     * 暂停保活到点（见 PAUSE_HOLD_MS）：真停 AudioUnit 收手。
+                     * 暂停态补推到点（见 PAUSE_HOLD_MS）：收手。
                      *
                      * 只处理「用户按了暂停、到点前没恢复」这一种：中途 resume
                      * 会把 `playing` 翻回 true，这里就不再管；用户重新按暂停
-                     * 会刷新截止时刻。停掉之后系统会把锁屏卡回收——用户真离开
-                     * 一小时以上，这是合理行为，也是省电的唯一出口。
+                     * 会刷新截止时刻。输出本来就是停的，这里只清记号、确保
+                     * AudioUnit 没被别的路径重新拉起来。
                      */
                     let mut pu = sh.pause_hold_until.load(Ordering::SeqCst);
                     if pu > 0 && now_ms() >= pu && !sh.playing.load(Ordering::SeqCst) {
                         sh.pause_hold_until.store(0, Ordering::SeqCst);
                         pu = 0;
                         let _ = stream.pause_stream();
+                        sh.stream_running.store(false, Ordering::SeqCst);
                         log_line(&format!(
-                            "pause: 保活 {} 分钟到点 -> 真停（卡片交给系统回收）",
+                            "pause: 暂停态补推 {} 分钟到点 -> 收手（输出保持停止）",
                             PAUSE_HOLD_MS / 60_000
                         ));
                     }
                     /*
-                     * 回到前台就收掉暂停保活。
+                     * 回到前台就收掉暂停态补推，并当场重推一次。
                      *
-                     * 保活只为「在后台也能从锁屏点回来」，人已经回到 App 里了，
-                     * 再空转静音只是白耗电（前台亮屏本身就不存在被挂起的风险）。
-                     * 停在暂停态、App 在前台、还挂着保活 → 真停。
+                     * 后台被挂起期间系统可能把卡片推断成在播；人回到 App 时
+                     * 先按引擎真值写一遍，后面的对表线程再慢慢维护。
+                     * 停在暂停态、App 在前台 → 停输出、清记号、重推 ▶。
                      */
                     if pu > 0
                         && !sh.app_bg.load(Ordering::SeqCst)
                         && !sh.playing.load(Ordering::SeqCst)
                     {
                         sh.pause_hold_until.store(0, Ordering::SeqCst);
-                        let _ = stream.pause_stream();
-                        log_line("pause: 回到前台 -> 收掉保活");
+                        if let Err(e) = stream.pause_stream() {
+                            log_line(&format!("pause: 回前台停输出 FAILED: {e}"));
+                        }
+                        sh.stream_running.store(false, Ordering::SeqCst);
+                        /*
+                         * 回到前台当场按真值重推一次。
+                         *
+                         * 后台被挂起期间系统可能把卡片推断成「在播」；亮屏 /
+                         * 回 App 这一下要立刻纠正，不能等下一次 5 秒心跳
+                         * （那时 App 可能又被冻住）。
+                         */
+                        let dur = *sh.duration.lock().unwrap_or_else(|e| e.into_inner());
+                        crate::smtc::refresh_state(false, current_position(&sh), dur);
+                        log_line("pause: 回到前台 -> 停输出并重推暂停态");
                     }
                 }
                 match rx.recv_timeout(Duration::from_millis(200)) {
@@ -1790,22 +1810,20 @@ impl Player {
                         /*
                          * iOS 输出流（AudioUnit）的处理：
                          *
-                         * · 后台 + 用户按的暂停 → **不停**。停了 iOS 半分钟就把进程
-                         *   挂起，锁屏/控制中心那张「正在播放」卡随之消失——用户
-                         *   2026-12-04 报的正是这个。`sink.pause()` 之后没人往 mixer
-                         *   喂样本，AudioUnit 渲染的是纯静音（听不见），但系统认为
-                         *   app 还在音频活跃状态，卡留着、随时能点回来。卡上的键显示
-                         *   ▶ 还是 ⏸ 由 `setPlaybackState: 2` 决定（见 smtc::apply）。
+                         * · 前台 / 后台 + 用户暂停 → **都真停**。系统「正在播放」
+                         *   卡的键看的是真实音频输出：只要 AudioUnit 还在渲染，
+                         *   哪怕全是静音，系统也把卡片画成 ⏸「正在播放」
+                         *   （2026-12-05 用户报：暂停后去桌面再打开灵动岛，键又
+                         *   变回暂停键）。所以暂停一律停输出，只把
+                         *   `AVAudioSession` 保持 active，让系统按「暂停的
+                         *   Now Playing」保留卡片。
                          *
-                         * · 前台 + 用户暂停 → 真停。用户就看着 App，锁屏卡没意义；
-                         *   真停还能保证按钮状态和功耗都最干净。等真进后台时由
-                         *   `Cmd::HoldPause` 补开保活（前台暂停随手锁屏的常见路径）。
+                         *   后台暂停另记 `pause_hold_until`：App 被挂起前那几秒
+                         *   由对表线程补推暂停态；真挂起后由系统保留卡片，点播放
+                         *   时系统会唤醒 App。
                          *
                          * · 不 hold（来电 / 别的 App 抢会话 / 定时关闭）：真停，把音频
                          *   会话和硬件让出去——这时继续占着会让对方没声。
-                         *
-                         * 代价：保活期间后台要跑静音渲染，有功耗，所以给了上限
-                         * （`PAUSE_HOLD_MS`），到点由主循环收手。
                          */
                         #[cfg(target_os = "ios")]
                         {
@@ -1815,10 +1833,8 @@ impl Player {
                              *
                              * sink 是**这一首**的解码器：被别的 App 打断、或上一首
                              * 取链失败时根本没有 sink，可卡片上明明还有一首歌、用户
-                             * 随时会点回来。以前这种情形一律走「真停输出」，进程随后
-                             * 被系统挂起、卡被回收（2026-12-05 用户：「被别的应用打断
-                             * 或暂停后，过一段时间通知栏的播放条就消失，想再放又得
-                             * 重新打开应用」）。
+                             * 随时会点回来。这种情形也要记 `pause_hold_until`，让对表
+                             * 线程在进程还活着时把暂停态补推上去。
                              */
                             let has_track = sh
                                 .track
@@ -1829,30 +1845,46 @@ impl Player {
                                 && bg
                                 && (sh.has_sink.load(Ordering::SeqCst) || has_track)
                             {
+                                /*
+                                 * **用户暂停：不要静音保活。**
+                                 *
+                                 * 旧版在后台暂停时故意让 AudioUnit 继续渲染
+                                 * 静音，想把进程吊住、把锁屏卡留住。代价是系统
+                                 * 「正在播放」卡按**真实音频输出**判断播放态：
+                                 * 明明已经暂停，岛上/锁屏却画成 ⏸「正在播放」，
+                                 * 用户点一下还会发来一条 pause（2026-12-05 实报）。
+                                 *
+                                 * 现在只停音频输出，`AVAudioSession` 保持 active：
+                                 * 系统按「暂停的 Now Playing」保留卡片（暂停的媒体
+                                 * 本来就会留在锁屏），播放键由 `MPRemoteCommandCenter`
+                                 * 唤醒 App。这样卡上的键和真实状态一致。
+                                 *
+                                 * `pause_hold_until` 仍然记一笔：App 还没被系统挂起
+                                 * 的那几秒里，250ms 对表线程会按几秒的节奏补推暂停态
+                                 * （见 lib.rs），把「刚停输出」这一刻的推断纠回来。
+                                 */
                                 sh.pause_hold_until
                                     .store(now_ms() + PAUSE_HOLD_MS, Ordering::SeqCst);
                                 /*
-                                 * **光记截止时刻不够，还得确认流真的在跑。**
-                                 *
-                                 * 被打断 / 拔耳机之后 AudioUnit 已经被系统停掉
-                                 * （`stream_running` = false），这时候只写一个
-                                 * `pause_hold_until` 等于「名义上在保活、实际没有
-                                 * 任何音频输出」——进程照样被挂起，卡照样消失。
+                                 * 无条件停：`pause_stream` 自己幂等（cpal 里
+                                 * `if stream.playing` 才真停）。以前拿
+                                 * `stream_running` 做闸门，但那个记号在
+                                 * `Resume` / `RebuildStream` 里漏更新过——一旦
+                                 * 它停在 false，这里就会**跳过停输出**，静音继续
+                                 * 渲染，卡又被系统画成在播。
                                  */
-                                if !sh.stream_running.load(Ordering::SeqCst) {
-                                    crate::smtc::ensure_session();
-                                    match stream.play_stream() {
-                                        Ok(()) => {
-                                            sh.stream_running.store(true, Ordering::SeqCst)
-                                        }
-                                        Err(e) => log_line(&format!(
-                                            "pause: 保活起流 FAILED: {e}（卡片留不住）"
-                                        )),
+                                match stream.pause_stream() {
+                                    Ok(()) => {
+                                        sh.stream_running.store(false, Ordering::SeqCst)
                                     }
+                                    Err(e) => log_line(&format!(
+                                        "pause: 后台暂停停输出 FAILED: {e}"
+                                    )),
                                 }
+                                /* 会话别回收：暂停的 Now Playing 要靠它留在系统里 */
+                                crate::smtc::ensure_session();
                                 log_line(&format!(
-                                    "pause: 后台暂停 -> 静音保活 {} 分钟（锁屏卡保留）idx={}",
-                                    PAUSE_HOLD_MS / 60_000,
+                                    "pause: 后台暂停 -> 停输出（不做静音保活，卡片保持暂停）idx={}",
                                     sh.index.load(Ordering::SeqCst)
                                 ));
                             } else {
@@ -1872,6 +1904,17 @@ impl Player {
                                     }
                                 }
                             }
+                            /*
+                             * 输出刚停：立刻按真值重推一次卡。
+                             *
+                             * 系统是拿「真实音频输出」推断播放态的，停输出这一刻它
+                             * 可能还停在上一帧（⏸）；等前端下一次 `smtc_update` 或
+                             * 对表线程太慢——用户在这几百毫秒里拉开灵动岛，看到的
+                             * 就是「明明暂停了却还是暂停键」。当场写一遍最稳。
+                             */
+                            let dur_now =
+                                *sh.duration.lock().unwrap_or_else(|e| e.into_inner());
+                            crate::smtc::refresh_state(false, pos, dur_now);
                         }
                         /* `hold` 与 `bg` 只在 iOS 分支用得上 */
                         #[cfg(not(target_os = "ios"))]
@@ -1882,9 +1925,12 @@ impl Player {
                          * 进后台那一刻才发现「哦，刚才是暂停状态」。
                          *
                          * 典型路径：用户在前台按了暂停（我们真停了流），随手锁屏。
-                         * 这时若不管，系统几十秒后挂起进程、锁屏卡被回收——用户
-                         * 回来一看卡没了。这里把 AudioUnit 重新拉起来渲染静音，
-                         * 把进程吊住、把卡留住。
+                         * 这里**不再拉静音保活**：静音渲染会被系统当成「正在播放」，
+                         * 灵动岛于是画成 ⏸，和真实暂停状态相反（2026-12-05 实报）。
+                         *
+                         * 现在的做法是保持输出停止、`AVAudioSession` 保持 active。
+                         * 暂停的 Now Playing 由系统保留在锁屏；App 真被挂起也没关系，
+                         * 用户在锁屏/岛上按播放时系统会把进程唤醒并送来 play 命令。
                          *
                          * 条件要严：只有「用户暂停过（pause_at 有记号）＋ 有曲目
                          * 挂着 ＋ 没在播」才做。Stop 过（has_sink=false）、或正在
@@ -1892,30 +1938,44 @@ impl Player {
                          */
                         #[cfg(target_os = "ios")]
                         {
+                            /* 和 `Cmd::Pause` 一样：sink 没了但有曲目挂着，也算「暂停中」 */
+                            let has_track = sh
+                                .track
+                                .lock()
+                                .map(|t| t.as_ref().map(|s| !s.is_empty()).unwrap_or(false))
+                                .unwrap_or(false);
                             let paused = !sh.playing.load(Ordering::SeqCst)
-                                && sh.has_sink.load(Ordering::SeqCst)
+                                && (sh.has_sink.load(Ordering::SeqCst) || has_track)
                                 && sh.pause_at
                                     .lock()
                                     .map(|g| g.is_some())
                                     .unwrap_or(false);
                             if paused && sh.pause_hold_until.load(Ordering::SeqCst) == 0 {
-                                /* 后台待久了会话可能已被系统收回，先要回来再拉流 */
+                                /* 后台待久了会话可能已被系统收回，先要回来 */
                                 crate::smtc::ensure_session();
-                                match stream.play_stream() {
+                                sh.pause_hold_until
+                                    .store(now_ms() + PAUSE_HOLD_MS, Ordering::SeqCst);
+                                /* 无条件停（幂等），理由同 `Cmd::Pause` 后台分支 */
+                                match stream.pause_stream() {
                                     Ok(()) => {
-                                        sh.stream_running.store(true, Ordering::SeqCst);
-                                        sh.pause_hold_until
-                                            .store(now_ms() + PAUSE_HOLD_MS, Ordering::SeqCst);
-                                        log_line(&format!(
-                                            "pause: 切后台 -> 静音保活 {} 分钟（锁屏卡保留）idx={}",
-                                            PAUSE_HOLD_MS / 60_000,
-                                            sh.index.load(Ordering::SeqCst)
-                                        ));
+                                        sh.stream_running.store(false, Ordering::SeqCst)
                                     }
                                     Err(e) => log_line(&format!(
-                                        "pause: 切后台保活起流 FAILED: {e}（卡片留不住）"
+                                        "pause: 切后台停输出 FAILED: {e}"
                                     )),
                                 }
+                                log_line(&format!(
+                                    "pause: 切后台 -> 停输出（不做静音保活，卡片保持暂停）idx={}",
+                                    sh.index.load(Ordering::SeqCst)
+                                ));
+                                /* 进后台这一刻也当场重推一次，别等 2 秒心跳 */
+                                let dur_now =
+                                    *sh.duration.lock().unwrap_or_else(|e| e.into_inner());
+                                crate::smtc::refresh_state(
+                                    false,
+                                    current_position(&sh),
+                                    dur_now,
+                                );
                             }
                         }
                     }
@@ -1933,14 +1993,30 @@ impl Player {
                          */
                         #[cfg(target_os = "ios")]
                         {
-                            if let Err(e) = stream.play_stream() {
-                                log_line(&format!("resume: start audio unit FAILED: {e}"));
+                            match stream.play_stream() {
+                                Ok(()) => {
+                                    sh.stream_running.store(true, Ordering::SeqCst)
+                                }
+                                Err(e) => {
+                                    log_line(&format!("resume: start audio unit FAILED: {e}"))
+                                }
                             }
                         }
                         if let Some(s) = sink.as_ref() {
                             s.play();
                             *sh.started_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                             sh.playing.store(true, Ordering::SeqCst);
+                        } else {
+                            /*
+                             * 没有可放的 sink：不能把 AudioUnit 空转着。
+                             * 空转渲染静音会被系统当成「正在播放」，卡又画成 ⏸
+                             * （用户看到的正是「暂停着，岛却是暂停键」）。
+                             */
+                            #[cfg(target_os = "ios")]
+                            {
+                                let _ = stream.pause_stream();
+                                sh.stream_running.store(false, Ordering::SeqCst);
+                            }
                         }
                     }
                     Ok(Cmd::RebuildStream { resume, start_at }) => {
@@ -1973,6 +2049,8 @@ impl Player {
                             Ok(ns) => {
                                 stream = ns;
                                 stream.log_on_drop(false);
+                                /* 新流开出来就是跑的（cpal 构造里 start） */
+                                sh.stream_running.store(true, Ordering::SeqCst);
                                 mixer = stream.mixer().clone();
                                 /* 当前曲目：在线走 Url、本地走 File；没有就不硬造 */
                                 let cur = sh
@@ -2002,7 +2080,10 @@ impl Player {
                                         sh.audio_interrupted.store(false, Ordering::SeqCst);
                                         /* 新流是开出来就跑的；没有曲目就别让 AudioUnit 空转 */
                                         #[cfg(target_os = "ios")]
-                                        let _ = stream.pause_stream();
+                                        {
+                                            let _ = stream.pause_stream();
+                                            sh.stream_running.store(false, Ordering::SeqCst);
+                                        }
                                         log_line("rebuild stream: no current track, done");
                                         continue;
                                     }
@@ -2040,7 +2121,10 @@ impl Player {
                                             sh.playing.store(false, Ordering::SeqCst);
                                             /* iOS：恢复到「停着」就把硬件也停住（同 Cmd::Pause） */
                                             #[cfg(target_os = "ios")]
-                                            let _ = stream.pause_stream();
+                                            {
+                                                let _ = stream.pause_stream();
+                                                sh.stream_running.store(false, Ordering::SeqCst);
+                                            }
                                         }
                                         sink = Some(s);
                                         sh.has_sink.store(true, Ordering::SeqCst);
@@ -2054,13 +2138,19 @@ impl Player {
                                         *sh.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
                                         sh.audio_interrupted.store(false, Ordering::SeqCst);
                                         #[cfg(target_os = "ios")]
-                                        let _ = stream.pause_stream();
+                                        {
+                                            let _ = stream.pause_stream();
+                                            sh.stream_running.store(false, Ordering::SeqCst);
+                                        }
                                         log_line(&format!("rebuild stream: reload failed: {e}"));
                                     }
                                     Err(_) => {
                                         sh.audio_interrupted.store(false, Ordering::SeqCst);
                                         #[cfg(target_os = "ios")]
-                                        let _ = stream.pause_stream();
+                                        {
+                                            let _ = stream.pause_stream();
+                                            sh.stream_running.store(false, Ordering::SeqCst);
+                                        }
                                         log_line("rebuild stream: decoder panicked");
                                     }
                                 }
@@ -2095,7 +2185,10 @@ impl Player {
                         sh.pause_hold_until.store(0, Ordering::SeqCst);
                         /* iOS：停了就别再渲染静音（卡片已撤，但系统仍会认定「在出声」） */
                         #[cfg(target_os = "ios")]
-                        let _ = stream.pause_stream();
+                        {
+                            let _ = stream.pause_stream();
+                            sh.stream_running.store(false, Ordering::SeqCst);
+                        }
                     }
                     Ok(Cmd::Seek(secs)) => {
                         // 计时：拖动/点进度条到出声之间到底花了多久，日志里能直接看到
@@ -2190,13 +2283,16 @@ impl Player {
                         /*
                          * 进来时是暂停：seek 办完把硬件停回去，别让系统以为我们在出声。
                          *
-                         * **但暂停保活期间不能停**（`pause_hold_until > 0`）：
-                         * 那是用户暂停后特意留着的静音输出，一停锁屏卡就没了——
-                         * 用户「暂停着在锁屏拖进度条」正好会把保活自己掐断。
+                         * 这里**不再看 `pause_hold_until`**：暂停就是暂停，输出必须
+                         * 停着——上面为了办 seek 临时把 AudioUnit 拉起来了，系统会
+                         * 据此把卡画成「正在播放」。停回去之后当场按真值重推一次，
+                         * 用户「暂停着在锁屏拖进度条」也不会把卡拖成播放态。
                          */
                         #[cfg(target_os = "ios")]
-                        if was_paused && sh.pause_hold_until.load(Ordering::SeqCst) == 0 {
+                        if was_paused {
                             let _ = stream.pause_stream();
+                            sh.stream_running.store(false, Ordering::SeqCst);
+                            crate::smtc::refresh_state(false, target, dur);
                         }
                     }
                     Ok(Cmd::SetVolume(v)) => {
@@ -2363,6 +2459,7 @@ impl Player {
                             {
                                 sh.hold_until.store(0, Ordering::SeqCst);
                                 let _ = stream.pause_stream();
+                                sh.stream_running.store(false, Ordering::SeqCst);
                             }
                             log_line("sleep: end-of-track -> stop");
                             continue;
@@ -2534,6 +2631,7 @@ impl Player {
                         {
                             sh.hold_until.store(0, Ordering::SeqCst);
                             let _ = stream.pause_stream();
+                            sh.stream_running.store(false, Ordering::SeqCst);
                         }
                         sh.ended.store(true, Ordering::SeqCst);
                     }
@@ -2639,8 +2737,9 @@ impl Player {
 
     /// 用户按的暂停（界面 / 锁屏卡 / 耳机线控 / 托盘 / 画中画那颗键）。
     ///
-    /// iOS 上这条走「静音保活」：AudioUnit 不停，锁屏那张卡才留得住
-    /// （见 `Cmd::Pause { hold }` 与 `PAUSE_HOLD_MS` 的注释）。
+    /// iOS 上这条会停掉 AudioUnit（**不再静音保活**）：系统「正在播放」卡的键
+    /// 看真实音频输出，静音渲染会让它把暂停画成在播。只保持音频会话 active，
+    /// 由系统保留暂停的 Now Playing（见 `Cmd::Pause { hold }` 与 `PAUSE_HOLD_MS`）。
     pub fn pause(&self) {
         /*
          * 任何人按下的暂停都作废「被打断后自动接回来」这份意图。
@@ -2676,13 +2775,13 @@ impl Player {
         self.shared.app_bg.load(Ordering::SeqCst)
     }
 
-    /// 暂停保活还挂着（后台暂停后靠静音渲染把进程吊住）。
+    /// 「暂停态补推」还挂着（后台暂停后，进程被挂起前的那段时间）。
     ///
-    /// 200ms 广播线程据此在**暂停**期间也隔几秒补推一次系统卡：
-    /// 卡本身靠 `setPlaybackState: 2` 画着 ▶，但 `MPNowPlayingInfoCenter`
-    /// 那份字典如果长时间没人认领，iOS 会在挂起/唤醒的边界上把它收走
-    /// （2026-12-05 用户：「暂停后过一段时间通知栏的播放条就消失」）。
-    /// 留一个低频心跳，成本是一分钟几次字典重建。
+    /// 250ms 对表线程据此在**暂停**期间隔几秒补推一次系统卡：
+    /// 暂停时我们已经停了音频输出（见 `Cmd::Pause`），系统可能在「输出刚停」
+    /// 的过渡里把卡片推断成在播；补推能把暂停态写回去，也避免
+    /// `MPNowPlayingInfoCenter` 那份字典长时间没人认领时被系统收走。
+    /// 真被挂起后这条线程会停，卡片由系统按暂停的 Now Playing 保留。
     pub fn holding_pause(&self) -> bool {
         self.shared.pause_hold_until.load(Ordering::SeqCst) > 0
     }
@@ -2710,13 +2809,17 @@ impl Player {
     /// iOS：App 进/出后台（由 `UIApplication` 的通知观察调用）。
     ///
     /// 只写一个原子量，音频线程在处理暂停和每 200ms 的 tick 里读它：
-    /// 在后台暂停才开静音保活，回到前台就把保活收掉。
+    /// 后台暂停时记暂停态补推窗口，回到前台就收掉并重推一次真值。
+    /// （暂停时**不再**靠静音渲染保活，见 `Cmd::Pause` 的注释。）
     pub fn set_background(&self, bg: bool) {
         self.shared.app_bg.store(bg, Ordering::SeqCst);
     }
 
-    /// iOS：刚进后台，若当前是「用户暂停」状态就开静音保活。
-    /// 典型路径：前台按暂停 → 随手锁屏 → 不补开的话锁屏卡几十秒后消失。
+    /// iOS：刚进后台，若当前是「用户暂停」状态就记一笔暂停态补推。
+    ///
+    /// 典型路径：前台按暂停（输出已停）→ 随手锁屏。这里**不再拉静音保活**，
+    /// 只让对表线程在进程被挂起前补推暂停态；卡片本身由系统按暂停的
+    /// Now Playing 保留（静音渲染会让系统把卡片画成「正在播放」）。
     pub fn hold_paused(&self) {
         let _ = self.tx.send(Cmd::HoldPause);
     }
@@ -3723,14 +3826,14 @@ fn now_ms() -> u64 {
 #[allow(dead_code)] // 只有 iOS 用
 const HOLD_MS: u64 = 240_000;
 
-/// 用户暂停后「静音保活」的上限。
+/// 用户暂停后「暂停态补推」的上限。
 ///
-/// 暂停时如果真把 AudioUnit 停了，iOS 半分钟内就把进程挂起，锁屏 / 控制中心那张
-/// 「正在播放」卡跟着消失——用户想在锁屏点一下接着听，卡已经没了
-/// （2026-12-04 反馈）。保活期间 AudioUnit 继续渲染静音，进程活着、卡就一直挂着。
+/// 暂停时我们停掉 AudioUnit（**不**再静音渲染，否则系统会把卡片画成在播），
+/// 但保留 `AVAudioSession` active，让暂停的 Now Playing 留在锁屏。App 通常
+/// 半分钟内会被系统挂起；在这段还活着的窗口里，对表线程每隔几秒补推一次
+/// 暂停态，把「输出刚停」那一刻的推断纠回来。
 ///
-/// 上限 60 分钟：静音渲染不是零功耗，用户真离开一小时以上，卡消失是合理的。
-/// 到点收手时卡片会被系统回收，`stopped` 分支之外不需要额外处理。
+/// 上限 60 分钟只是给对表线程一个自然的收手点，不代表靠它保活。
 #[allow(dead_code)] // 只有 iOS 用
 const PAUSE_HOLD_MS: u64 = 60 * 60 * 1000;
 

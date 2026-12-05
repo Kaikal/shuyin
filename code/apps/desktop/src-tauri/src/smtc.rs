@@ -366,6 +366,10 @@ pub fn refresh_state(playing: bool, pos: f64, dur: f64) {
     apple::reapply(playing, pos, dur);
 }
 
+/// 非 Apple：没有系统「正在播放」卡，保持同名接口。
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+pub fn refresh_state(_playing: bool, _pos: f64, _dur: f64) {}
+
 /// 只补进度的心跳（1 秒一次，不写日志）。见 `apple::PUSH_AT` 的注释。
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn refresh_position(pos: f64, dur: f64) {
@@ -375,12 +379,14 @@ pub fn refresh_position(pos: f64, dur: f64) {
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub fn refresh_position(_pos: f64, _dur: f64) {}
 
-/// 暂停保活期间的低频心跳：状态照实是「暂停」，也不写日志。
+/// 暂停期间的低频心跳：状态照实是「暂停」，也不写日志。
 ///
-/// 存在的理由只有一个：`MPNowPlayingInfoCenter` 里那份字典长时间没人认领时，
-/// 系统会在进程挂起 / 唤醒的边界上把它收走——卡没了，用户想接着听只能重新
-/// 打开 App（2026-12-05 反馈）。保活靠静音渲染吊住进程，这条按 5 秒补一次卡，
-/// 两头一起使劲才稳。
+/// 暂停时我们已经停了音频输出（静音渲染会让系统把卡片画成「正在播放」），
+/// 只保持 `AVAudioSession` active。这条按几秒的节奏补一次卡，治两件事：
+/// · 「输出刚停」那一刻系统可能把卡片推断成在播；
+/// · `MPNowPlayingInfoCenter` 里那份字典长时间没人认领时，系统会在进程
+///   挂起 / 唤醒的边界上把它收走——卡没了，用户想接着听只能重新打开 App。
+/// App 真被挂起后这条线程会停，卡片由系统按「暂停的 Now Playing」保留。
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn refresh_idle(pos: f64, dur: f64) {
     apple::reapply_quiet(false, pos, dur);
@@ -953,18 +959,16 @@ mod apple {
     }
 
     /*
-     * App 进/出后台：决定「暂停时要不要静音保活」。
+     * App 进/出后台：维护「暂停态补推」的窗口，并在回到前台时按真值重推卡片。
      *
-     * 用户 2026-12-04 反馈：暂停一会儿、App 在后台没打开，通知栏/锁屏那条
-     * 「正在播放」就没 了。根因是暂停时我们把 AudioUnit 真停了 → 没有音频输出
-     * → iOS 把进程挂起 → 系统回收那张卡。反过来只要还有静音渲染，进程活着，
-     * 卡就一直挂着、随时能从锁屏点回来。
+     * 2026-12-04 曾用静音渲染保活来防止暂停后卡片消失；但系统「正在播放」卡的
+     * 键看的是**真实音频输出**，静音渲染会让它把暂停画成 ⏸「正在播放」
+     * （2026-12-05 用户报）。现在暂停时停输出、只保持 `AVAudioSession` active，
+     * 由系统按「暂停的 Now Playing」保留卡片（见 `Cmd::Pause` / `Cmd::HoldPause`）。
      *
-     * 但不能无脑保活：前台暂停时用户就看着 App，白白渲染静音只是耗电，还多一层
-     * 「系统认为在出声」的干扰。所以两边都要知道：
-     * · 后台按的暂停 → 直接保活（`Cmd::Pause` 里读 `app_bg`）；
-     * · 前台按的暂停 → 真停；等真进后台了再补开（`Player::hold_paused`）；
-     * · 回到前台 → 音频线程 tick 把保活收掉。
+     * · 进后台：若当前是用户暂停，记 `pause_hold_until`，让对表线程补推暂停态；
+     * · 回前台 / 重新 active：立刻按引擎真值重推一次，纠正挂起期间系统的推断；
+     * · 音频线程在回前台时也会停掉残留的保活/输出。
      */
     #[cfg(target_os = "ios")]
     fn observe_app_lifecycle(app: &AppHandle) {
@@ -998,6 +1002,19 @@ mod apple {
             let fg = block2::StackBlock::new(move |_n: NonNull<AnyObject>| unsafe {
                 if let Some(p) = h2.try_state::<crate::player::Player>() {
                     p.set_background(false);
+                    /*
+                     * 立刻按引擎真值重推一次。
+                     *
+                     * 后台被系统挂起的那段时间里，卡片可能被推断成「在播」；
+                     * 亮屏 / 回 App 这一下必须当场纠正，不能等 250ms 对表
+                     * 线程（它可能还要等好几秒，且马上又会被冻住）。
+                     */
+                    let (_, playing, pos, dur) = p.state_lite();
+                    crate::append_log(
+                        &h2,
+                        &format!("smtc.fg reapply playing={playing}"),
+                    );
+                    reapply(playing, pos.max(0.0), dur);
                 }
                 crate::append_log(&h2, "app: entered foreground");
                 /*
@@ -1014,6 +1031,29 @@ mod apple {
                 object: std::ptr::null_mut::<AnyObject>(),
                 queue: std::ptr::null_mut::<AnyObject>(),
                 usingBlock: &fg
+            ];
+            /*
+             * 「重新 active」也补一次。
+             *
+             * `WillEnterForeground` 只在从后台回来时发；从控制中心 / 来电 /
+             * 画中画收起这些「只是 inactive」的路径回来时只有 `DidBecomeActive`。
+             * 这些路径同样可能让系统重新推断播放态，顺手纠一次，成本只是一次
+             * 字典重推。
+             */
+            let h3 = app.clone();
+            let act = block2::StackBlock::new(move |_n: NonNull<AnyObject>| unsafe {
+                if let Some(p) = h3.try_state::<crate::player::Player>() {
+                    let (_, playing, pos, dur) = p.state_lite();
+                    reapply(playing, pos.max(0.0), dur);
+                }
+            });
+            let name3 = ns("UIApplicationDidBecomeActiveNotification");
+            let _: Retained<AnyObject> = objc2::msg_send![
+                center,
+                addObserverForName: &*name3,
+                object: std::ptr::null_mut::<AnyObject>(),
+                queue: std::ptr::null_mut::<AnyObject>(),
+                usingBlock: &act
             ];
         }
     }
@@ -2249,14 +2289,27 @@ mod apple {
                     *g = Some(std::time::Instant::now());
                 }
                 /*
-                 * 显式告诉系统「现在是在播还是暂停」。
+                 * 显式告诉系统「现在是在播还是暂停」——**只在 macOS 上做**。
                  *
-                 * 只给 PlaybackRate 是不够的：锁屏/控制中心那颗键画 ⏸ 还是 ▶，
-                 * 认的是 `playbackState`（1=playing 2=paused）。缺了它，系统只在
-                 * 自己认为合适的时候才按速率改图标，实测就是「声音在放，锁屏还画 ▶」。
+                 * macOS 这颗键确实认 `playbackState`（1=playing 2=paused），
+                 * 不给就会「声音在放、卡上还画 ▶」。
+                 *
+                 * iOS 上这个属性是 macOS-only：真机上要么被系统直接忽略
+                 * （日志 `Ignoring setPlaybackState because application does not
+                 * contain entitlement com.apple.mediaremote.set-playback-state`），
+                 * 要么在「暂停」这一刻**把本 App 从 Now Playing 候选里退掉**
+                 * （mediaremoted 的 `CanBeNowPlayingPlayer=false` → 槽位腾空 →
+                 * 暂停的卡被收走，正是用户 2026-12-04 报的「暂停一段后播放条
+                 * 就没了」）。
+                 *
+                 * iOS 的键本来就跟**真实音频输出**走：我们暂停时停掉 AudioUnit、
+                 * 保留音频会话，系统自己就把卡画成 ▶。这里绝不能再多写一刀。
                  */
-                let st: isize = if playing { 1 } else { 2 };
-                let _: () = objc2::msg_send![&center, setPlaybackState: st];
+                #[cfg(target_os = "macos")]
+                {
+                    let st: isize = if playing { 1 } else { 2 };
+                    let _: () = objc2::msg_send![&center, setPlaybackState: st];
+                }
 
                 /*
                  * ♥ 的实心/空心。
