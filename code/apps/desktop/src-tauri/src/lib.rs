@@ -11,7 +11,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.1.batch20";
+pub const BUILD_TAG: &str = "1.0.1.batch21";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -4306,6 +4306,9 @@ pub fn run() {
                 /* iOS 系统卡对账的「连续不一致」计数（见下面那段） */
                 #[cfg(target_os = "ios")]
                 let mut card_miss = 0u8;
+                /* 「卡的心跳还活着吗」那行诊断日志的节拍（一分钟一行） */
+                #[cfg(any(target_os = "ios", target_os = "macos"))]
+                let mut diag_at = std::time::Instant::now();
                 std::thread::spawn(move || loop {
                     /*
                      * 定时关闭到点：**原生自己暂停**，不等前端。
@@ -4421,6 +4424,31 @@ pub fn run() {
                             let pending = crate::smtc::card_pending_for(
                                 usize::try_from(idx).unwrap_or(usize::MAX),
                             );
+                            /*
+                             * 一分钟留一行「卡的心跳还活着吗」。
+                             *
+                             * 用户 2026-12-05 报「锁屏听一会儿歌词就跟不上、回 App
+                             * 又正常」——这类问题在日志里原本是**完全空白**的
+                             * （`reapply_quiet` 不写日志），只能靠猜。有了这行，
+                             * 下次一眼就能分清三种情形：心跳没在跑（整段无 cardtick）、
+                             * 心跳在跑但 pos 不涨（引擎/位置）、pos 正常而落卡被丢
+                             * （代次校验）。
+                             */
+                            if diag_at.elapsed().as_secs_f64() >= 60.0 {
+                                diag_at = std::time::Instant::now();
+                                let (ln, _) = crate::ios_media::line_now(pos);
+                                let bg = p.in_background() as i32;
+                                let hold = p.holding_pause() as i32;
+                                let pend = pending as i32;
+                                append_log(
+                                    &handle,
+                                    &format!(
+                                        "cardtick pos={pos:.1}/{dur:.1} line={ln} age={:.1} \
+                                         bg={bg} hold={hold} pending={pend}",
+                                        crate::smtc::card_age(),
+                                    ),
+                                );
+                            }
                             if playing && dur > 0.0 && !crate::smtc::card_held() && !pending {
                                 /*
                                  * 歌词换句那一刻也要立刻推。
@@ -4434,6 +4462,23 @@ pub fn run() {
                                 if turn || crate::smtc::card_age() >= 1.0 {
                                     crate::smtc::refresh_position(pos, dur);
                                 }
+                            } else if !playing
+                                && dur > 0.0
+                                && !crate::smtc::card_held()
+                                /*
+                                 * 暂停保活期间的低频心跳（5 秒一次）。
+                                 *
+                                 * 这一段治的是「暂停后过一会儿卡就没了」。保活靠
+                                 * 静音渲染把进程吊住，但 `nowPlayingInfo` 那份字典
+                                 * 如果长时间没人认领，系统在挂起/唤醒的边界上照样
+                                 * 会收走它。隔几秒重推一次，卡就一直是我们这张，
+                                 * 用户随时能从锁屏点回来（用户 2026-12-05 报）。
+                                 * 用 `refresh_idle`：状态照实是暂停，且不刷日志。
+                                 */
+                                && p.holding_pause()
+                                && crate::smtc::card_age() >= 5.0
+                            {
+                                crate::smtc::refresh_idle(pos, dur);
                             }
                         }
                     }

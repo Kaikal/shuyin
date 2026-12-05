@@ -3266,23 +3266,36 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     if (!isAndroid && !isIOS) return
     /* 切歌立刻清空：新歌开头几秒不该还唱着上一首的歌词 */
     lastTimeline.current = ''
-    void bridge.invoke('lyric_timeline', { lines: [] }).catch(() => {})
+    /* 显式带上空归属：三个参数永远齐全，省得各端对「缺字段」的处理不一致 */
+    void bridge.invoke('lyric_timeline', { lines: [], title: '', artist: '' }).catch(() => {})
   }, [currentId, isAndroid, isIOS])
   useEffect(() => {
     if (!isAndroid && !isIOS) return
     const lines = lyrics?.lines ?? []
     if (!lines.length) return
+    /*
+     * 这份词属于哪首歌，必须一起送过去。
+     *
+     * 后台自动接歌时前端 JS 冻着、推不了表，原生得靠这个归属键判断
+     * 「手里那张表还是不是这一首的」——判不出来就只能拿上一首的词按
+     * 新歌的秒数取句，卡上出现「第二行是新歌、第一行是上一首的词」
+     * （用户 2026-12-05 截图）。清表那条不带归属：空表本身就是「不知道」。
+     */
+    const t = currentTrack(queueState)
     const head = lines[0]
     const tail = lines[lines.length - 1]
-    const sig = `${lines.length}|${head?.time ?? ''}|${head?.text ?? ''}|${tail?.time ?? ''}`
+    /* id 也进签名：两首歌行数/首尾句恰好一样时，不能因为签名相同就漏推 */
+    const sig = `${t?.id ?? ''}|${lines.length}|${head?.time ?? ''}|${head?.text ?? ''}|${tail?.time ?? ''}`
     if (sig === lastTimeline.current) return
     lastTimeline.current = sig
     void bridge.invoke('lyric_timeline', {
       lines: lines.map(l => ({ t: l.time, x: l.text ?? '' })),
+      title: t?.title ?? '',
+      artist: t?.artist ?? '',
     }).catch(() => { /* 推不过去只是退回老路（前端推当前句），不影响播放 */ })
     /* 真机上没有 logcat 可看：留个记号，排查「锁屏歌词不动」时一眼就知道表有没有送到 */
     try { localStorage.setItem('__tl', `${lines.length}|${Date.now()}`) } catch { /* 隐私模式写不进去 */ }
-  }, [lyrics, isAndroid, isIOS])
+  }, [lyrics, queueState, isAndroid, isIOS])
   useEffect(() => {
     if (!isAndroid) return
     const lines = lyrics?.lines ?? []

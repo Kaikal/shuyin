@@ -101,6 +101,30 @@ pub fn init(app: &AppHandle) {
 static LYRICS: std::sync::Mutex<(Vec<f64>, Vec<String>)> =
     std::sync::Mutex::new((Vec::new(), Vec::new()));
 
+/// 表里这份词**属于哪首歌**（歌名, 歌手）；`None` = 表是空的 / 来源不明。
+///
+/// 用户 2026-12-05 截图报的：锁屏卡上第二行是《鬼话连篇 - 小梁的》，第一行却
+/// 还是上一首的词。原因是后台自动接歌走的是原生（前端 JS 冻着，推不了新表），
+/// `card_for_parts` 只换了歌名，`LYRICS` 里那份时间轴原封不动——于是拿**上一首**
+/// 的时间表按新歌的秒数取句，取出来的当然不是这一首。
+/// 有了这个归属键，换歌时就知道该换表 / 清表 / 去拉一份。
+#[cfg(target_os = "ios")]
+static LYRIC_FOR: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+/// 听过的词留着（key = 歌名 + 歌手）。
+///
+/// 单曲循环、整张专辑来回听、锁屏自动接回上一首——这些场景不该再等一次网络。
+/// 几十首歌也就几十 KB。
+#[cfg(target_os = "ios")]
+static LYRIC_CACHE: OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), (Vec<f64>, Vec<String>)>>,
+> = OnceLock::new();
+
+/// 已经替哪几首找过词（找不到就不要再反复打接口）。
+#[cfg(target_os = "ios")]
+static LYRIC_TRIED: OnceLock<std::sync::Mutex<std::collections::HashSet<(String, String)>>> =
+    OnceLock::new();
+
 /// 一条歌词。字段与安卓 `lyric_timeline` 那条命令一致（`t` 秒 / `x` 文本）。
 #[derive(serde::Deserialize)]
 pub struct LyricLine {
@@ -111,11 +135,14 @@ pub struct LyricLine {
 }
 
 /// 前端把整首歌词的时间轴交过来（换歌时还会先发一条空表清场）。
+///
+/// `title` / `artist` 是这份词**属于哪首**——必须带。前端在后台会被冻住，
+/// 锁屏自动接歌时没人再推表，原生只能靠这个归属键判断「表还是不是这首的」。
 #[tauri::command]
-pub fn lyric_timeline(lines: Vec<LyricLine>) {
+pub fn lyric_timeline(lines: Vec<LyricLine>, title: Option<String>, artist: Option<String>) {
     #[cfg(not(target_os = "ios"))]
     {
-        let _ = lines;
+        let _ = (lines, title, artist);
     }
     #[cfg(target_os = "ios")]
     {
@@ -128,8 +155,32 @@ pub fn lyric_timeline(lines: Vec<LyricLine>) {
             ts.push(l.t);
             xs.push(l.x);
         }
+        if ts.is_empty() {
+            /*
+             * 空表 = 「这首没有可用的词」或「正在拉」。
+             * 归属一并清掉：接下来换到哪一首，`bind_lyrics` 都会重新判断一次
+             * （清场是切歌第一步，这时候还不知道新歌有没有词）。
+             */
+            if let Ok(mut g) = LYRICS.lock() {
+                *g = (Vec::new(), Vec::new());
+            }
+            if let Ok(mut g) = LYRIC_FOR.lock() {
+                *g = None;
+            }
+            return;
+        }
         if let Ok(mut g) = LYRICS.lock() {
-            *g = (ts, xs);
+            *g = (ts.clone(), xs.clone());
+        }
+        if let (Some(t), Some(a)) = (title, artist) {
+            let key = (t.trim().to_string(), a.trim().to_string());
+            if let Ok(mut g) = LYRIC_FOR.lock() {
+                *g = Some(key.clone());
+            }
+            if let Ok(mut c) = LYRIC_CACHE.get_or_init(Default::default).lock() {
+                /* 一首歌的词就几 KB，整库全留也不心疼；真有超大歌单再考虑设上限 */
+                c.insert(key, (ts, xs));
+            }
         }
     }
 }
@@ -165,6 +216,18 @@ pub(crate) fn line_index(ts: &[f64], pos: f64) -> i64 {
     lo as i64 - 1
 }
 
+/// 锁屏卡「当前句」的提前量（秒）。
+///
+/// 用户 2026-12-05：锁屏听一段时间后，卡上歌词比歌声慢半拍，回 App 里就对得上。
+/// 延迟由几段叠起来：真正出声 → 引擎位置跨过句首 → 250ms 对表一拍 → 系统卡
+/// 更新 + 它自己的淡入过渡。每段都不大，肉眼看到的就是「慢一句」。
+///
+/// 提前 0.4 秒（一句 3~5 秒的十分之一）把体感拉回来。KTV 字幕本来就习惯
+/// 略早于声音：早一点不刺眼，晚了就明显对不上。**只作用于锁屏卡**，
+/// 画中画那条逐字染色（见 `line_progress_at`）不加，早了那颗字会抢跑。
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+const LYRIC_LEAD: f64 = 0.4;
+
 /// 当前是第几句（锁屏卡用）：`(句序号, 文本)`。
 ///
 /// 句序号是给心跳判「换句了没有」用的——换句那一刻要立刻重推锁屏卡，
@@ -178,7 +241,7 @@ pub fn line_now(pos: f64) -> (i64, String) {
     if ts.is_empty() {
         return (LYRIC_NONE, String::new());
     }
-    match line_index(ts, pos) {
+    match line_index(ts, pos + LYRIC_LEAD) {
         /* 第一句之前（前奏）：没有正在唱的词，但布局不动（见 LYRIC_INTRO） */
         i if i < 0 => (LYRIC_INTRO, String::new()),
         i => (i, xs[i as usize].clone()),
@@ -190,9 +253,229 @@ pub fn line_now(_pos: f64) -> (i64, String) {
     (LYRIC_NONE, String::new())
 }
 
+/* ------------------------------------------------------------------ */
+/* 换歌：把词对到这首歌上（含原生兜底拉取）                            */
+/* ------------------------------------------------------------------ */
+
+/// 换歌了：把表对到 `(title, artist)` 上。返回 true = 现在就有可用的词。
+///
+/// 三条路，按代价从低到高：
+///   1. 表本来就是这首 → 不动（同一首重推卡、接歌失败回退都走这条）；
+///   2. 缓存里有 → 直接换表（单曲循环、整张专辑来回听）；
+///   3. 都没有 → **清表**，返回 false，调用方去拉一份。
+///
+/// 第 3 步是关键：宁可卡上退回「歌名 - 歌手」，也绝不能拿上一首的时间表
+/// 按新歌的秒数取句——那是用户 2026-12-05 截图报的「推的都不是这首歌的歌词」。
+#[cfg(target_os = "ios")]
+pub fn bind_lyrics(title: &str, artist: &str) -> bool {
+    let key = (title.trim().to_string(), artist.trim().to_string());
+    let Ok(mut cur) = LYRIC_FOR.lock() else {
+        return false;
+    };
+    if cur.as_ref() == Some(&key) {
+        /* 表已经归这首了（空表也算：那说明拉过但没词） */
+        return LYRICS.lock().map(|g| !g.0.is_empty()).unwrap_or(false);
+    }
+    let hit = LYRIC_CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .ok()
+        .and_then(|c| c.get(&key).cloned());
+    match hit {
+        Some((ts, xs)) => {
+            if let Ok(mut g) = LYRICS.lock() {
+                *g = (ts, xs);
+            }
+            *cur = Some(key);
+            true
+        }
+        None => {
+            if let Ok(mut g) = LYRICS.lock() {
+                *g = (Vec::new(), Vec::new());
+            }
+            *cur = Some(key);
+            false
+        }
+    }
+}
+
+/// 原生自己去找一份词——只给 iPhone：锁屏自动接歌时前端 JS 冻着，推不了表。
+///
+/// 只问 lrclib（不需要任何凭证、支持 CORS 之外的原生直连）。找到就落地并
+/// 立刻重推一次卡；找不到就让它安静地退回歌名，绝不编。
+#[cfg(target_os = "ios")]
+pub fn spawn_fetch_lyrics(title: String, artist: String, dur: f64) {
+    std::thread::spawn(move || {
+        let key = (title.trim().to_string(), artist.trim().to_string());
+        /* 同一首只找一次：失败也别反复打接口（断网时每切一首就打一次） */
+        let first = LYRIC_TRIED
+            .get_or_init(Default::default)
+            .lock()
+            .map(|mut t| t.insert(key.clone()))
+            .unwrap_or(false);
+        if !first {
+            return;
+        }
+        let Some((ts, xs)) = fetch_from_lrclib(&key.0, &key.1, dur) else {
+            return;
+        };
+        if ts.is_empty() {
+            return;
+        }
+        /* 拉的时候可能已经换歌了：只有表还归这首才落地 */
+        let still = LYRIC_FOR
+            .lock()
+            .map(|g| g.as_ref() == Some(&key))
+            .unwrap_or(false);
+        if !still {
+            return;
+        }
+        if let Ok(mut g) = LYRICS.lock() {
+            *g = (ts.clone(), xs.clone());
+        }
+        if let Ok(mut c) = LYRIC_CACHE.get_or_init(Default::default).lock() {
+            c.insert(key, (ts, xs));
+        }
+        if let Some(app) = APP.get() {
+            crate::append_log(app, &format!("lyrics: fetched for \"{title}\""));
+            if let Some(p) = app.try_state::<Player>() {
+                let (_, playing, pos, d) = p.state_lite();
+                if playing && d > 0.0 {
+                    crate::smtc::refresh_position(pos, d);
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "ios"))]
+pub fn bind_lyrics(_title: &str, _artist: &str) -> bool {
+    true
+}
+
+#[cfg(not(target_os = "ios"))]
+pub fn spawn_fetch_lyrics(_title: String, _artist: String, _dur: f64) {}
+
+/// 从 lrclib 搜一首（按「时长最接近」挑，挑不到就取第一条有同步词的）。
+#[cfg(target_os = "ios")]
+fn fetch_from_lrclib(title: &str, artist: &str, dur: f64) -> Option<(Vec<f64>, Vec<String>)> {
+    let url = format!(
+        "https://lrclib.net/api/search?track_name={}&artist_name={}",
+        url_enc(title),
+        url_enc(artist)
+    );
+    let mut h = std::collections::HashMap::new();
+    h.insert("user-agent".to_string(), "shuyin/1.0".to_string());
+    let r = crate::net::request("GET", &url, &h, None, None, false, 8_000).ok()?;
+    if r.status != 200 {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(&r.body).ok()?;
+    let arr = v.as_array()?;
+    let mut best: Option<(f64, &str)> = None;
+    for it in arr {
+        let Some(s) = it.get("syncedLyrics").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        if s.trim().is_empty() {
+            continue;
+        }
+        let d = it.get("duration").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let diff = if dur > 0.0 && d > 0.0 {
+            (d - dur).abs()
+        } else {
+            0.0
+        };
+        if best.map(|b| diff < b.0).unwrap_or(true) {
+            best = Some((diff, s));
+        }
+    }
+    let (_, lrc) = best?;
+    let (ts, xs) = parse_lrc(lrc);
+    if ts.is_empty() {
+        None
+    } else {
+        Some((ts, xs))
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* LRC 解析 / URL 编码（纯函数，开发机上也能跑单测）                    */
+/* ------------------------------------------------------------------ */
+
+/// 解析 LRC → `(秒, 文本)` 两条平行数组，按时间升序。
+///
+/// 只认 `[mm:ss.xx]`；`[ar:]` / `[ti:]` / `[offset:]` 这些元信息标签整行跳过。
+/// 一行挂多个时间标签（副歌复用的写法）展开成多条。
+#[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+pub(crate) fn parse_lrc(text: &str) -> (Vec<f64>, Vec<String>) {
+    let mut rows: Vec<(f64, String)> = Vec::new();
+    for raw in text.lines() {
+        let mut rest = raw.trim();
+        if rest.is_empty() {
+            continue;
+        }
+        let mut stamps = Vec::new();
+        while let Some(stripped) = rest.strip_prefix('[') {
+            let Some(end) = stripped.find(']') else { break };
+            let Some(sec) = parse_stamp(&stripped[..end]) else {
+                break;
+            };
+            stamps.push(sec);
+            rest = stripped[end + 1..].trim_start();
+        }
+        if stamps.is_empty() {
+            continue;
+        }
+        let body = rest.trim();
+        if body.is_empty() {
+            continue;
+        }
+        for t in stamps {
+            rows.push((t, body.to_string()));
+        }
+    }
+    rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut ts = Vec::with_capacity(rows.len());
+    let mut xs = Vec::with_capacity(rows.len());
+    for (t, x) in rows {
+        ts.push(t);
+        xs.push(x);
+    }
+    (ts, xs)
+}
+
+/// `mm:ss.xx` → 秒。元信息标签（`ar:` / `ti:` 之类）返回 None。
+#[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+fn parse_stamp(tag: &str) -> Option<f64> {
+    let (m, s) = tag.split_once(':')?;
+    let m: f64 = m.trim().parse().ok()?;
+    let s: f64 = s.trim().parse().ok()?;
+    /* 秒位超过 59.99 的不是时间标签（比如 `[length:03:21]` 的第三段） */
+    if !(0.0..60.0).contains(&s) {
+        return None;
+    }
+    Some(m * 60.0 + s)
+}
+
+/// 查询串编码：中文歌名 / 空格 / `&` 都得转义，否则 lrclib 收到的是半截名字。
+#[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+pub(crate) fn url_enc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::line_index;
+    use super::{line_index, parse_lrc, url_enc};
 
     /// 边界：前奏 / 正好卡在句首 / 句间 / 尾奏 / 空表。
     #[test]
@@ -207,6 +490,32 @@ mod tests {
         assert_eq!(line_index(&ts, 20.0), 2, "正好第三句");
         assert_eq!(line_index(&ts, 999.0), 2, "尾奏停在最后一句");
         assert_eq!(line_index(&[], 5.0), -1, "空表");
+    }
+
+    /// LRC：常规行、多时间标签展开、元信息跳过、空行 / 纯文本行跳过。
+    #[test]
+    fn lrc_parses_tags() {
+        let src = "[ar:某歌手]\n[ti:某歌]\n[00:12.50]第一句\n[00:18.00][01:02.00]副歌\n\n[00:25.5]第二句\n";
+        let (ts, xs) = parse_lrc(src);
+        assert_eq!(ts, vec![12.5, 18.0, 25.5, 62.0], "按时间升序，多标签展开");
+        assert_eq!(xs, vec!["第一句", "副歌", "第二句", "副歌"]);
+    }
+
+    /// `[length:03:21]` 那种三段标签不能当成 03:21 的歌词。
+    #[test]
+    fn lrc_skips_non_time_tags() {
+        let (ts, xs) = parse_lrc("[length:03:21]\n[00:01.00]词\n");
+        assert_eq!(ts, vec![1.0]);
+        assert_eq!(xs.len(), 1);
+        assert!(parse_lrc("随便一段没有时间标签的文本").0.is_empty());
+    }
+
+    #[test]
+    fn url_enc_escapes_chinese() {
+        assert_eq!(url_enc("a b"), "a%20b");
+        assert_eq!(url_enc("鬼话连篇"), "%E9%AC%BC%E8%AF%9D%E8%BF%9E%E7%AF%87");
+        assert_eq!(url_enc("a&b"), "a%26b");
+        assert_eq!(url_enc("A-Z_0.9~"), "A-Z_0.9~");
     }
 }
 

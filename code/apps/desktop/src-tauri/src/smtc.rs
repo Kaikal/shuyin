@@ -375,6 +375,20 @@ pub fn refresh_position(pos: f64, dur: f64) {
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub fn refresh_position(_pos: f64, _dur: f64) {}
 
+/// 暂停保活期间的低频心跳：状态照实是「暂停」，也不写日志。
+///
+/// 存在的理由只有一个：`MPNowPlayingInfoCenter` 里那份字典长时间没人认领时，
+/// 系统会在进程挂起 / 唤醒的边界上把它收走——卡没了，用户想接着听只能重新
+/// 打开 App（2026-12-05 反馈）。保活靠静音渲染吊住进程，这条按 5 秒补一次卡，
+/// 两头一起使劲才稳。
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub fn refresh_idle(pos: f64, dur: f64) {
+    apple::reapply_quiet(false, pos, dur);
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+pub fn refresh_idle(_pos: f64, _dur: f64) {}
+
 /// 系统卡上一次写进去的播放态（-1 = 没写/已撤）。
 /// 250ms 对表线程用它跟引擎比，见 `apple::PUSHED` 的注释。非 iOS 恒 -1。
 #[cfg(target_os = "ios")]
@@ -918,6 +932,10 @@ mod apple {
                                     std::thread::sleep(std::time::Duration::from_millis(350));
                                     dispatch(&h, "play", None);
                                 });
+                            } else if let Some(p) = app2.try_state::<crate::player::Player>() {
+                                /* 打断前没在播：不替用户开播，但要把卡留住。
+                                   真停过 AudioUnit 就没人渲染，进程会被挂起、卡被回收。 */
+                                p.hold_paused();
                             }
                         }
                         _ => {}
@@ -2214,8 +2232,13 @@ mod apple {
                  * 那条正是在这种缝里被 `reapply "告死鸟"` 盖掉的
                  * （2026-12-05，见 `META_SEQ` 的注释）。核不过就直接走人，
                  * 让新歌那一份赢。
+                 *
+                 * 判据写成「我这一代还算不算最新」而不是只看 `expect_seq`：
+                 * 两条显式推送（前端 / 原生接歌）也会互相超车，落后那一份
+                 * 同样不该落到卡上，否则卡上是旧歌、`LAST` 里是新歌，
+                 * 心跳又得花一秒才纠回来。
                  */
-                if matches!(expect_seq, Some(n) if META_SEQ.load(O::SeqCst) != n) {
+                if META_SEQ.load(O::SeqCst) != my_seq {
                     objc_autoreleasePoolPop(pool);
                     return;
                 }
@@ -2255,14 +2278,33 @@ mod apple {
 
             /* 记下元信息：锁屏按键后要在原地重推状态（见 reapply） */
             if let Ok(mut g) = LAST.lock() {
-                *g = Some(LastInfo {
-                    seq: my_seq,
-                    title: title.to_string(),
-                    artist: artist.to_string(),
-                    album: album.to_string(),
-                    cover: cover.to_string(),
-                    fav,
-                });
+                /*
+                 * **只让新代次覆盖旧代次。**
+                 *
+                 * 前端 `smtc_update` 与原生接歌（`card_for_parts`）是两条独立
+                 * 线程，完全可能交错：A 拿到 seq=7 去建字典，B 拿到 seq=8 先写完
+                 * LAST，A 再回来把 LAST 写成 7 —— 而 `META_SEQ` 已经是 8。
+                 *
+                 * 之后每一次 `reapply` 都带 `Some(7)`，开场那道 `META_SEQ != n`
+                 * 校验**次次失败、直接 return**：250ms 对表线程从此再也写不进卡，
+                 * 进度条和歌词一起冻在最后一次显式推送的地方，直到用户打开 App
+                 * 由前端推一次才恢复（2026-12-05 用户报「锁屏听一会儿歌词就跟不上，
+                 * 回 App 又正常」）。
+                 *
+                 * 判据用 `<=` 而不是 `<`：同一代重复写内容相同，留着无妨，
+                 * 还能让「先写卡后记 LAST」的那条老路径自愈。
+                 */
+                let newer = g.as_ref().map(|x| x.seq <= my_seq).unwrap_or(true);
+                if newer {
+                    *g = Some(LastInfo {
+                        seq: my_seq,
+                        title: title.to_string(),
+                        artist: artist.to_string(),
+                        album: album.to_string(),
+                        cover: cover.to_string(),
+                        fav,
+                    });
+                }
             }
 
             objc_autoreleasePoolPop(pool);

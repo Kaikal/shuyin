@@ -1810,9 +1810,46 @@ impl Player {
                         #[cfg(target_os = "ios")]
                         {
                             let bg = sh.app_bg.load(Ordering::SeqCst);
-                            if hold && bg && sh.has_sink.load(Ordering::SeqCst) {
+                            /*
+                             * 「有曲目挂着」的判据不能只看 `has_sink`。
+                             *
+                             * sink 是**这一首**的解码器：被别的 App 打断、或上一首
+                             * 取链失败时根本没有 sink，可卡片上明明还有一首歌、用户
+                             * 随时会点回来。以前这种情形一律走「真停输出」，进程随后
+                             * 被系统挂起、卡被回收（2026-12-05 用户：「被别的应用打断
+                             * 或暂停后，过一段时间通知栏的播放条就消失，想再放又得
+                             * 重新打开应用」）。
+                             */
+                            let has_track = sh
+                                .track
+                                .lock()
+                                .map(|t| t.as_ref().map(|s| !s.is_empty()).unwrap_or(false))
+                                .unwrap_or(false);
+                            if hold
+                                && bg
+                                && (sh.has_sink.load(Ordering::SeqCst) || has_track)
+                            {
                                 sh.pause_hold_until
                                     .store(now_ms() + PAUSE_HOLD_MS, Ordering::SeqCst);
+                                /*
+                                 * **光记截止时刻不够，还得确认流真的在跑。**
+                                 *
+                                 * 被打断 / 拔耳机之后 AudioUnit 已经被系统停掉
+                                 * （`stream_running` = false），这时候只写一个
+                                 * `pause_hold_until` 等于「名义上在保活、实际没有
+                                 * 任何音频输出」——进程照样被挂起，卡照样消失。
+                                 */
+                                if !sh.stream_running.load(Ordering::SeqCst) {
+                                    crate::smtc::ensure_session();
+                                    match stream.play_stream() {
+                                        Ok(()) => {
+                                            sh.stream_running.store(true, Ordering::SeqCst)
+                                        }
+                                        Err(e) => log_line(&format!(
+                                            "pause: 保活起流 FAILED: {e}（卡片留不住）"
+                                        )),
+                                    }
+                                }
                                 log_line(&format!(
                                     "pause: 后台暂停 -> 静音保活 {} 分钟（锁屏卡保留）idx={}",
                                     PAUSE_HOLD_MS / 60_000,
@@ -2639,6 +2676,17 @@ impl Player {
         self.shared.app_bg.load(Ordering::SeqCst)
     }
 
+    /// 暂停保活还挂着（后台暂停后靠静音渲染把进程吊住）。
+    ///
+    /// 200ms 广播线程据此在**暂停**期间也隔几秒补推一次系统卡：
+    /// 卡本身靠 `setPlaybackState: 2` 画着 ▶，但 `MPNowPlayingInfoCenter`
+    /// 那份字典如果长时间没人认领，iOS 会在挂起/唤醒的边界上把它收走
+    /// （2026-12-05 用户：「暂停后过一段时间通知栏的播放条就消失」）。
+    /// 留一个低频心跳，成本是一分钟几次字典重建。
+    pub fn holding_pause(&self) -> bool {
+        self.shared.pause_hold_until.load(Ordering::SeqCst) > 0
+    }
+
     /// 原生自己接下一首（锁屏 / 控制中心 / 耳机线控按的「下一曲」）。
     ///
     /// 走的是曲终接歌那条 `relay` 通道：直链表里有货就直接播（本地文件连取链
@@ -3096,6 +3144,19 @@ fn card_for_parts(
          * 再 update —— 那几秒里卡上还是上一首的进度；现在 update 先跑（`artwork`
          * 走同步缓存，没命中就占位图，见 `apply_inner`），封面下好再补一次。
          */
+        /*
+         * **换歌先把词对到这一首上，再摆卡。**
+         *
+         * `apply_inner` 是拿 `LYRICS` 里那份时间表、按这次的秒数取当前句的。
+         * 表没换，卡上第一行就还是上一首的词——用户 2026-12-05 的截图正是
+         * 这样：第二行《鬼话连篇 - 小梁的》，第一行还是上一首的歌词。
+         *
+         * 前台切歌有前端「先推空表、再推新表」兜着；锁屏自动接歌走的是这条
+         * 原生路，前端 JS 冻着，没人补，表就一直停在上一首。
+         *
+         * 顺序不能反：先 update 再 bind，第一秒的卡一定是错的。
+         */
+        let need_lyrics = crate::ios_media::bind_lyrics(&title, &artist);
         crate::smtc::update(
             &app,
             title.clone(),
@@ -3107,6 +3168,15 @@ fn card_for_parts(
             dur,
             false,
         );
+        /*
+         * 手上没词就去拉一份（只 iPhone 会真跑）。
+         *
+         * 放在 update 之后、`resolve` 之前：`resolve` 那段有 `return`，
+         * 放后面会被「没有封面」这条早退挡掉。
+         */
+        if !need_lyrics {
+            crate::ios_media::spawn_fetch_lyrics(title.clone(), artist.clone(), dur);
+        }
         let art = crate::coverart::resolve(&cover);
         let Some(a) = art else { return };
         /*
