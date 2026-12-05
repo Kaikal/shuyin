@@ -291,7 +291,8 @@ html[data-shell='phone'] .playbar {
   padding: 0 10px;
   gap: 8px;
   border: 1px solid var(--hd-line-subtle);
-  border-radius: 18px;
+  /* 圆角跟整套令牌走（--hd-r-xl = 16px），不再单独一个大圆角 */
+  border-radius: var(--hd-r-xl);
   background: var(--hd-bg-elevated);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
@@ -3560,11 +3561,10 @@ html[data-shell='car'] .ctx-menu::before {
   inset: 0;
   z-index: -1;
   border-radius: inherit;
-  /* 上亮下暗的一点点渐变 = 玻璃的折射感；再叠一层菜单自身条目（z-index 0 以上） */
-  background:
-    linear-gradient(155deg, rgba(255, 255, 255, 0.10) 0%, rgba(255, 255, 255, 0.02) 38%, rgba(255, 255, 255, 0) 70%),
-    var(--hd-bg-elevated);
-  opacity: var(--hd-glass-alpha, 0.55);
+  /* 平底，不再叠那层「上亮下暗」的斜向高光（生成式界面的玻璃配方）。
+     层次靠发丝边和投影，见上面 .ctx-menu 那条。 */
+  background: var(--hd-bg-elevated);
+  opacity: var(--hd-glass-alpha, 0.72);
 }
 html[data-shell='phone'] .ctx-menu .ctx-item,
 html[data-shell='car'] .ctx-menu .ctx-item {

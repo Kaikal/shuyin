@@ -236,15 +236,24 @@ html[data-reduced-motion='true'] .qr-wrap[data-phase='waiting'] .qr-dot { animat
   .qr-wrap[data-phase='waiting'] .qr-dot { animation: none !important; }
 }
 
-/* ---------- 液态玻璃（三层：折射 / 高光 / 实体感） ---------- */
+/* ---------- 玻璃（平底 + 发丝描边，不做液态玻璃那套） ---------- */
+/*
+ * 原来这里是「斜向高光渐变 + 内侧 1px 白线 + 亮度提升 5%」——2024 年前后
+ * 生成式界面最典型的「液态玻璃」配方：每块浮层都有一道斜光和一圈内高光，
+ * 一眼就是模板。
+ *
+ * 系统设计里不是这么做的：macOS 的 vibrant 材质是**一块平的半透明底**，
+ * 加一根发丝描边；Ant Design 干脆不用玻璃，用不透明的面 + 阴影。
+ * 这里改成平底：层次靠描边和投影，不靠高光。
+ */
 .glass {
   position: relative;
   isolation: isolate;
-  background: linear-gradient(135deg, var(--sy-glass-highlight), var(--sy-glass-tint));
-  -webkit-backdrop-filter: blur(var(--sy-glass-blur)) saturate(var(--sy-glass-saturate)) brightness(1.05);
-  backdrop-filter: blur(var(--sy-glass-blur)) saturate(var(--sy-glass-saturate)) brightness(1.05);
+  background: var(--sy-glass-tint);
+  -webkit-backdrop-filter: blur(var(--sy-glass-blur)) saturate(var(--sy-glass-saturate));
+  backdrop-filter: blur(var(--sy-glass-blur)) saturate(var(--sy-glass-saturate));
   border: 1px solid var(--sy-glass-border);
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.24);
 }
 .glass .on-glass { text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5); }
 /*
