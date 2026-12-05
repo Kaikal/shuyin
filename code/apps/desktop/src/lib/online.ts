@@ -2248,6 +2248,15 @@ export interface NativeChainItem {
   artist: string
   album: string
   cover: string
+  /**
+   * 这首收没收藏。
+   *
+   * 原生自己接歌（曲终自动接 / 锁屏点下一首）时，系统媒体卡上那颗 ♡ 是**原生**
+   * 写的（`likeCommand.isActive`），它得知道这首收没收藏——不然用户在 App 里
+   * 收藏过的歌，切过去就被抹成空心（2026-12-05 实报：「收藏状态和应用里的
+   * 不一致，切歌再切回来收藏状态就消失了」）。
+   */
+  fav: boolean
   path?: string
 }
 
@@ -2301,6 +2310,7 @@ export function nativeChainItem(
   track: { id: string; path?: string; duration?: number; title?: string; artist?: string; album?: string; cover?: string | null },
   index: number,
   quality: string,
+  fav = false,
 ): NativeChainItem | null {
   const platform = platformOfTrackId(track.id)
   if (!platform) return null
@@ -2318,5 +2328,7 @@ export function nativeChainItem(
     artist: track.artist ?? song.singer?.join('/') ?? '',
     album: track.album ?? song.albumName ?? '',
     cover: track.cover ?? song.img ?? '',
+    /* 原生接歌推卡时要填这颗 ♡ */
+    fav,
   }
 }

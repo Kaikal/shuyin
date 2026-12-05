@@ -2348,6 +2348,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    */
   const favs = useFavs()
   const curFavOn = currentId ? favs.has(currentId) : false
+  /*
+   * 收藏集合的 ref：递原料链（native_chain）时要带上「这首收没收藏」，
+   * 原生自己接歌推系统卡时才有那颗 ♡ 可填。
+   *
+   * **用 ref 而不是直接依赖 `favs`**：原料链是整张歌单（几千首），
+   * 每收藏一次就重推一遍 = 白序列化几 MB。ref 只取「递的那一刻的真值」。
+   */
+  const favsRef = useRef(favs.ids)
+  favsRef.current = favs.ids
 
   /* ---------------- 播放历史：真正出声了才记 ---------------- */
   /**
@@ -2951,12 +2960,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
          */
         const items = picked
           .map(({ index, track }) => {
+            /* 收藏态：原生接歌推系统卡时那颗 ♡ 要靠它（见 NativeChainItem.fav） */
+            const fav = favsRef.current.has(track.id)
             if (!isOnlineTrack(track)) {
               return track.path
-                ? { index, id: track.id, platform: '', quality: '', raw: null, duration: track.duration ?? 0, title: track.title ?? '', artist: track.artist ?? '', album: track.album ?? '', cover: track.cover ?? '', path: track.path }
+                ? { index, id: track.id, platform: '', quality: '', raw: null, duration: track.duration ?? 0, title: track.title ?? '', artist: track.artist ?? '', album: track.album ?? '', cover: track.cover ?? '', fav, path: track.path }
                 : null
             }
-            return nativeChainItem(track, index, quality)
+            return nativeChainItem(track, index, quality, fav)
           })
           .filter(Boolean) as unknown as Array<Record<string, unknown>>
         if (!items.length) return

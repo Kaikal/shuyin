@@ -539,6 +539,23 @@ pub fn set_like(on: bool) {
 #[cfg(not(target_os = "ios"))]
 pub fn set_like(_on: bool) {}
 
+/// 这首歌收没收藏（小抄本，见 `apple::FAV_MEMO`）。
+///
+/// 原生自己接歌（曲终自动接 / 锁屏点下一首）推系统卡时用：收藏列表只有前端
+/// 有一份，原生自己推卡就得先问这份小抄本，否则那颗 ♡ 会被抹成空心
+/// （用户 2026-12-05 实报：「收藏状态和应用里的不一致」）。
+///
+/// `None` = 从没见过这首歌（调用方用它自己带的默认值）。
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub fn fav_memo(title: &str, artist: &str) -> Option<bool> {
+    apple::fav_memo(title, artist)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+pub fn fav_memo(_title: &str, _artist: &str) -> Option<bool> {
+    None
+}
+
 /// 用户主动暂停：取消「等耳机回来接着放」的意图（iOS 路由变化那条用）。
 #[cfg(target_os = "ios")]
 pub fn clear_route_intent() {
@@ -1445,6 +1462,44 @@ mod apple {
     /// 之后每一次对表都在维护这个错误，卡片就永远不换。
     static META_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+    /// 「这首歌收没收藏」的小抄本：键 = 「歌名 \u{1} 歌手」，值 = 收藏态。
+    ///
+    /// 系统的 ♡ 是**原生写的**（`likeCommand.isActive`，见 `set_like`），而收藏
+    /// 列表只有前端有一份。以前原生自己接歌（曲终自动接 / 锁屏点下一首）推卡时
+    /// 一律填「没收藏」，于是那一颗心就被抹成空心——用户在 App 里明明收藏过，
+    /// 锁屏上却是空的（2026-12-05 实报：「收藏状态和应用里的不一致，切歌再切回来
+    /// 收藏状态就消失了」）。
+    ///
+    /// 前端每次推卡都带着当时的收藏态，这里按歌名+歌手记一份；原生推卡时先查
+    /// 抄本，查不到才用表里带来的默认值。键用「歌名+歌手」是因为原生自己接歌
+    /// 时手里只有这两个字段（预告表 / 原料链都不带 id）。
+    static FAV_MEMO: std::sync::Mutex<Option<std::collections::HashMap<String, bool>>> =
+        std::sync::Mutex::new(None);
+
+    /// 抄本的键：歌名 + 歌手。
+    pub(super) fn fav_key(title: &str, artist: &str) -> String {
+        format!("{}\u{1}{}", title.trim(), artist.trim())
+    }
+
+    /// 查「这首歌收没收藏」。`None` = 从没见过（调用方用自己的默认值）。
+    pub(super) fn fav_memo(title: &str, artist: &str) -> Option<bool> {
+        let key = fav_key(title, artist);
+        let Ok(g) = FAV_MEMO.lock() else { return None };
+        g.as_ref().and_then(|m| m.get(&key).copied())
+    }
+
+    /// 把前端推来的收藏态记进抄本（每次推卡都记，覆盖旧的）。
+    fn remember_fav(title: &str, artist: &str, fav: bool) {
+        let key = fav_key(title, artist);
+        let Ok(mut g) = FAV_MEMO.lock() else { return };
+        let m = g.get_or_insert_with(std::collections::HashMap::new);
+        /* 只留最近的两百首：抄本是给「刚播过的歌」兜底的，不是收藏库 */
+        if m.len() > 200 {
+            m.clear();
+        }
+        m.insert(key, fav);
+    }
+
     /// 只翻播放状态，元信息沿用上一次推的。
     ///
     /// `pos` / `dur` 由调用方按**此刻**的快照给：暂停那一刻的 position 才是
@@ -2327,6 +2382,8 @@ mod apple {
                  * 它自己去拿正确的单例。
                  */
                 set_like(fav);
+                /* 记进小抄本：原生自己接歌时推卡才有收藏态可填（见 FAV_MEMO） */
+                remember_fav(title, artist, fav);
             }
 
             /* 记下元信息：锁屏按键后要在原地重推状态（见 reapply） */

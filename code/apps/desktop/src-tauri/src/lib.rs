@@ -11,7 +11,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.1.batch25";
+pub const BUILD_TAG: &str = "1.0.1.batch26";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -677,6 +677,9 @@ struct PrefetchIn {
     album: String,
     #[serde(default)]
     cover: String,
+    /// 这首收没收藏（前端递的；原生接歌推系统卡时要用，见 player::PrefetchItem.fav）
+    #[serde(default)]
+    fav: bool,
 }
 
 #[tauri::command]
@@ -693,6 +696,7 @@ fn next_prefetch(player: State<'_, Player>, items: Vec<PrefetchIn>, base: Option
             artist: i.artist,
             album: i.album,
             cover: i.cover,
+            fav: i.fav,
         })
         .collect();
     /*

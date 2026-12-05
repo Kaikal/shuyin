@@ -1031,6 +1031,11 @@ pub struct PrefetchItem {
     pub artist: String,
     pub album: String,
     pub cover: String,
+    /// 这首收没收藏（前端递的）。
+    ///
+    /// 原生自己接歌时推系统卡要填这个（那颗 ♡ 是原生写的）：没有它，
+    /// 用户收藏过的歌在锁屏上会被画成空心（2026-12-05 实报）。
+    pub fav: bool,
 }
 
 pub struct Shared {
@@ -2548,6 +2553,7 @@ impl Player {
                                     n.duration,
                                     n.index,
                                     0.0,
+                                    fav_of(&n.title, &n.artist, n.fav),
                                 );
                                 log_line(&format!("auto -> idx={} \"{}\"", n.index, n.title));
                                 let _ = tx_self.send(Cmd::Play {
@@ -3200,7 +3206,17 @@ fn card_for(item: &crate::srchost::ChainItem) {
         item.index,
         /* 换歌：卡上进度归零（否则会带着上一首的位置，见用户 2026-12-05 反馈） */
         0.0,
+        fav_of(&item.title, &item.artist, item.fav),
     );
+}
+
+/// 这首歌收没收藏：先问小抄本（前端最近一次推的真实值），没有才用表里带来的。
+///
+/// 系统那颗 ♡ 是原生写的（`likeCommand.isActive`），原生自己接歌时如果一律填
+/// 「没收藏」，用户在 App 里收藏过的歌会被抹成空心——切歌再切回来，收藏态就没了
+/// （2026-12-05 实报）。抄本见 `smtc::fav_memo`。
+fn fav_of(title: &str, artist: &str, fallback: bool) -> bool {
+    crate::smtc::fav_memo(title, artist).unwrap_or(fallback)
 }
 
 /// 同 [`card_for`]，但元信息是零散字段（预告表和原料链是两个结构体）。
@@ -3216,6 +3232,7 @@ fn card_for_parts(
     dur: f64,
     index: usize,
     position: f64,
+    fav: bool,
 ) {
     let Some(app) = APP.get().cloned() else { return };
     let idx = index as i64;
@@ -3269,7 +3286,7 @@ fn card_for_parts(
             cover.clone(),
             position,
             dur,
-            false,
+            fav,
         );
         /*
          * 手上没词就去拉一份（只 iPhone 会真跑）。
@@ -3293,8 +3310,8 @@ fn card_for_parts(
             return;
         }
         crate::append_log(&app, &format!("card idx={idx} art=ok"));
-        /* 最后一个 false = 「这首收没收藏」：原生这一刻不知道（收藏列表只在前端），
-           先按未收藏画，前端那条 `smtc_update` 到了会覆盖成真值。 */
+        /* 收藏态跟上面那次一样（`fav`）：补封面是同一首歌的第二次推送，
+           这里再填一次「没收藏」就会把心又抹空一次。 */
         crate::smtc::update(
             &app,
             title,
@@ -3304,7 +3321,7 @@ fn card_for_parts(
             a.path,
             if l.2 > 0.0 { l.2 } else { position },
             if l.3 > 0.0 { l.3 } else { dur },
-            false,
+            fav,
         );
     });
 }
@@ -3596,6 +3613,7 @@ fn relay_fail(sh: Arc<Shared>, tx: Sender<Cmd>, gen: u64, skip: usize, dir: Dir)
                 if dur > 0.0 { dur } else { it.duration },
                 it.index,
                 pos,
+                fav_of(&it.title, &it.artist, it.fav),
             );
         }
     }
@@ -3804,6 +3822,7 @@ fn spawn_ahead(sh: &Arc<Shared>, tx: &Sender<Cmd>) {
                 artist: item.artist.clone(),
                 album: item.album.clone(),
                 cover: item.cover.clone(),
+                fav: item.fav,
             });
             drop(q);
             /* 补到 `AHEAD_TARGET` 首才收工：下一轮会取再往后一首 */
@@ -4073,6 +4092,7 @@ mod tests {
             album: String::new(),
             cover: String::new(),
             path: None,
+            fav: false,
         }
     }
 
@@ -4170,6 +4190,7 @@ mod tests {
             artist: String::new(),
             album: String::new(),
             cover: String::new(),
+            fav: false,
         }
     }
 
