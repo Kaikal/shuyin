@@ -185,6 +185,59 @@ pub fn lyric_timeline(lines: Vec<LyricLine>, title: Option<String>, artist: Opti
     }
 }
 
+/// 前端把**接下来几首**的歌词时间轴预先递过来。
+///
+/// 为什么要单独一条命令：后台自动接歌时前端 JS 冻着，推不了「当前那首」的表；
+/// 原生手里没有词就只能退回「歌名 - 歌手」（用户 2026-12-05 实报：「后台自动
+/// 切歌时，灵动岛的歌词推送不过去，就只会显示歌名和歌手」）。
+///
+/// 这批词按「歌名 + 歌手」存进缓存，原生接歌推卡时 `bind_lyrics` 直接命中，
+/// 卡上第一行就是这一句词。
+///
+/// **和 `lyric_timeline` 分开递**：预告表（直链）是后台续播的命脉，歌词晚一步
+/// 到不影响出声；晚很多步才影响卡上有没有词。合成一条会让取链等歌词。
+#[derive(serde::Deserialize)]
+pub struct LyricPrefetchItem {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub lines: Vec<LyricLine>,
+}
+
+/// 前端递来的「接下来几首的词」（见 [`LyricPrefetchItem`]）。
+#[tauri::command]
+pub fn lyric_prefetch(items: Vec<LyricPrefetchItem>) {
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = items;
+    }
+    #[cfg(target_os = "ios")]
+    {
+        for it in items {
+            let mut ts = Vec::with_capacity(it.lines.len());
+            let mut xs = Vec::with_capacity(it.lines.len());
+            for l in it.lines {
+                /* 负时间是「纯文本歌词」的行号（见 core 的 plainLyricLines），
+                   那种没有时间轴，喂给锁屏卡只会按秒数乱取句 */
+                if l.x.is_empty() || l.t < 0.0 {
+                    continue;
+                }
+                ts.push(l.t);
+                xs.push(l.x);
+            }
+            if ts.is_empty() {
+                continue;
+            }
+            let key = (it.title.trim().to_string(), it.artist.trim().to_string());
+            if let Ok(mut c) = LYRIC_CACHE.get_or_init(Default::default).lock() {
+                c.insert(key, (ts, xs));
+            }
+        }
+    }
+}
+
 /// 没有时间轴（纯文本歌词 / 还没加载 / 已清表）：锁屏卡退回「歌名 + 歌手」。
 pub const LYRIC_NONE: i64 = -1;
 /// 有时间轴但还没唱到第一句（前奏）：卡上第一行放一个休止符占位。

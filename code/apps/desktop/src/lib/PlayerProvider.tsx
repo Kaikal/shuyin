@@ -277,6 +277,49 @@ function hasNativeSource(live: LiveProbe | null): boolean {
   return !!(live.trackPath || live.trackUrl || live.track_path || live.track_url)
 }
 
+/**
+ * 歌词预告：一次递几首。
+ *
+ * 跟直链的 6 首对齐就够——后台连着放的那几首，卡上要有词。
+ */
+const LYRIC_PREFETCH_N = 6
+
+/**
+ * 把「接下来几首」的歌词递给原生（后台自动接歌时它要靠这个推卡上的当前句）。
+ *
+ * 背景：后台自动接歌走的是原生，前端 JS 冻着推不了「当前那首」的词表；
+ * 原生手里没有词，锁屏卡第一行只能退回「歌名 - 歌手」（用户 2026-12-05 实报：
+ * 「后台自动切歌时，灵动岛的歌词推送不过去，就只会显示歌名和歌手」）。
+ * 所以在**前台**（预告表就是在前台算的）顺手把这几首的词也拉下来递过去。
+ *
+ * 三条规矩：
+ *   · 只递**带时间轴**的词——纯文本歌词（lrclib 的 plainLyrics）没有时间戳，
+ *     锁屏卡按秒数取句只会取到错的行；
+ *   · **不 await**：取链那条命脉不能等歌词（`next_prefetch` 已经递出去了），
+ *     歌词晚一步到不影响出声，晚很多步才影响卡上有没有词；
+ *   · 拉不到就跳过——原生那边还有自己找 lrclib 的一条兜底。
+ */
+async function pushLyricsForPlan(plan: { index: number; track: LocalTrack }[]): Promise<void> {
+  const items: Array<{ title: string; artist: string; lines: { t: number; x: string }[] }> = []
+  for (const { track } of plan.slice(0, LYRIC_PREFETCH_N)) {
+    const doc = await loadLyrics(track).catch(() => null)
+    const lines = (doc?.lines ?? []).filter(l => l.time >= 0)
+    if (!lines.length) continue
+    items.push({
+      title: track.title ?? '',
+      artist: track.artist ?? '',
+      lines: lines.map(l => ({ t: l.time, x: l.text ?? '' })),
+    })
+  }
+  if (!items.length) return
+  try {
+    await bridge.invoke('lyric_prefetch', { items })
+    void bridge.trace(`lyric prefetch send=${items.length}`)
+  } catch {
+    /* 桌面端没有这条命令（原生不需要：桌面没有锁屏卡） */
+  }
+}
+
 export function usePlayer(): PlayerCtx {
   const c = useContext(Ctx)
   if (!c) throw new Error('usePlayer must be used within PlayerProvider')
@@ -2696,6 +2739,21 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      * 原生拿 `base` 和「此刻真正在放的第几首」对一下，对不上就整表作废走 relay。
      */
     void bridge.invoke('next_prefetch', { items, base: base.index }).catch(() => { /* 桌面端没有这条命令 */ })
+    /*
+     * **顺便把「接下来几首」的歌词也递过去。**
+     *
+     * 后台自动接歌时前端 JS 冻着，推不了「当前那首」的词表；原生手里没有词，
+     * 锁屏卡第一行就只能退回「歌名 - 歌手」（用户 2026-12-05 实报：「后台自动
+     * 切歌时，灵动岛的歌词推送不过去，就只会显示歌名和歌手」）。
+     *
+     * 所以在**前台**（表是在前台算的）顺手把这几首的词也拉下来递给原生：
+     *   · 词是「带时间轴」的才递——纯文本歌词（lrclib 的 plainLyrics）没有
+     *     时间戳，喂给锁屏卡只会按秒数乱取句；
+     *   · **不 await**：取链那条命脉不能等歌词（`next_prefetch` 已经递出去了），
+     *     歌词晚一步到不影响出声，晚很多步才影响卡上有没有词；
+     *   · 拉不到就跳过（原生那边还有自己找 lrclib 的一条兜底）。
+     */
+    void pushLyricsForPlan(plan)
     } finally {
       pfBusy.current = false
       pfRunningIdx.current = -1
