@@ -134,6 +134,78 @@ pub fn lyric_timeline(lines: Vec<LyricLine>) {
     }
 }
 
+/// 没有时间轴（纯文本歌词 / 还没加载 / 已清表）：锁屏卡退回「歌名 + 歌手」。
+pub const LYRIC_NONE: i64 = -1;
+/// 有时间轴但还没唱到第一句（前奏）：卡上第一行放一个休止符占位。
+///
+/// 不这么做的话前奏那段会退回「第一行歌名、第二行歌手」，第一句一到又变成
+/// 「第一行歌词、第二行歌名 - 歌手」——布局整个跳一次，很晃眼。
+pub const LYRIC_INTRO: i64 = -2;
+
+/// 二分找「这个秒数落在第几句」：`-1` = 还没到第一句（前奏），否则是句序号。
+///
+/// 抽成纯函数是为了能在开发机（Windows）上直接跑边界用例——整个模块的
+/// 其余部分都挂在 `#[cfg(target_os = "ios")]` 上，交叉编译又不方便，
+/// 二分少写一个 `<=` 就是「歌词永远慢一句」，这种错只能靠单测兜住。
+pub(crate) fn line_index(ts: &[f64], pos: f64) -> i64 {
+    let mut lo = 0usize;
+    let mut hi = ts.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if ts[mid] <= pos {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo as i64 - 1
+}
+
+/// 当前是第几句（锁屏卡用）：`(句序号, 文本)`。
+///
+/// 句序号是给心跳判「换句了没有」用的——换句那一刻要立刻重推锁屏卡，
+/// 压在 1 秒的进度节拍上会慢半拍（一句 3~5 秒，半秒错位在大字卡上很明显）。
+#[cfg(target_os = "ios")]
+pub fn line_now(pos: f64) -> (i64, String) {
+    let Ok(g) = LYRICS.lock() else {
+        return (LYRIC_NONE, String::new());
+    };
+    let (ts, xs) = &*g;
+    if ts.is_empty() {
+        return (LYRIC_NONE, String::new());
+    }
+    match line_index(ts, pos) {
+        /* 第一句之前（前奏）：没有正在唱的词，但布局不动（见 LYRIC_INTRO） */
+        i if i < 0 => (LYRIC_INTRO, String::new()),
+        i => (i, xs[i as usize].clone()),
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+pub fn line_now(_pos: f64) -> (i64, String) {
+    (LYRIC_NONE, String::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::line_index;
+
+    /// 边界：前奏 / 正好卡在句首 / 句间 / 尾奏 / 空表。
+    #[test]
+    fn line_index_boundaries() {
+        let ts = [5.0, 10.0, 20.0];
+        assert_eq!(line_index(&ts, 0.0), -1, "前奏");
+        assert_eq!(line_index(&ts, 4.999), -1, "第一句前一瞬");
+        assert_eq!(line_index(&ts, 5.0), 0, "正好第一句");
+        assert_eq!(line_index(&ts, 9.9), 0, "第一句里的末段");
+        assert_eq!(line_index(&ts, 10.0), 1, "正好第二句");
+        assert_eq!(line_index(&ts, 19.999), 1, "第二句里的末段");
+        assert_eq!(line_index(&ts, 20.0), 2, "正好第三句");
+        assert_eq!(line_index(&ts, 999.0), 2, "尾奏停在最后一句");
+        assert_eq!(line_index(&[], 5.0), -1, "空表");
+    }
+}
+
 /// 当前句 + 句内进度（0~1）。画中画的字幕要按进度逐字染色。
 #[cfg(target_os = "ios")]
 fn line_progress_at(pos: f64) -> (String, f64) {

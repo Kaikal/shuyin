@@ -412,6 +412,17 @@ pub fn card_held() -> bool {
     false
 }
 
+/// 歌词换句了没有：心跳据此立刻重推，不等 1 秒的进度节拍。
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub fn lyric_turn(pos: f64) -> bool {
+    apple::lyric_turn(pos)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+pub fn lyric_turn(_pos: f64) -> bool {
+    false
+}
+
 /// 灵动岛开关打开后的即时对账：立刻撤系统「正在播放」卡（岛上小黑点的根源）。
 /// 关闭方向不用这里管——`apply` 在下一次切歌/暂停恢复时看到开关已关就自动
 /// 重发系统卡（state ticker 也在兜底）。
@@ -1240,6 +1251,21 @@ mod apple {
         }
     }
 
+    /// 锁屏卡上现在摆的是第几句歌词（`-1` = 没歌词）。
+    ///
+    /// 心跳拿它判「换句了没有」：换了就立刻重推，不等那 1 秒的进度节拍。
+    /// 一句通常 3~5 秒，压在 1 秒节拍上最多慢 1 秒——大字卡上肉眼可见。
+    static LYRIC_IDX: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+
+    /// 换句了就返回 true（顺手把记账更新成新的一句）。
+    ///
+    /// 只在「歌词真的换了」时为真：每句一次 + 原来每秒一次的进度心跳，
+    /// 合计 1.2~1.3 次/秒，仍然在系统愿意接收的频率内。
+    pub fn lyric_turn(pos: f64) -> bool {
+        let (i, _) = crate::ios_media::line_now(pos);
+        LYRIC_IDX.swap(i, std::sync::atomic::Ordering::Relaxed) != i
+    }
+
     /// 心跳的静默期（`Some` = 到这个时刻之前都不许喂）。
     ///
     /// 只在「用户正在锁屏上拖进度条」时立起来：拖动过程中系统是按用户的手画拇指，
@@ -1985,15 +2011,44 @@ mod apple {
              * 键名必须用 MPMediaItemProperty* 的**真实值**（小写开头）。
              * 这里以前写的是 "Title" / "Artist" / "AlbumTitle"——那不是任何
              * 系统常量，字典照收，系统一个都不认：卡片上就只剩按钮没有歌名。
+             *
+             * ## 两行文字对调：第一行放歌词
+             *
+             * 系统卡只有两个文本位——`title`（第一行大字）和
+             * `artist` + `albumTitle`（第二行小字，系统拼成「A - B」）。
+             * 用户要的是「上面一行歌词、下面一行歌名和歌手」，而系统卡没有
+             * 第三个位置，所以只能把这两个位重新分配：
+             *
+             *   title   = 当前歌词句
+             *   artist  = 「歌名 - 歌手」（自己拼好，别指望系统拼得对）
+             *   album   = 空（填了就会变成三段「歌名 - 歌手 - 专辑」）
+             *
+             * 没歌词（纯文本歌词 / 还没加载 / 前奏）就原样退回歌名 + 歌手，
+             * 布局不跳、也不会把歌名弄丢。
              */
-            if !title.is_empty() {
-                put!("title", ns(title));
+            let (line_no, line) = crate::ios_media::line_now(position);
+            /* 有时间轴就按「对调」布局，前奏只是第一行没词而已 */
+            let has_lyric = line_no != crate::ios_media::LYRIC_NONE;
+            let sub: String;
+            let (key1, key2, key3) = if has_lyric {
+                sub = if artist.is_empty() {
+                    title.to_string()
+                } else {
+                    format!("{title} - {artist}")
+                };
+                let top = if line.is_empty() { "♪" } else { line.as_str() };
+                (top, sub.as_str(), "")
+            } else {
+                (title, artist, album)
+            };
+            if !key1.is_empty() {
+                put!("title", ns(key1));
             }
-            if !artist.is_empty() {
-                put!("artist", ns(artist));
+            if !key2.is_empty() {
+                put!("artist", ns(key2));
             }
-            if !album.is_empty() {
-                put!("albumTitle", ns(album));
+            if !key3.is_empty() {
+                put!("albumTitle", ns(key3));
             }
             if duration > 0.0 {
                 put!("playbackDuration", num(duration));

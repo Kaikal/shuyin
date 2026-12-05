@@ -11,7 +11,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.1.batch18";
+pub const BUILD_TAG: &str = "1.0.1.batch19";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -1094,11 +1094,14 @@ fn smtc_update(
      * 位置 / 时长仍用前端传的：前端拿到的是最近一次快照，拖动后也最接近用户预期；
      * 它们只影响进度条，不影响播放/暂停键的形态。
      */
-    let playing = {
+    let (playing, engine_pos) = {
         use tauri::Manager;
         match app.try_state::<Player>() {
-            Some(p) => p.state_lite().1,
-            None => playing,
+            Some(p) => {
+                let (_, playing, pos, _) = p.state_lite();
+                (playing, pos)
+            }
+            None => (playing, 0.0),
         }
     };
     smtc::update(
@@ -1108,7 +1111,14 @@ fn smtc_update(
         album,
         playing,
         cover.unwrap_or_default(),
-        position.unwrap_or(0.0),
+        /*
+         * 缺省位置取引擎真值，不是 0。
+         *
+         * 卡上第一行现在是「当前这句歌词」，定位全靠这个秒数——老前端（或者
+         * 某条不需要位置的调用）不传时落到 0，就会被当成前奏，卡上顶一个
+         * 「♪」不动。取真值最稳，也只是多一次内存读。
+         */
+        position.unwrap_or(engine_pos),
         duration.unwrap_or(0.0),
         fav.unwrap_or(false),
     );
@@ -4398,12 +4408,19 @@ pub fn run() {
                     {
                         if let Some(p) = handle.try_state::<Player>() {
                             let (_, playing, pos, dur) = p.state_lite();
-                            if playing
-                                && dur > 0.0
-                                && !crate::smtc::card_held()
-                                && crate::smtc::card_age() >= 1.0
-                            {
-                                crate::smtc::refresh_position(pos, dur);
+                            if playing && dur > 0.0 && !crate::smtc::card_held() {
+                                /*
+                                 * 歌词换句那一刻也要立刻推。
+                                 *
+                                 * 卡上第一行现在是当前这句歌词（见 `apply_inner` 的
+                                 * 「两行文字对调」）。只按 1 秒节拍喂的话，换句后最多
+                                 * 慢整整一秒才翻——一句才三五秒，这个错位在大字卡上
+                                 * 一眼就看出来。250ms 一拍判一次句号，换了就推。
+                                 */
+                                let turn = crate::smtc::lyric_turn(pos);
+                                if turn || crate::smtc::card_age() >= 1.0 {
+                                    crate::smtc::refresh_position(pos, dur);
+                                }
                             }
                         }
                     }
