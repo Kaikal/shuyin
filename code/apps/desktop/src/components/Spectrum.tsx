@@ -84,7 +84,7 @@ interface Ink {
 
 function readInk(): Ink {
   const cs = getComputedStyle(document.documentElement)
-  const accent = cs.getPropertyValue('--sy-accent').trim() || '#6E8BFF'
+  const accent = cs.getPropertyValue('--sy-accent').trim() || '#0A84FF'
   return {
     accent,
     soft: cs.getPropertyValue('--sy-accent-soft').trim() || accent,

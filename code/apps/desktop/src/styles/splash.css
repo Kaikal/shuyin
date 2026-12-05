@@ -5,8 +5,8 @@
   inset: 0;
   z-index: 1000;
   background:
-    radial-gradient(760px 620px at 22% 18%, rgba(110, 139, 255, 0.10), transparent 64%),
-    #0A0B0F; /* 固定底色，不读用户主题 */
+    radial-gradient(760px 620px at 22% 18%, rgba(10, 132, 255, 0.07), transparent 64%),
+    #0D0E11; /* 固定底色，不读用户主题 */
   display: grid;
   place-items: center;
   cursor: pointer;
@@ -152,7 +152,7 @@
 .splash-vrule {
   width: 1px;
   height: clamp(28px, 5vw, 54px);
-  background: linear-gradient(to bottom, rgba(110, 139, 255, 0.55), rgba(110, 139, 255, 0));
+  background: linear-gradient(to bottom, rgba(10, 132, 255, 0.5), rgba(10, 132, 255, 0));
   opacity: 0;
 }
 

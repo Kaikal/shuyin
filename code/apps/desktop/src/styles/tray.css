@@ -27,10 +27,8 @@ html.tray-mode #root { display: inline-block; }
   border-radius: 16px;
   color: var(--sy-text-1);
   font: 400 12.5px/1.45 var(--sy-font-cn);
-  /* 和 body 一样：左上角一层极淡的强调色光斑，再压一层 158° 渐变 */
-  background:
-    radial-gradient(120% 92% at 6% -18%, var(--sy-accent-a17), transparent 62%),
-    linear-gradient(158deg, var(--sy-bg-elevated), var(--sy-bg-base));
+  /* 和 body 一样：**平的**底色，不加光斑（原来是一层 accent/17% 的径向渐变） */
+  background: var(--sy-bg-elevated);
   border: 1px solid var(--sy-text-1-a13);
   box-shadow:
     0 22px 52px -14px rgba(0, 0, 0, 0.72),
@@ -134,7 +132,8 @@ html.tray-mode #root { display: inline-block; }
   border-radius: 999px;
   background: var(--sy-accent);
   color: #fff;
-  box-shadow: 0 4px 14px var(--sy-accent-a42);
+  /* 中性投影，不带强调色光晕 */
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.34);
 }
 .tm-play:hover { background: var(--sy-accent-soft); color: #fff; }
 .tm-play:disabled { background: var(--sy-line); box-shadow: none; color: var(--sy-text-3); }

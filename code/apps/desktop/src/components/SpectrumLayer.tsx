@@ -238,14 +238,14 @@ export function CoverRing({ playing, pad = 100, className, variant = 'bars' }: {
 
     let raf = 0
     let last = 0
-    let accent = '#6E8BFF'
-    let soft = '#9DB2FF'
+    let accent = '#0A84FF'
+    let soft = '#5FA8FF'
     /** 画布尺寸缓存，见绘制循环里的注释 */
     let cw = 0
     let ch = 0
     const readInk = () => {
       const cs = getComputedStyle(document.documentElement)
-      accent = cs.getPropertyValue('--sy-accent').trim() || '#6E8BFF'
+      accent = cs.getPropertyValue('--sy-accent').trim() || '#0A84FF'
       soft = cs.getPropertyValue('--sy-accent-soft').trim() || accent
     }
     readInk()

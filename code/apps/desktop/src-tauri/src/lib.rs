@@ -11,7 +11,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.1.batch23";
+pub const BUILD_TAG: &str = "1.0.1.batch24";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -4202,9 +4202,9 @@ pub fn run() {
                      * 的底色设成 `UIColor.systemBackgroundColor()`（浅色模式下就是**白**），
                      * 同时 `setOpaque(false)`。页面一旦没铺满（安全区、启动瞬间、
                      * 键盘弹出），露出来的就是这块白 —— 用户看到的就是上下两条白边。
-                     * 给成应用底色（#0A0B0F）之后，没铺满的地方也是同一块黑。
+                     * 给成应用底色（#0D0E11）之后，没铺满的地方也是同一块黑。
                      */
-                    .background_color(tauri::window::Color(10, 11, 15, 255))
+                    .background_color(tauri::window::Color(13, 14, 17, 255))
                     .build()
                 {
                     Ok(w) => {

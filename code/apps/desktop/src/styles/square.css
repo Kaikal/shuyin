@@ -173,7 +173,8 @@
   padding: 12px 14px;
   border: 1px solid var(--sy-accent-a26);
   border-radius: var(--sy-radius-container);
-  background: linear-gradient(100deg, var(--sy-accent-a15) 0%, var(--sy-surface) 62%);
+  /* 平底 + 左边那条实色竖线（原来是一层 accent 渐变扫色，见 home.css 的说明） */
+  background: var(--sy-surface);
   /* 左边一条实色：只靠淡淡的底色区分不够一眼看出「这是入口」 */
   box-shadow: inset 3px 0 0 var(--sy-accent);
   color: inherit;
@@ -203,11 +204,14 @@
   background-size: cover;
   background-position: center;
 }
-/* 封面还没到 / 没封面：给一块强调色底纹，别留一个空灰方块 */
+/* 封面还没到 / 没封面：给一块**中性**的底纹，别留一个空灰方块
+   （原来是一团 accent/26% 的光斑——那种紫蓝光斑是生成式界面的招牌） */
 .sq-daily-ph {
   position: absolute;
   inset: 0;
-  background: radial-gradient(120% 90% at 30% 20%, var(--sy-accent-a26), transparent 62%);
+  background:
+    radial-gradient(120% 90% at 30% 20%, var(--sy-bg-base), transparent 70%),
+    linear-gradient(180deg, var(--sy-bg-elevated), var(--sy-bg-base));
 }
 .sq-daily-txt { display: flex; flex-direction: column; gap: 5px; flex: 1; min-width: 0; }
 .sq-daily-name {
@@ -293,7 +297,7 @@
   align-items: center;
   justify-content: center;
   background:
-    radial-gradient(120% 90% at 30% 20%, var(--sy-accent-a26), transparent 62%),
+    radial-gradient(120% 90% at 30% 20%, var(--sy-bg-base), transparent 70%),
     var(--sy-surface);
   color: var(--sy-text-3);
   font: 500 20px/1 var(--sy-font-cn);
@@ -366,7 +370,7 @@
   position: absolute;
   inset: 0;
   background:
-    radial-gradient(120% 90% at 30% 20%, var(--sy-accent-a26), transparent 60%),
+    radial-gradient(120% 90% at 30% 20%, var(--sy-bg-base), transparent 70%),
     var(--sy-bg-elevated);
 }
 

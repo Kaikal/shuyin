@@ -6,31 +6,31 @@
    ============================================================ */
 
 :root {
-  --sy-bg-base: #0A0B0F;
-  --sy-bg-elevated: #14161C;
-  --sy-text-1: #EAEBF1;
-  --sy-text-2: #9B9EAE;
-  --sy-text-3: #5F6272;
+  --sy-bg-base: #0D0E11;
+  --sy-bg-elevated: #17191D;
+  --sy-text-1: #ECEDF0;
+  --sy-text-2: #9A9DA5;
+  --sy-text-3: #63666E;
   --sy-text-4: #4C4F5C;
-  --sy-accent: #6E8BFF;
-  --sy-accent-soft: #8FA4FF;
-  --sy-glass-tint: rgba(15, 18, 23, 0.72);
-  --sy-glass-highlight: rgba(255, 255, 255, 0.10);
-  --sy-glass-border: rgba(255, 255, 255, 0.18);
+  --sy-accent: #0A84FF;
+  --sy-accent-soft: #5FA8FF;
+  --sy-glass-tint: rgba(22, 24, 28, 0.86);
+  --sy-glass-highlight: rgba(255, 255, 255, 0.06);
+  --sy-glass-border: rgba(255, 255, 255, 0.10);
   --sy-row-hover: rgba(255, 255, 255, 0.045);
-  --sy-zebra: rgba(255, 255, 255, 0.015);
-  --sy-line: rgba(255, 255, 255, 0.06);
+  --sy-zebra: rgba(255, 255, 255, 0.012);
+  --sy-line: rgba(255, 255, 255, 0.07);
   --sy-surface: rgba(255, 255, 255, 0.028);
   --sy-surface-border: rgba(255, 255, 255, 0.055);
-  --sy-radius-container: 20px;
-  --sy-radius-card: 16px;
+  --sy-radius-container: 16px;
+  --sy-radius-card: 12px;
   --sy-radius-pill: 999px;
-  --sy-radius-small: 10px;
+  --sy-radius-small: 8px;
   /* 自绘标题栏高度：侧栏 / 抽屉 / 页面容器都按它让位 */
   --tb-h: 38px;
   --pb-h: 72px;     /* 播放条高度：频谱贴边落点要用 */
-  --sy-glass-blur: 20px;
-  --sy-glass-saturate: 1.8;
+  --sy-glass-blur: 10px;
+  --sy-glass-saturate: 1.15;
   --sy-dur-fast: 120ms;
   --sy-dur-panel: 280ms;
   /*
@@ -85,8 +85,8 @@
    */
   --sy-chip-bg: rgba(20, 22, 28, 0.76);
   --sy-chip-bg-hover: rgba(28, 31, 38, 0.92);
-  --sy-shadow-card-hover: 0 16px 38px rgba(0, 0, 0, 0.55);
-  --sy-shadow-cover: 0 24px 60px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  --sy-shadow-card-hover: 0 12px 28px rgba(0, 0, 0, 0.42);
+  --sy-shadow-cover: 0 18px 44px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   --sy-font-cn: 'Noto Sans SC', 'HarmonyOS Sans SC', 'MiSans', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif;
   --sy-font-serif: 'Noto Serif SC', 'Source Han Serif SC', 'Songti SC', 'SimSun', serif;
   --sy-font-num: 'Inter', 'Segoe UI', ui-sans-serif, system-ui, sans-serif;
@@ -130,16 +130,16 @@ body {
   font-family: var(--sy-font-cn);
   color: var(--sy-text-1);
   /*
-   * 规范：静态极低透明度径向光斑（≤8%）+ 160° 渐变，不做漂移动效。
+   * **底色是平的，不加光斑。**
    *
-   * 光斑原来写的是 `var(--sy-accent-a10)`，
-   * 而真机 WebView 104 没有 color-mix：整条 background 判无效，光斑在安卓上
-   * 一直是缺失的（桌面 Chrome 有，所以两端不一致）。改成 ThemeProvider 算好的
-   * rgba 变量（纯值，哪一代 WebView 都认），视觉与桌面原先完全一致。
+   * 原来这里是「左上角一团强调色径向光斑 + 160° 线性渐变」——那是 2023 年
+   * AI 生成界面的标志性配色（紫蓝光斑 + 渐变底）。系统设计里没有这一套：
+   * 苹果的窗口背景是**纯色**（macOS 深色下就是一层灰黑），Ant Design 的
+   * 页面底也是纯色 + 分隔线；层次靠面与面的明度差，不靠发光。
+   *
+   * 这一条影响每一屏，但**不动任何布局**：背景只是底色，不参与排版。
    */
-  background:
-    radial-gradient(900px 700px at 8% -12%, var(--sy-accent-a10), transparent 62%),
-    linear-gradient(160deg, var(--sy-bg-base), var(--sy-bg-elevated));
+  background: var(--sy-bg-base);
   background-attachment: fixed;
   -webkit-font-smoothing: antialiased;
   overflow: hidden;
@@ -329,7 +329,15 @@ html[data-dark='false'] .glass .on-glass { text-shadow: none; }
   display: grid;
   place-items: center;
   cursor: pointer;
-  box-shadow: 0 8px 22px var(--sy-accent-a40);
+  /*
+   * **不做彩色光晕。**
+   *
+   * 原来这按钮底下压着一团强调色投影（`0 8px 22px accent-a40`），远看像
+   * 灯泡在发光——生成式设计里最典型的味道。系统设计（苹果 / Ant）里主按钮
+   * 就是一块实色，靠形状和位置表达可点性，不靠发光。
+   * 这里留一层**中性**投影，只用来把按钮从卡片上托起来。
+   */
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
   transition: background var(--sy-dur-fast) var(--sy-ease-soft), transform var(--sy-dur-fast) var(--sy-ease-soft);
 }
 .play-primary:hover { background: var(--sy-accent-soft); }

@@ -73,7 +73,7 @@ function accentRgb(): [number, number, number] {
   }
   const rgb = /rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)/i.exec(raw)
   if (rgb) return [Number(rgb[1]), Number(rgb[2]), Number(rgb[3])]
-  return [110, 139, 255]
+  return [10, 132, 255]
 }
 
 export function DiscSpectrum({ playing, active = true, variant = 'bars' }: {

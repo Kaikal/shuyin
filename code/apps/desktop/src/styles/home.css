@@ -87,10 +87,14 @@
   padding: 12px 14px;
   border-radius: var(--sy-radius-container);
   border: 1px solid var(--sy-surface-border);
-  background:
-    linear-gradient(100deg,
-      var(--sy-accent-a16) 0%,
-      var(--sy-surface) 62%);
+  /*
+   * **底色是平的。**
+   *
+   * 原来这是一条 accent/16% → surface 的斜向渐变扫色——「彩色渐变卡片」是
+   * 生成式设计最典型的特征。苹果与 Ant 的卡片都是一块平底 + 一根发丝描边，
+   * 层次靠明度差，不靠渐变。强调色留给图标、按钮和状态，不整片刷在卡上。
+   */
+  background: var(--sy-surface);
   color: inherit;
   font: inherit;
   text-align: left;
@@ -265,7 +269,8 @@
  * 整条声明会作废，卡片会退回透明（`.home-band` 自己那条也是这样）。
  */
 .home-reco {
-  background: linear-gradient(100deg, var(--sy-accent-a15) 0%, var(--sy-surface) 62%);
+  /* 同样改成平底：两张横带靠左边那条强调色竖线区分（见下面的 inset） */
+  background: var(--sy-surface);
   border-color: var(--sy-accent-a26);
   /* 左边一条强调色：两张横带结构一样，只靠底色区分不够一眼看出来 */
   box-shadow: inset 3px 0 0 var(--sy-accent);
@@ -1086,7 +1091,8 @@ html[data-shell='phone'] .home-head .home-acct.on {
   color: #fff;
   border-color: transparent;
   background: var(--sy-accent);
-  box-shadow: 0 2px 10px var(--sy-accent-a42);
+  /* 中性投影（原来是一圈强调色光晕） */
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.32);
 }
 html[data-shell='phone'] .home-head .home-acct.on svg { color: #fff; }
 html[data-shell='phone'] .home-head .home-acct.on:active { background: var(--sy-accent); }
@@ -1522,7 +1528,7 @@ html[data-dark='false'] .home-grid.is-list .home-card:hover {
      用 15% 透明底 + accent 描字在深色上是个暗暗的蓝点，一眼看不出是能按的 */
   background: var(--sy-accent);
   color: #fff;
-  box-shadow: 0 4px 12px var(--sy-accent-a32);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.32);
   cursor: pointer;
   transition: filter var(--sy-dur-fast), transform var(--sy-dur-fast);
 }

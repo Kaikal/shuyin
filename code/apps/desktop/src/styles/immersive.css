@@ -89,12 +89,14 @@
   opacity: 1;
 }
 .imm-bg[data-glass-degraded='true'] { filter: brightness(calc(var(--imm-bright, 0.8) * 0.8)); }
-/* 无封面：用强调色光斑 + 渐变底兜住氛围，避免整屏发灰 */
+/* 无封面：用**中性**的渐变底兜住氛围，不再用两团强调色光斑。
+   原来这里是 accent/46% + accent/22% 两团径向渐变——那正是「AI 生成界面」的
+   标志性紫蓝光斑。苹果播放器没有封面时也是一块纯色底 + 暗角，
+   靠 scrim 压暗，而不是靠发光。 */
 .imm[data-cover='false'] .imm-bg {
   background-image:
-    radial-gradient(780px 640px at 20% 16%, var(--sy-accent-a46), transparent 62%),
-    radial-gradient(640px 560px at 90% 86%, var(--sy-accent-a22), transparent 68%),
-    linear-gradient(160deg, var(--sy-bg-base), var(--sy-bg-elevated));
+    radial-gradient(900px 700px at 50% 32%, var(--sy-bg-elevated), transparent 72%),
+    linear-gradient(180deg, var(--sy-bg-elevated), var(--sy-bg-base));
   filter: none;
   opacity: 1;
 }
@@ -113,8 +115,8 @@
   position: absolute;
   inset: 0;
   background:
-    radial-gradient(720px 600px at 18% 14%, var(--sy-accent-a22), transparent 64%),
-    radial-gradient(560px 520px at 94% 92%, var(--sy-accent-a12), transparent 70%);
+    radial-gradient(720px 600px at 18% 14%, var(--sy-accent-a10), transparent 64%),
+    radial-gradient(560px 520px at 94% 92%, var(--sy-accent-a06), transparent 70%);
   pointer-events: none;
 }
 
@@ -130,11 +132,11 @@
   transform: translate(-50%, -50%) rotate(-6deg);
   background: radial-gradient(
     60% 50% at 50% 50%,
-    var(--sy-accent-a13),
+    var(--sy-accent-a07),
     transparent 72%
   );
   pointer-events: none;
-  opacity: 0.62;
+  opacity: 0.42;
 }
 
 /* 主题色统一一层：专辑图的颜色可能和主题完全无关（红封面 + 蓝主题），
@@ -144,9 +146,9 @@
   inset: 0;
   background: linear-gradient(
     205deg,
-    var(--sy-accent-a24) 0%,
+    var(--sy-accent-a14) 0%,
     transparent 46%,
-    var(--sy-accent-a14) 100%
+    var(--sy-accent-a08) 100%
   );
   mix-blend-mode: soft-light;
   pointer-events: none;
@@ -988,7 +990,8 @@ html:not([data-reduced-motion='true']) .imm[data-open='true'] .imm-cover[data-pl
 .imm-step { width: 34px; height: 34px; }
 .imm-play {
   width: 54px; height: 54px;
-  box-shadow: 0 14px 34px var(--sy-accent-a46);
+  /* 中性投影：原来是一团 46% 的强调色光晕（生成式界面的招牌） */
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36);
 }
 .imm-vol { display: inline-flex; align-items: center; gap: 8px; margin-left: 2px; flex: 0 0 auto; min-width: 0; }
 /*
@@ -1231,9 +1234,9 @@ html:not([data-reduced-motion='true']) .imm[data-open='true'] .imm-cover[data-pl
 }
 .imm[data-solo='true'] .imm-flare {
   background:
-    radial-gradient(760px 520px at 50% 46%, var(--sy-accent-a16), transparent 66%),
-    radial-gradient(560px 460px at 8% 86%, var(--sy-accent-a14), transparent 70%),
-    radial-gradient(480px 400px at 94% 12%, var(--sy-accent-a12), transparent 70%);
+    radial-gradient(760px 520px at 50% 46%, var(--sy-accent-a08), transparent 66%),
+    radial-gradient(560px 460px at 8% 86%, var(--sy-accent-a07), transparent 70%),
+    radial-gradient(480px 400px at 94% 12%, var(--sy-accent-a06), transparent 70%);
 }
 /* 歌词背后再垫一层柔光，字不会直接坐在糊掉的花纹上 */
 .imm[data-solo='true'] .imm-beam { opacity: 1; height: 54%; }
@@ -1532,7 +1535,7 @@ html[data-reduced-motion='true'] .folia-line { animation: none !important; }
 .folia-blob {
   position: absolute;
   border-radius: 50%;
-  opacity: 0.5;
+  opacity: 0.34;
   transition: top 1.2s linear;
 }
 .folia-blob.a {
@@ -1540,7 +1543,7 @@ html[data-reduced-motion='true'] .folia-line { animation: none !important; }
   height: 34vmax;
   left: -8vmax;
   top: calc(-10vmax + var(--fl-prog, 0) * 16vmax);
-  background: radial-gradient(circle, var(--sy-accent-a40), transparent 68%);
+  background: radial-gradient(circle, var(--sy-accent-a18), transparent 68%);
   animation: fl-drift-a 24s ease-in-out infinite alternate;
 }
 .folia-blob.b {
@@ -1548,7 +1551,7 @@ html[data-reduced-motion='true'] .folia-line { animation: none !important; }
   height: 30vmax;
   right: -10vmax;
   bottom: calc(-8vmax - var(--fl-prog, 0) * 12vmax);
-  background: radial-gradient(circle, var(--sy-accent-a26), transparent 70%);
+  background: radial-gradient(circle, var(--sy-accent-a12), transparent 70%);
   animation: fl-drift-b 31s ease-in-out infinite alternate;
 }
 @keyframes fl-drift-a {
@@ -1567,7 +1570,7 @@ html[data-reduced-motion='true'] .folia-line { animation: none !important; }
   width: min(74%, 820px);
   height: 200px;
   transform: translate(-50%, -50%);
-  background: radial-gradient(58% 58% at 50% 50%, var(--sy-accent-a15), transparent 72%);
+  background: radial-gradient(58% 58% at 50% 50%, var(--sy-accent-a08), transparent 72%);
   pointer-events: none;
 }
 
@@ -1717,7 +1720,7 @@ html.lyrics-mode #root { height: 100%; }
  */
 .dl[data-present='true'] {
   background:
-    radial-gradient(120% 130% at 6% -30%, var(--sy-accent-a26), transparent 58%),
+    radial-gradient(120% 130% at 6% -30%, var(--sy-accent-a12), transparent 58%),
     linear-gradient(180deg, rgba(255, 255, 255, 0.085), rgba(255, 255, 255, 0) 44%),
     rgba(9, 11, 16, var(--dl-bg, 0.8));
   border-color: rgba(255, 255, 255, 0.22);
@@ -1972,7 +1975,8 @@ html.lyrics-mode #root { height: 100%; }
   height: 8px;
   border-radius: 50%;
   background: var(--sy-accent-soft);
-  box-shadow: 0 0 10px var(--sy-accent-a55);
+  /* 光晕收到很轻的一档：这只是 8px 的小点，不是「发光的按钮」 */
+  box-shadow: 0 0 6px var(--sy-accent-a30);
   /* 只做「点亮」的过渡，不做循环脉冲——桌面歌词是常驻置顶窗口，闪烁会干扰看别的东西 */
   animation: dl-dot-in 220ms var(--sy-ease-soft) both;
 }

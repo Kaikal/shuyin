@@ -17,20 +17,20 @@
 html[data-shell='phone'],
 html[data-shell='tablet'],
 html[data-shell='car'] {
-  --hd-bg-base: #0a0b0f;
-  --hd-bg-elevated: #14161c;
-  --hd-bg-rail: #080a0d;
+  --hd-bg-base: #0d0e11;
+  --hd-bg-elevated: #17191d;
+  --hd-bg-rail: #0a0b0e;
   /* 导轨毛玻璃的 90% 档：写成 rgba 而不是 color-mix，WebView 104 不认后者，
      整条 background 会被判无效（导轨直接没有底色，页面内容透上来） */
-  --hd-bg-rail-a90: rgba(8, 10, 13, 0.9);
-  --hd-bg-sheet: #171a21;
+  --hd-bg-rail-a90: rgba(10, 11, 14, 0.92);
+  --hd-bg-sheet: #1b1e24;
 
-  --hd-surface-1: rgba(255, 255, 255, 0.04);
-  --hd-surface-2: rgba(255, 255, 255, 0.06);
-  --hd-surface-3: rgba(255, 255, 255, 0.10);
+  --hd-surface-1: rgba(255, 255, 255, 0.035);
+  --hd-surface-2: rgba(255, 255, 255, 0.05);
+  --hd-surface-3: rgba(255, 255, 255, 0.08);
 
   --hd-line-subtle: rgba(255, 255, 255, 0.07);
-  --hd-line-strong: rgba(255, 255, 255, 0.14);
+  --hd-line-strong: rgba(255, 255, 255, 0.12);
 
   --hd-text-1: #f1f2f6;
   --hd-text-2: #8b90a0;
@@ -38,31 +38,33 @@ html[data-shell='car'] {
   --hd-text-4: #4e535e;
   --hd-text-dim: #6a6f7d;
 
-  --hd-accent: #6e8bff;
-  --hd-accent-text: #8fa4ff;
-  --hd-accent-weak: rgba(110, 139, 255, 0.16);
-  --hd-glow: rgba(110, 139, 255, 0.45);
+  --hd-accent: #0a84ff;
+  --hd-accent-text: #5fa8ff;
+  --hd-accent-weak: rgba(10, 132, 255, 0.16);
+  /* 光晕只留很淡的一层：主按钮、进度条这类地方要的是「一点点颜色倾向」，
+     不是「会发光的按钮」（生成式设计最爱加的那种彩色投影） */
+  --hd-glow: rgba(10, 132, 255, 0.26);
   --hd-danger: #e0645c;
 
-  --hd-r-xs: 8px;
-  --hd-r-sm: 10px;
-  --hd-r-md: 12px;
-  --hd-r-lg: 16px;
-  --hd-r-xl: 20px;
-  --hd-r-2xl: 24px;
-  --hd-r-sheet: 26px;
+  --hd-r-xs: 6px;
+  --hd-r-sm: 8px;
+  --hd-r-md: 10px;
+  --hd-r-lg: 12px;
+  --hd-r-xl: 16px;
+  --hd-r-2xl: 20px;
+  --hd-r-sheet: 22px;
 
   --hd-pad: 20px;
   --hd-touch: 44px;
   /* 悬浮件的投影：深色底上要压得重，浅色底上 42% 黑会糊成一团脏影 */
-  --hd-shadow: 0 10px 30px rgba(0, 0, 0, 0.42);
-  --hd-shadow-sheet: 0 14px 44px rgba(0, 0, 0, 0.6);
+  --hd-shadow: 0 8px 24px rgba(0, 0, 0, 0.34);
+  --hd-shadow-sheet: 0 12px 36px rgba(0, 0, 0, 0.5);
   /*
    * 悬浮菜单玻璃底的不透明度（曲目菜单 / 长按选项那类贴屏浮层）。
    * 只写颜色、透明度单独给：底色要跟着主题走，透明度是设计判断。
-   * 0.55 ≈ 后面的歌名能看出轮廓、但不抢戏；再透字就压不住了。
+   * 0.72 ≈ 浮层基本是实的，只留一点通透；再透字就压不住了。
    */
-  --hd-glass-alpha: 0.55;
+  --hd-glass-alpha: 0.72;
 }
 
 /*
@@ -252,7 +254,8 @@ html[data-shell='phone'] .sb-item.active::before {
   width: auto;
   height: auto;
   transform: none;
-  border-radius: 15px;
+  /* 胶囊的圆角跟整套圆角令牌（--hd-r-lg = 12px）走，别单独一个大圆角 */
+  border-radius: var(--hd-r-lg);
   background: var(--hd-accent-weak);
   pointer-events: none;
 }
@@ -1268,14 +1271,16 @@ html[data-shell='phone'] .imm-play {
   border-radius: 999px;
   flex: none;
   /*
-   * 投影比设计稿（0 8 24 accent/45%）收一档。
+   * 投影**不带颜色**。
    *
-   * 设计稿是照冷蓝 accent 画的：蓝光晕在近黑底上是「一圈淡光」，好看。
-   * 换成暖金主题（月黄昏 #C9A96E）之后，45% 的金光是**一圈发黄的雾**，
-   * 58px 的按钮看着像一盏灯——用户的原话「很亮，很不协调」。
-   * 收到 28%、16px，按钮仍浮在控制行上，但不再发光。
+   * 原来这按钮底下压着强调色光晕（设计稿是 45% 的蓝光晕）。问题有两个：
+   * 一是暖金主题下变成「一圈发黄的雾」，58px 的按钮看着像一盏灯（用户原话
+   * 「很亮，很不协调」）；二是这种彩色投影本身就是生成式设计的招牌——苹果与
+   * Ant 的主按钮都是实色 + 中性投影，不发光。
+   *
+   * 这里换成一层中性投影：按钮仍然浮在控制行上，但只靠形状和明度分层。
    */
-  box-shadow: 0 6px 16px var(--hd-glow);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.34);
 }
 html[data-shell='phone'] .imm-play svg { width: 24px; height: 24px; }
 
@@ -1569,7 +1574,8 @@ html[data-shell='phone'] .home-band-play {
   justify-content: center;
   border-radius: 50%;
   font-size: 12.5px;
-  box-shadow: 0 4px 12px var(--sy-accent-a32);
+  /* 中性投影，不带强调色光晕（见 .imm-play 那段的说明） */
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.34);
 }
 html[data-shell='phone'] .home-band-play-t { display: none; }
 /* 字收掉了，图标得顶上来：13 放在 36 的圆里缩成一粒 */
@@ -2946,7 +2952,8 @@ html[data-shell='car'] .imm-queue-btn svg { width: 26px; height: 26px; }
 html[data-shell='car'] .imm-play {
   width: 96px;
   height: 96px;
-  box-shadow: 0 10px 30px var(--hd-glow);
+  /* 同样换成中性投影（见 .imm-play 那段的说明） */
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.38);
 }
 html[data-shell='car'] .imm-play svg { width: 38px; height: 38px; }
 /* 车机没有应用内音量（方向盘 / 车机本身负责） */
