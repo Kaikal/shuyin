@@ -128,6 +128,67 @@ fn cell() -> &'static Mutex<Option<Ctl>> {
     CTL.get_or_init(|| Mutex::new(None))
 }
 
+/// 主窗口收起（最小化 / 托盘隐藏）时，WebView 会被降频甚至冻住定时器——
+/// 和 iOS 进后台是同一个形状，只是程度轻些。
+///
+/// 判据用「窗口现在是什么样」而不是记一个状态量：少一份要维护的真相，
+/// 也不会因为某条 hide 路径忘了写而漏判。
+#[cfg(desktop)]
+fn ui_asleep(app: &AppHandle) -> bool {
+    use tauri::Manager;
+    match app.get_webview_window("main") {
+        Some(w) => !w.is_visible().unwrap_or(true) || w.is_minimized().unwrap_or(false),
+        None => false,
+    }
+}
+
+#[cfg(not(desktop))]
+fn ui_asleep(_app: &AppHandle) -> bool {
+    false
+}
+
+/// 媒体键的「下一曲 / 上一曲」：**前端靠不住时由原生自己接**。
+///
+/// 返回 true = 已经交给原生处理，调用方不要再发给前端。
+///
+/// 2026-12-05 的日志是这条判断的由来：锁屏按下一曲 → 前端开始取链 →
+/// 900ms 的「按住上一首」定时器把歌掐了（iOS 后台走静音保活，等于静音）→
+/// 取链失败 → 前端排了「3 秒后自动切下一首」的定时器，而 WKWebView 在后台
+/// **把 setTimeout 冻住**，那个定时器再也没跑过。用户看到的是「点了下一曲，
+/// 没有下一曲，歌还停了」，卡片钉在 68.8 秒直到打开 App 才动。
+///
+/// 注意这不是「命令没送到」——IPC 回调照跑（`loadfail` 那条是打出来了的），
+/// 冻住的只有定时器，所以这是「接力棒掉了」。原生这边的 relay 通道本来就是
+/// 为「后台没人接手」写的：直链表有货直接播、没货内嵌 QuickJS 现场取链、
+/// 失败同方向跳过最多三首、全废还有六轮 15 秒的自愈重试。曲终接歌走同一条，
+/// 用户已经连着听过 16 首了。
+///
+/// 原生也接不上（原料链里连下一项都没有）才退回交给前端，死马当活马医。
+fn next_prev_native(app: &AppHandle, id: &str) -> bool {
+    if !matches!(id, "next" | "prev") {
+        return false;
+    }
+    use tauri::Manager;
+    let Some(p) = app.try_state::<crate::player::Player>() else {
+        return false;
+    };
+    let bg = p.in_background();
+    let asleep = ui_asleep(app);
+    if !bg && !asleep {
+        return false;
+    }
+    let ok = if id == "next" {
+        p.native_next()
+    } else {
+        p.native_prev()
+    };
+    crate::append_log(
+        app,
+        &format!("media: {id} -> native (bg={bg} asleep={asleep}) ok={ok}"),
+    );
+    ok
+}
+
 /// 把系统媒体键翻成前端的动作 id。
 ///
 /// Play / Pause 都落到 `playpause`：系统会根据我们上报的播放状态只显示其中一个，
@@ -209,6 +270,10 @@ fn init_win(app: &AppHandle, hwnd: HWND) -> Result<(), String> {
         if let Some(args) = args.as_ref() {
             if let Ok(btn) = args.Button() {
                 if let Some(id) = action_of(btn) {
+                    /* 窗口收起 / 最小化时前端接不住（见 `next_prev_native`） */
+                    if next_prev_native(&app2, id) {
+                        return Ok(());
+                    }
                     // `source: smtc` 让前端能把「系统媒体键」和「自定义组合键」分开处理
                     // （比如用户在设置里关掉了媒体键，只该忽略前者）
                     let _ = app2.emit(
@@ -1338,6 +1403,10 @@ mod apple {
                 );
             }
             "next" | "prev" => {
+                /* 后台 / 窗口收起：前端接不住时原生自己接（见 `next_prev_native`） */
+                if next_prev_native(app, cmd) {
+                    return;
+                }
                 let _ = app.emit(
                     "hotkey://action",
                     serde_json::json!({ "id": cmd, "source": "smtc" }),

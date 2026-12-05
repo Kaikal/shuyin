@@ -2618,6 +2618,35 @@ impl Player {
         let _ = self.tx.send(Cmd::Pause { hold: false });
     }
 
+    /// App 是不是在后台（iOS 由 `UIApplication` 通知维护，其它平台恒 false）。
+    ///
+    /// 用来判断「这时候还能不能指望前端」。WKWebView 在后台会把 `setTimeout`
+    /// 冻住——IPC 回调还能跑，定时器不跑。凡是「等一会儿再接力」的逻辑放到前端，
+    /// 在后台就等于没人接力。
+    pub fn in_background(&self) -> bool {
+        self.shared.app_bg.load(Ordering::SeqCst)
+    }
+
+    /// 原生自己接下一首（锁屏 / 控制中心 / 耳机线控按的「下一曲」）。
+    ///
+    /// 走的是曲终接歌那条 `relay` 通道：直链表里有货就直接播（本地文件连取链
+    /// 都省了），没货就内嵌 QuickJS 现场取链，取链失败同方向跳过最多三首，
+    /// 全废还有六轮 15 秒的自愈重试。返回 false = 手上连「下一项」都没有
+    /// （原料链没递过来），调用方该回头找前端。
+    ///
+    /// **为什么不让前端做**：2026-12-05 的日志里，锁屏按下一曲 → 前端开始取链
+    /// → 900ms 的「按住上一首」定时器把歌掐了 → 取链失败 → 「3 秒后跳下一首」
+    /// 那个定时器**在后台永远不触发**（WKWebView 后台冻 setTimeout）。结果就是
+    /// 「点了下一曲，没有下一曲，歌还停了」——卡在 68.8 秒一动不动。
+    pub fn native_next(&self) -> bool {
+        relay_next(&self.shared, &self.tx)
+    }
+
+    /// 原生自己接上一首。同 [`Player::native_next`]，方向反过来。
+    pub fn native_prev(&self) -> bool {
+        relay_prev(&self.shared, &self.tx)
+    }
+
     /// iOS：App 进/出后台（由 `UIApplication` 的通知观察调用）。
     ///
     /// 只写一个原子量，音频线程在处理暂停和每 200ms 的 tick 里读它：
@@ -2944,6 +2973,36 @@ fn next_chain_item(
     }
 }
 
+/// 队列顺序里的「上一首」（锁屏 / 控制中心按 ⏮ 用）。
+///
+/// 与 [`next_chain_item`] 完全对称：走到窗口开头时，循环队列回到末项；
+/// 当前下标不在表里（队列刚换）时，取第一项——和 `next` 保持一致，
+/// 别让同一种状态在前后两个方向上有两种解释。
+fn prev_chain_item(
+    chain: &crate::srchost::ChainPayload,
+    cur: usize,
+) -> Option<crate::srchost::ChainItem> {
+    match chain.items.iter().position(|i| i.index == cur) {
+        Some(0) => {
+            if chain.looping {
+                chain.items.last().cloned()
+            } else {
+                None
+            }
+        }
+        Some(p) => chain.items.get(p - 1).cloned(),
+        None => chain.items.first().cloned(),
+    }
+}
+
+/// 沿队列走的方向。`relay` 那一套取链 / 探活 / 跳过 / 重试的逻辑两个方向共用，
+/// 只有「从哪儿拿下一项」这一步不同。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dir {
+    Next,
+    Prev,
+}
+
 /// 系统媒体卡片（锁屏 / 控制中心）换到这一首。
 ///
 /// `card_for` 是**原生自己接歌**的唯一收口（直链表接上的、现场取链接上的都走这里），
@@ -3008,7 +3067,12 @@ const RELAY_RETRY_SECS: u64 = 15;
 /// 返回 true = 已经安排上了（同步放本地文件，或起了取链线程），调用方不要再置
 /// `ended`；返回 false = 接不上（没有原料 / 没有宿主），退回老路等前端醒来。
 fn relay_next(sh: &Arc<Shared>, tx: &Sender<Cmd>) -> bool {
-    relay_from(sh, tx, 0)
+    relay_dir(sh, tx, 0, Dir::Next)
+}
+
+/// 锁屏 / 控制中心按「上一曲」：同一条 relay 通道，方向反过来。
+fn relay_prev(sh: &Arc<Shared>, tx: &Sender<Cmd>) -> bool {
+    relay_dir(sh, tx, 0, Dir::Prev)
 }
 
 /// `skip` = 跳过窗口里的前几首（取链失败后接着往后试，见下方失败分支）。
@@ -3017,15 +3081,23 @@ fn relay_next(sh: &Arc<Shared>, tx: &Sender<Cmd>) -> bool {
 /// 静音，再也不往下走了」——后台连着放几小时，撞上一首坏的概率并不低。
 /// 宁可跳过那一首，也不能让整条链断掉。
 fn relay_from(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize) -> bool {
+    relay_dir(sh, tx, skip, Dir::Next)
+}
+
+fn relay_dir(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize, dir: Dir) -> bool {
     let cur = sh.index.load(Ordering::SeqCst);
     if cur == usize::MAX {
         return false;
     }
+    let step = |chain: &crate::srchost::ChainPayload, from: usize| match dir {
+        Dir::Next => next_chain_item(chain, from),
+        Dir::Prev => prev_chain_item(chain, from),
+    };
     let (scripts, cookies, item) = {
         let Ok(chain) = sh.chain.lock() else { return false };
-        let mut it = next_chain_item(&chain, cur);
+        let mut it = step(&chain, cur);
         for _ in 0..skip {
-            it = it.and_then(|i| next_chain_item(&chain, i.index));
+            it = it.and_then(|i| step(&chain, i.index));
         }
         let Some(item) = it else {
             /*
@@ -3142,7 +3214,7 @@ fn relay_from(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize) -> bool {
                                 "relay 试听片段跳过 idx={} \"{}\" ({:.0}s/{:.0}s)",
                                 item.index, item.title, p.duration, item.duration
                             ));
-                            relay_fail(sh2, tx2, gen, skip);
+                            relay_fail(sh2, tx2, gen, skip, dir);
                             return;
                         }
                         sh2.relayed.store(item.index as i64, Ordering::SeqCst);
@@ -3170,17 +3242,17 @@ fn relay_from(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize) -> bool {
                             "relay 探活太短 idx={} {} got={}B",
                             item.index, item.title, p.got
                         ));
-                        relay_fail(sh2, tx2, gen, skip);
+                        relay_fail(sh2, tx2, gen, skip, dir);
                     }
                     Err(e) => {
                         log_line(&format!("relay 探活失败 idx={} {e}", item.index));
-                        relay_fail(sh2, tx2, gen, skip);
+                        relay_fail(sh2, tx2, gen, skip, dir);
                     }
                 }
             }
             Err(e) => {
                 log_line(&format!("relay 失败 idx={} {e}", item.index));
-                relay_fail(sh2, tx2, gen, skip);
+                relay_fail(sh2, tx2, gen, skip, dir);
             }
         }
     });
@@ -3191,16 +3263,19 @@ fn relay_from(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize) -> bool {
 ///
 /// 抽出来是因为「取链失败」和「取到了但探活不过」走的是同一条退路，
 /// 早先只有前者会往后跳，后者会拿着一条废链硬播。
-fn relay_fail(sh: Arc<Shared>, tx: Sender<Cmd>, gen: u64, skip: usize) {
+fn relay_fail(sh: Arc<Shared>, tx: Sender<Cmd>, gen: u64, skip: usize, dir: Dir) {
     if sh.load_gen.load(Ordering::SeqCst) != gen {
         return;
     }
     /*
-     * 这一首废了不代表该停。往后跳一首再试（最多三首），
+     * 这一首废了不代表该停。往同一方向再跳一首试（最多三首），
      * 全部失败才认命置 `ended` 等前端处理。
-     * `relay_from` 里会自己换卡片、自己校验 load_gen。
+     * `relay_dir` 里会自己换卡片、自己校验 load_gen。
+     *
+     * 方向要跟着传：按「上一曲」时撞上一首没资源的，该继续往前找，
+     * 不能反手往后面跳——用户点的是 ⏮。
      */
-    if skip < RELAY_SKIP_MAX && relay_from(&sh, &tx, skip + 1) {
+    if skip < RELAY_SKIP_MAX && relay_dir(&sh, &tx, skip + 1, dir) {
         return;
     }
     sh.ended.store(true, Ordering::SeqCst);
@@ -3698,10 +3773,43 @@ mod tests {
         assert_eq!(next_chain_item(&chain, 99).map(|i| i.index), Some(5));
     }
 
+    /// 锁屏「上一曲」：走队列顺序里的前一项，和 `next` 完全对称。
+    ///
+    /// 2026-12-05 用户报「锁屏按下一曲没反应、歌还停了」，修的时候把方向
+    /// 抽成了参数——奇数项的后一项是偶数项、偶数项的前一项是奇数项，
+    /// 这两条得同时成立，否则会有一侧偷偷跳过一首。
+    #[test]
+    fn prev_chain_item_follows_order() {
+        let chain = ChainPayload {
+            scripts: vec![],
+            cookies: Default::default(),
+            items: vec![item(5), item(6), item(7)],
+            looping: false,
+        };
+        assert_eq!(prev_chain_item(&chain, 6).map(|i| i.index), Some(5));
+        assert_eq!(prev_chain_item(&chain, 7).map(|i| i.index), Some(6));
+        // 不循环：队头没有上一首，交给前端
+        assert_eq!(prev_chain_item(&chain, 5).map(|i| i.index), None);
+        // 当前下标不在表里（队列刚换）→ 和 `next` 一致，拿第一项
+        assert_eq!(prev_chain_item(&chain, 99).map(|i| i.index), Some(5));
+    }
+
+    /// 循环队列里「上一曲」从队头回到队尾。
+    #[test]
+    fn prev_chain_item_wraps_when_looping() {
+        let chain = ChainPayload {
+            scripts: vec![],
+            cookies: Default::default(),
+            items: vec![item(5), item(6), item(7)],
+            looping: true,
+        };
+        assert_eq!(prev_chain_item(&chain, 5).map(|i| i.index), Some(7));
+        assert_eq!(prev_chain_item(&chain, 6).map(|i| i.index), Some(5));
+    }
+
     /// 首尾相接：走到窗口末尾回到第一项。**这是「后台永远不停」的关键**。
     #[test]
-    fn next_chain_item_wraps_when_looping() {
-        let chain = ChainPayload {
+    fn next_chain_item_wraps_when_looping() {        let chain = ChainPayload {
             scripts: vec![],
             cookies: Default::default(),
             items: vec![item(5), item(6), item(7)],
