@@ -595,17 +595,53 @@ export function App() {
    * 媒体键、组合键都由 Rust 侧注册（窗口在后台也响应），这里只负责把动作接到播放器上。
    * 用 pRef 取最新播放器上下文，避免快捷键跟着每次快照重建。
    */
+
+  /**
+   * 锁屏收藏要动的**那首**。
+   *
+   * 以原生此刻在放的下标为准——锁屏卡上摆的就是它；界面上的 `current` 在后台
+   * 早就是旧账（原生接歌 / 锁屏点下一曲之后界面没跟上），照它收藏会收藏错歌。
+   * 原生问不到（安卓桥不在、浏览器预览）就退回界面那首。
+   */
+  const favTarget = useCallback(async (): Promise<LocalTrack | null> => {
+    const p = pRef.current
+    try {
+      const live = await bridge.playerState()
+      const i = typeof live.index === 'number' ? live.index : -1
+      const q = p.queueState.queue
+      /* 原生报的下标必须在当前队列范围内，否则是旧队列的账 */
+      if (i >= 0 && i < q.length) return q[i]
+    } catch {
+      /* 原生问不到：退回界面那首 */
+    }
+    return p.current
+  }, [])
+
   useGlobalHotkeys({
     playpause: () => pRef.current.togglePlay(),
     play: () => pRef.current.play(),
     next: () => pRef.current.next(),
     prev: () => pRef.current.prev(),
     fav: () => {
-      const t = pRef.current.current
-      if (!t) return
-      void toggleFav(favRecOf(t)).then(on => {
+      /*
+       * 锁屏那颗 ♥：要收藏的是**卡上那首**，不是界面此刻那首。
+       *
+       * 后台时前端的 JS 被系统冻住，界面那首早就是旧账了：原生自己接歌、或者
+       * 用户在锁屏上点「下一首」之后，原生已经换到别的歌，界面还停在老位置。
+       * 照界面那首收藏 = 收藏错歌（用户 2026-12-05 实报：锁屏点收藏，收藏没进去，
+       * 卡片还跳去了另一首）。
+       *
+       * 原生手里有「此刻在放第几首」（`player_state` 的 index），那才是锁屏卡上
+       * 摆着的那首——问一次原生，按它给的下标去队列里取。
+       */
+      void (async () => {
+        const t = await favTarget()
+        if (!t) return
+        const on = await toggleFav(favRecOf(t))
+        /* 留痕：锁屏那颗 ♥ 按下去之后到底收藏了哪首，日志里一眼能看出来 */
+        void bridge.trace(`fav "${t.title ?? ''}" -> ${on ? '收藏' : '取消收藏'}`)
         toast(on ? '已收藏' : '已取消收藏', { ok: on })
-      })
+      })()
     },
     setVolume: v => pRef.current.setVolume(v),
     getVolume: () => pRef.current.snapshot.volume,

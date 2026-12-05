@@ -3393,6 +3393,21 @@ fn relay_dir(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize, dir: Dir) -> bool 
          * 2026-12-05 报的「锁屏点下一首，进度条不归零」就是这个。
          */
         crate::smtc::mark_pending(cur);
+        /*
+         * **auto / relayed 互斥。**
+         *
+         * `auto` 是「曲终自动接了下一首」的下标，`relayed` 是「用户点了下一首、
+         * 原生自己接上」的下标。两者都留在帧里，前端醒来时会取 `max(auto, relayed,
+         * index)` 当成「原生此刻在第几首」。
+         *
+         * 以前 relay 只写 `relayed`、不清 `auto`：曲终自动接到 30、用户又在锁屏上
+         * 点下一首接到 31/0 之后，帧里还挂着那个**过期的 auto=30**，前端一醒来
+         * 就把队列对齐到 30 —— 界面与卡上那首当场分家，卡片还会跳到另一首
+         * （2026-12-05 实报：锁屏点收藏，收藏没进去，卡却换歌了）。
+         *
+         * relay 接手时上一轮的 `auto` 就该作废：现在这一轮是 relay，不是自动接歌。
+         */
+        sh.auto.store(-1, Ordering::SeqCst);
         sh.relayed.store(item.index as i64, Ordering::SeqCst);
         card_for(&item);
         log_line(&format!("relay(local) -> idx={} \"{}\"", item.index, item.title));
@@ -3485,6 +3500,7 @@ fn relay_dir(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize, dir: Dir) -> bool 
                             relay_fail(sh2, tx2, gen, skip, dir);
                             return;
                         }
+                        sh2.auto.store(-1, Ordering::SeqCst);
                         sh2.relayed.store(item.index as i64, Ordering::SeqCst);
                         log_line(&format!(
                             "relay -> idx={} \"{}\" ({}/{})",
