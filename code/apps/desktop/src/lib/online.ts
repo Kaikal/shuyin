@@ -667,6 +667,13 @@ function pickSeeded<T>(arr: T[], n: number, seed: number): T[] {
  * 连请求都不发。
  */
 export async function dailyMix(opts: MixOptions = {}): Promise<PlaylistDetail> {
+  /*
+   * 先把落盘的「第几批」读回来。
+   *
+   * 详情页是无参调用 `dailyMix()` 的（`opts.seed` 为空 → 用 `lastMix.seed`）。
+   * 不先恢复的话，重启后从详情页进来看到的是第 1 批，而用户上次挑的是第 3 批。
+   */
+  await ensureMixSeed()
   const seed = Math.max(0, Math.floor(opts.seed ?? lastMix.seed))
   const weights = opts.weights ?? lastMix.weights
   lastMix = { seed, weights }
@@ -756,6 +763,59 @@ export function subscribeMixSeed(fn: (seed: number) => void): () => void {
   return () => { MIX_SEED_SUBS.delete(fn) }
 }
 
+/* ------------------------------------------------------------------ */
+/* 「第几批」落盘                                                       */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 恢复落盘批次的闸门：整个进程只做一次。
+ *
+ * 为什么要恢复：`lastMix` 是模块级变量，进程一死就没了。重启后 seed 回到 0，
+ * 首页那条横卡又变回平台原序——用户反馈「我换了批，关掉应用再打开又变成
+ * 原始推荐的了」。
+ */
+let mixSeedRestored: Promise<number> | null = null
+
+/**
+ * 恢复期间的令牌。
+ *
+ * 落盘读回来要花一帧（store 读盘）。这一帧里用户要是正好按了「换一批」，
+ * 落盘的旧值就不能再盖回来——用户刚按的那次优先。
+ */
+let mixSeedToken = 0
+
+/**
+ * 把落盘的「第几批」读回来（幂等，全进程只做一次）。
+ *
+ * 读回来之后会**广播**给订阅方（首页横卡 + 详情页），两边立刻对齐；
+ * 直接调 `dailyMix()`（详情页无参那条路）也会先等它，免得出现
+ * 「首页是第 3 批、详情页却是第 1 批」。
+ */
+export async function ensureMixSeed(): Promise<number> {
+  if (!mixSeedRestored) {
+    mixSeedRestored = (async () => {
+      const token = ++mixSeedToken
+      let seed = 0
+      try {
+        const v = await settings.get<number>(KEYS.recoSeed)
+        if (typeof v === 'number' && Number.isFinite(v) && v > 0) seed = Math.floor(v)
+      } catch {
+        /* 读不到就当没换过批（退回平台原序） */
+      }
+      /* 期间用户自己换过一批：以用户刚按的那次为准，落盘的旧值作废 */
+      if (token !== mixSeedToken) return lastMix.seed
+      if (seed !== lastMix.seed) {
+        lastMix = { ...lastMix, seed }
+        for (const fn of MIX_SEED_SUBS) {
+          try { fn(seed) } catch { /* 忽略 */ }
+        }
+      }
+      return lastMix.seed
+    })()
+  }
+  return mixSeedRestored
+}
+
 /**
  * 重新抽一批。
  *
@@ -763,10 +823,14 @@ export function subscribeMixSeed(fn: (seed: number) => void): () => void {
  * 你刷新就换歌），但取哪些、什么顺序都变了，听感就是「新的一批」。
  *
  * 顺手广播出去：首页的横卡和详情页都在听，谁在场谁跟着重取。
+ * 同时**落盘**：这一批是用户自己挑的，关掉 App 再打开还在这一批。
  */
 export function nextMixSeed(): number {
+  /* 用户自己决定了批次：作废可能还在飞的落盘恢复，别让旧值盖回来 */
+  mixSeedToken++
   const seed = lastMix.seed + 1
   lastMix = { ...lastMix, seed }
+  void settings.set(KEYS.recoSeed, seed).catch(() => {})
   for (const fn of MIX_SEED_SUBS) {
     /* 某个订阅方炸了不能连带别家不更新（比如详情页已经卸载又被通知） */
     try { fn(seed) } catch { /* 忽略 */ }

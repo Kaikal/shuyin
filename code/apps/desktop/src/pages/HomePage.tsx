@@ -37,7 +37,7 @@ import { HelpTip } from '../components/HelpTip'
 import { AccountPanel } from '../components/AccountPanel'
 import { LoginQrDialog } from '../components/LoginQrDialog'
 import { PhoneLoginDialog } from '../components/PhoneLoginDialog'
-import { apiFor, clearDailyCache, dailyMix, DEFAULT_RECO_WEIGHTS, minePlaylists, nextMixSeed, platformName, subscribeMixSeed, toLocalTracks, type RecoWeights } from '../lib/online'
+import { apiFor, clearDailyCache, dailyMix, DEFAULT_RECO_WEIGHTS, ensureMixSeed, minePlaylists, nextMixSeed, platformName, subscribeMixSeed, toLocalTracks, type RecoWeights } from '../lib/online'
 import {
   LOGIN_PLATFORMS, loginPlatform, logoutPlatform, useAccounts, type PlatformAccount,
 } from '../lib/platformAccount'
@@ -257,15 +257,22 @@ export function HomePage({ onOpenLocalPlaylist, onOpenOnlinePlaylist, onOpenLibr
   /*
    * 「为你推荐」的两颗旋钮：第几批、每家出几首。
    *
-   * `seed` 只在这次会话里有效（重启回到平台原序）；`weights` 落盘——
-   * 口味配比是长期偏好，不该每次开 App 都重调一遍。
+   * `seed`（第几批）**落盘**：换一批是用户自己挑的「这一批我想要」，
+   * 关掉 App 再打开还得是这一批（原来只活在本次会话里，重启就回到平台原序
+   * ——用户反馈「换了批，关掉应用再打开又变成原始推荐的了」）。
+   * `weights`（口味配比）也落盘——同样是长期偏好，不该每次开 App 都重调一遍。
+   *
+   * seed 初始是 `null`：落盘值读回来之前**先不取数**，免得先闪一下平台原序
+   * 再跳到用户挑的那一批（两次请求，也晃眼）。读到之后由订阅回调填上。
    */
-  const [mixSeed, setMixSeed] = useState(0)
+  const [mixSeed, setMixSeed] = useState<number | null>(null)
   /*
    * 详情页里也能换一批，所以 seed 不能只活在这一页的 state 里：
    * 订阅一份，谁换都跟着换（详见 `online.subscribeMixSeed`）。
    */
   useEffect(() => subscribeMixSeed(setMixSeed), [])
+  /* 把落盘的批次读回来（只做一次）；读回来后上面的订阅会把两处都对齐 */
+  useEffect(() => { void ensureMixSeed().then(setMixSeed) }, [])
   const [recoW, setRecoW] = useState<RecoWeights>(DEFAULT_RECO_WEIGHTS)
   const [recoOpen, setRecoOpen] = useState(false)
   useEffect(() => {
@@ -1790,7 +1797,7 @@ function usePlatformPlaylists(
  */
 function useDailyMix(
   accounts: Partial<Record<PlatformSource, PlatformAccount>>,
-  opts: { seed: number; weights: RecoWeights },
+  opts: { seed: number | null; weights: RecoWeights },
   tick = 0,
 ): { mix: PlaylistDetail | null; loading: boolean } {
   const key = Object.keys(accounts).sort().join(',')
@@ -1804,6 +1811,15 @@ function useDailyMix(
     .map(k => k + (opts.weights[k as PlatformSource] ?? 0)).join(',')
   useEffect(() => {
     if (!key) { setMix(null); setLoading(false); return }
+    /*
+     * 批次还没从落盘里读回来（`seed === null`）：先别取。
+     * 先按 0 取一遍再跳到用户挑的那批，等于闪一下平台原序、白多打一轮请求。
+     *
+     * 存成局部常量：闭包里 TS 不会保留对 `opts.seed` 的窄化，
+     * 直接用 `opts.seed` 会被判成 `number | null`。
+     */
+    const seed = opts.seed
+    if (seed === null) return
     let dead = false
     setLoading(true)
     /*
@@ -1813,11 +1829,11 @@ function useDailyMix(
      */
     const pull = async () => {
       try {
-        return await dailyMix({ seed: opts.seed, weights: opts.weights })
+        return await dailyMix({ seed, weights: opts.weights })
       } catch (e) {
         await new Promise(r => window.setTimeout(r, 1200))
         if (dead) throw e
-        return dailyMix({ seed: opts.seed, weights: opts.weights })
+        return dailyMix({ seed, weights: opts.weights })
       }
     }
     pull()
