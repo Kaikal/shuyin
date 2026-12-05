@@ -11,7 +11,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.1.batch15";
+pub const BUILD_TAG: &str = "1.0.1.batch16";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -4354,6 +4354,37 @@ pub fn run() {
                                 }
                             } else {
                                 card_miss = 0;
+                            }
+                        }
+                    }
+                    /*
+                     * iOS / macOS：卡片上的**进度条**按 1 秒的节奏喂。
+                     *
+                     * 系统卡只在切歌 / 暂停 / 拖进度时收到新的已播秒数，中间那段
+                     * **理论上**靠 `MPNowPlayingInfoPropertyPlaybackRate` 自己往后
+                     * 走。实测 iOS 18.7 上它不走（2026-12-05 用户报「播了两分多，
+                     * 锁屏才走四五秒，回 App 才同步」）：日志里进后台推的是
+                     * `pos=3.5/144`，之后 136 秒一条 apply 都没有，卡就钉在 3.5 秒。
+                     *
+                     * 为什么不是「偏差超过阈值才纠」：引擎按 1 倍速播，推算值也按
+                     * 1 倍速涨，两边永远同步，偏差恒 ≈0——拿它当判据等于永远不纠。
+                     * 系统又不肯把卡上真正显示到哪读出来（`nowPlayingInfo` 返回的
+                     * 是我们写进去的原始值），所以只能固定节奏喂。
+                     *
+                     * 1 秒一次的开销：封面字节走 `artwork_bytes` 的一格缓存，不重复
+                     * 读盘；重建一个 NSMutableDictionary + 一次 setNowPlayingInfo。
+                     * 暂停时不喂（位置已经定住，喂了也是同一个值）。
+                     */
+                    #[cfg(any(target_os = "ios", target_os = "macos"))]
+                    {
+                        if let Some(p) = handle.try_state::<Player>() {
+                            let (_, playing, pos, dur) = p.state_lite();
+                            if playing
+                                && dur > 0.0
+                                && !crate::smtc::card_held()
+                                && crate::smtc::card_age() >= 1.0
+                            {
+                                crate::smtc::refresh_position(pos, dur);
                             }
                         }
                     }

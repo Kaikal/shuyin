@@ -301,6 +301,15 @@ pub fn refresh_state(playing: bool, pos: f64, dur: f64) {
     apple::reapply(playing, pos, dur);
 }
 
+/// 只补进度的心跳（1 秒一次，不写日志）。见 `apple::PUSH_AT` 的注释。
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub fn refresh_position(pos: f64, dur: f64) {
+    apple::reapply_quiet(true, pos, dur);
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+pub fn refresh_position(_pos: f64, _dur: f64) {}
+
 /// 系统卡上一次写进去的播放态（-1 = 没写/已撤）。
 /// 250ms 对表线程用它跟引擎比，见 `apple::PUSHED` 的注释。非 iOS 恒 -1。
 #[cfg(target_os = "ios")]
@@ -311,6 +320,31 @@ pub fn pushed_playing() -> i8 {
 #[cfg(not(target_os = "ios"))]
 pub fn pushed_playing() -> i8 {
     -1
+}
+
+/// 距上一次把系统「正在播放」卡摆好过了多少秒（0 = 卡还没写过 / 已撤）。
+///
+/// 250ms 对表线程拿它做「1 秒一喂」的节流，见 `apple::PUSH_AT` 的注释。
+/// 非 Apple 平台没有这张卡，恒 0。
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub fn card_age() -> f64 {
+    apple::card_age()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+pub fn card_age() -> f64 {
+    0.0
+}
+
+/// 心跳静默期：用户正在锁屏上拖进度条时为 true，这时候不许喂位置。
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub fn card_held() -> bool {
+    apple::card_held()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+pub fn card_held() -> bool {
+    false
 }
 
 /// 灵动岛开关打开后的即时对账：立刻撤系统「正在播放」卡（岛上小黑点的根源）。
@@ -1042,6 +1076,51 @@ mod apple {
         PUSHED.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// 上一次把卡摆好的时刻。
+    ///
+    /// 系统卡只在切歌 / 暂停 / 拖进度时收到新的已播秒数，中间那段**理论上**靠
+    /// `MPNowPlayingInfoPropertyPlaybackRate` 由系统自己往后走。**实测 iOS 18.7
+    /// 上它不走**：2026-12-05 用户报「播了两分多，锁屏才走四五秒」，日志里进后台
+    /// 时推的是 `pos=3.5/144`，之后 136 秒一条 apply 都没有——卡就钉在 3.5 秒，
+    /// 直到打开 App 才重新推一次。
+    ///
+    /// 注意：**不能靠「引擎位置 − 推算位置」来发现这件事**。引擎本来就在按 1 倍速
+    /// 播，推算值也按 1 倍速涨，两边永远同步——差值恒 ≈0，而卡其实是冻住的。
+    /// 系统又不肯把「卡上现在显示到哪」读出来（`nowPlayingInfo` 返回的是我们写进去
+    /// 的原始值），所以只能固定节奏喂：250ms 对表线程看到距上次推送超过 1 秒就重推
+    /// 一次，位置取引擎真值。喂得越勤，卡上越准，且不依赖系统那套推算。
+    static PUSH_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+    /// 距上次把卡摆好过了多少秒。`None`（卡还没写过 / 已撤）返回 0，
+    /// 调用方据此什么都不做。
+    pub fn card_age() -> f64 {
+        let Ok(g) = PUSH_AT.lock() else { return 0.0 };
+        match *g {
+            Some(at) => at.elapsed().as_secs_f64(),
+            None => 0.0,
+        }
+    }
+
+    /// 心跳的静默期（`Some` = 到这个时刻之前都不许喂）。
+    ///
+    /// 只在「用户正在锁屏上拖进度条」时立起来：拖动过程中系统是按用户的手画拇指，
+    /// 这时候把引擎位置推过去，拇指就会被拽回来。见 `dispatch` 的 `"seek"` 分支。
+    static HOLD: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+    pub fn hold(secs: f64) {
+        if let Ok(mut g) = HOLD.lock() {
+            *g = Some(std::time::Instant::now() + std::time::Duration::from_secs_f64(secs));
+        }
+    }
+
+    pub fn card_held() -> bool {
+        let Ok(g) = HOLD.lock() else { return false };
+        match *g {
+            Some(t) => std::time::Instant::now() < t,
+            None => false,
+        }
+    }
+
     #[derive(Clone)]
     struct LastInfo {
         title: String,
@@ -1068,6 +1147,22 @@ mod apple {
         };
         let Some((title, artist, album, cover, fav)) = snap else { return };
         apply(&title, &artist, &album, playing, &cover, pos, dur, fav);
+    }
+
+    /// 只补进度、不写日志（1 秒一次的心跳用）。
+    ///
+    /// 与 `reapply` 的差别只有两处：`log_it = false`（后台每秒一行日志既占空间
+    /// 又要写盘，`append_log` 是同步 write），以及语义上约定「只动进度」——
+    /// 调用方保证 `playing` 和元信息没变。暂停时不要调：位置已经定住，推了也是
+    /// 同一个值，白重建一次字典。
+    pub fn reapply_quiet(playing: bool, pos: f64, dur: f64) {
+        let snap = {
+            let Ok(g) = LAST.lock() else { return };
+            g.as_ref()
+                .map(|x| (x.title.clone(), x.artist.clone(), x.album.clone(), x.cover.clone(), x.fav))
+        };
+        let Some((title, artist, album, cover, fav)) = snap else { return };
+        apply_inner(&title, &artist, &album, playing, &cover, pos, dur, fav, false);
     }
 
     /// 当前推给系统卡的歌名 / 歌手。灵动岛（Live Activity）心跳用，
@@ -1256,6 +1351,13 @@ mod apple {
                     } else {
                         t.max(0.0)
                     };
+                    /*
+                     * 用户正在锁屏上拖进度条：接下来 3 秒别让「1 秒一喂」的心跳
+                     * 把拇指拽回引擎位置。拖动的过程中系统是按自己的值画拇指的，
+                     * 这时候推一次真值，用户看到的就是「拖不动 / 一直弹回」。
+                     * 松手后 3 秒心跳自然恢复，位置也就对齐了。
+                     */
+                    hold(3.0);
                     p.seek(target);
                     // 立刻通知前端把进度条挪过去：它的 2s 看门狗最终也会纠，
                     // 但拖着锁屏进度条、回到 App 看到条子弹回原处，很难解释。
@@ -1290,6 +1392,35 @@ mod apple {
 
     /* ---------------- Now Playing 卡片 ---------------- */
 
+    /// 封面文件字节的一格缓存（只留最后一张）。
+    ///
+    /// 系统卡的进度现在 1 秒喂一次（见 `PUSH_AT` 的注释），每次都重新
+    /// `fs::read` 一个几十到几百 KB 的 jpg 纯属白烧磁盘——后台更不该这么干。
+    /// 只缓存最近一张：切歌时自然换掉，占用上限就是一张封面的体积。
+    static ART_BYTES: std::sync::Mutex<Option<(String, std::sync::Arc<Vec<u8>>)>> =
+        std::sync::Mutex::new(None);
+
+    fn artwork_bytes(local: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+        if let Ok(g) = ART_BYTES.lock() {
+            if let Some((p, b)) = g.as_ref() {
+                /* 用 `as_str()` / `Arc::clone`：`==` 和 `.clone()` 在 `&String`、
+                   `&Arc<_>` 上会走「引用自身的 Clone」，写清楚免得踩那个坑 */
+                if p.as_str() == local {
+                    return Some(std::sync::Arc::clone(b));
+                }
+            }
+        }
+        let bytes = std::fs::read(local).ok()?;
+        if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+            return None;
+        }
+        let arc = std::sync::Arc::new(bytes);
+        if let Ok(mut g) = ART_BYTES.lock() {
+            *g = Some((local.to_string(), std::sync::Arc::clone(&arc)));
+        }
+        Some(arc)
+    }
+
     /// 封面 → MPMediaItemArtwork。
     ///
     /// 吃本地文件路径，也吃**已经下载过**的封面网址（见 `coverart::lookup`）：
@@ -1307,10 +1438,7 @@ mod apple {
         } else {
             path.to_string()
         };
-        let bytes = std::fs::read(&local).ok()?;
-        if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
-            return None;
-        }
+        let bytes = artwork_bytes(&local)?;
         unsafe {
             /*
              * dataWithBytes: / imageWithData: 都是「无方法族」——返回 autoreleased，
@@ -1550,8 +1678,11 @@ mod apple {
 
     /// 换歌 / 播放状态变化 / 拖进度：刷新 Now Playing 卡片。
     ///
-    /// 进度只在这个时机推一次，**不每秒推**：系统拿「当前秒数 + 播放速率」自己
-    /// 走秒，比我们每秒写一次准，也省得后台 JS 被节流时卡片卡住不动。
+    /// 进度**不能**只在这几个时机推一次。原来这里的注释写的是「系统拿『当前秒数 +
+    /// 播放速率』自己走秒，比我们每秒写一次准」——前半句是设计意图，后半句在 iOS 18
+    /// 上是错的：系统并不走，卡片会冻在推送那一刻（见 `PUSH_AT` 的注释，2026-12-05
+    /// 用户报的「播了两分多、锁屏才走四五秒」）。现在由 250ms 对表线程按 1 秒的
+    /// 节奏补推，走 `reapply_quiet` 那条不写日志的路。
     pub fn apply(
         title: &str,
         artist: &str,
@@ -1562,15 +1693,31 @@ mod apple {
         duration: f64,
         fav: bool,
     ) {
+        apply_inner(title, artist, album, playing, cover, position, duration, fav, true)
+    }
+
+    fn apply_inner(
+        title: &str,
+        artist: &str,
+        album: &str,
+        playing: bool,
+        cover: &str,
+        position: f64,
+        duration: f64,
+        fav: bool,
+        log_it: bool,
+    ) {
         /*
          * 留痕：再出现「岛上/通知栏跟 App 不一致」时，先看这行——
          * `playing` 是**推过去的真值**，`pos` 是那一帧的进度。
          * 与 `card idx=… playing=…`（原生接歌）和 `smtc.cmd …`（锁屏按键）
          * 三条成对读，就能分清是没人推、还是推错了。
          */
-        crate::player::log(&format!(
-            "smtc: apply \"{title}\" playing={playing} pos={position:.1}/{duration:.1}"
-        ));
+        if log_it {
+            crate::player::log(&format!(
+                "smtc: apply \"{title}\" playing={playing} pos={position:.1}/{duration:.1}"
+            ));
+        }
         unsafe {
             /*
              * 这些对象是 autoreleased 的，而调用线程（Tauri 的命令线程）没有
@@ -1589,6 +1736,10 @@ mod apple {
                     *g = None;
                 }
                 PUSHED.store(-1, std::sync::atomic::Ordering::Relaxed);
+                /* 卡都撤了，推算基准也没意义了 */
+                if let Ok(mut g) = PUSH_AT.lock() {
+                    *g = None;
+                }
                 /* 没有歌就没有「已收藏」：那颗 ♥ 得退回空心，否则下一首一开就是亮的 */
                 set_like(false);
                 if let Some(np_cls) = cls("MPNowPlayingInfoCenter") {
@@ -1685,6 +1836,10 @@ mod apple {
             } else {
                 let _: () = objc2::msg_send![&center, setNowPlayingInfo: &*info];
                 PUSHED.store(if playing { 1 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+                /* 记下「这一刻卡被摆到了哪儿」，250ms 对表线程据此按固定节奏补推 */
+                if let Ok(mut g) = PUSH_AT.lock() {
+                    *g = Some(std::time::Instant::now());
+                }
                 /*
                  * 显式告诉系统「现在是在播还是暂停」。
                  *
