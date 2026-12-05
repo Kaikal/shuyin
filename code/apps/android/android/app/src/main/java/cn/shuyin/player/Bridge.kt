@@ -537,7 +537,11 @@ class Bridge(private val web: WebView) {
                     ts[i] = (o.optDouble("t", 0.0) * 1000).toLong()
                     xs[i] = o.optString("x", "")
                 }
-                NowPlaying.setTimeline(ts, xs)
+                NowPlaying.setTimeline(
+                    ts, xs,
+                    a.optString("title"),
+                    a.optString("artist"),
+                )
             }
             null
         }

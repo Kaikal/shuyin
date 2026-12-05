@@ -54,16 +54,29 @@ object NowPlaying {
      */
     @Volatile private var tlT: LongArray = LongArray(0)
     @Volatile private var tlX: Array<String> = emptyArray()
+    /*
+     * 这份时间轴属于哪首歌。
+     *
+     * 时间轴是**一次性**推过来的（换歌或歌词到达时），而换歌是原生这边自己走
+     * 的：自动接下一首时前端 JS 可能还冻着，推不出新表。以前这里不记归属，
+     * 表就一直是上一首的——拿上一首的秒数去取句，卡上唱的是别人家的词
+     * （iOS 侧同一个病，2026-12-05 用户截图抓到）。记下归属，换歌那一拍就对不上，
+     * 宁可先不显示，也不张冠李戴。
+     */
+    @Volatile private var tlTitle = ""
+    @Volatile private var tlArtist = ""
 
     /** 原生手里有没有时间轴。没有时（老前端 / 歌词还没到）仍走前端推送那条路 */
-    fun hasTimeline(): Boolean = tlT.isNotEmpty()
+    fun hasTimeline(): Boolean = tlT.isNotEmpty() && lyricsBelongToCurrent()
 
     /** 上一次算出的句号。-2 = 需要重算（刚换表），-1 = 还没到第一句 */
     private var tlIdx = -2
     /** 上一次写出去的进度（量化到 1%）。目标没变就不碰 View */
     private var tlProg = -1f
 
-    fun setTimeline(times: LongArray, texts: Array<String>) {
+    fun setTimeline(times: LongArray, texts: Array<String>, tlTitle: String = "", tlArtist: String = "") {
+        this.tlTitle = tlTitle.trim()
+        this.tlArtist = tlArtist.trim()
         tlT = times
         tlX = texts
         tlIdx = -2
@@ -73,6 +86,8 @@ object NowPlaying {
     fun clearTimeline() {
         tlT = LongArray(0)
         tlX = emptyArray()
+        tlTitle = ""
+        tlArtist = ""
         tlIdx = -2
         tlProg = -1f
         cur = ""
@@ -80,6 +95,21 @@ object NowPlaying {
         around = emptyList()
         prog = 0f
         flip = false
+    }
+
+    /**
+     * 表里的词是不是当前这首。
+     *
+     * 只比「表里记的归属」和「此刻的元信息」，不猜：老前端不带归属（空串）时
+     * 一律放行，行为和以前一样，不会因为升级原生就把歌词弄没。
+     */
+    private fun lyricsBelongToCurrent(): Boolean {
+        val who = tlTitle
+        if (who.isBlank()) return true
+        if (!who.equals(title.trim(), ignoreCase = true)) return false
+        val by = tlArtist
+        if (by.isBlank() || artist.isBlank()) return true
+        return by.equals(artist.trim(), ignoreCase = true)
     }
 
     /**
@@ -91,6 +121,17 @@ object NowPlaying {
     fun syncLyrics(posSec: Double) {
         val t = tlT
         if (t.isEmpty()) return
+        /*
+         * 换歌那一拍先把别人的词扔掉。
+         *
+         * 自动接下一首时新表要等歌词拉到才来（前端冻着的话可能好几十秒都来不了），
+         * 这期间绝不能拿旧表按新歌的秒数取句——宁可空着。清完 tlT 为空，
+         * 之后每拍都在上面 `return`，直到新表送到。
+         */
+        if (!lyricsBelongToCurrent()) {
+            clearTimeline()
+            return
+        }
         val ms = if (posSec.isFinite() && posSec > 0) (posSec * 1000).toLong() else 0L
 
         /* 二分找「最后一个时间 <= 当前位置」的那句；前奏里没有，idx = -1 */
