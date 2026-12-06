@@ -1,44 +1,44 @@
 {
   "base": "https://gitee.com/ghpgitee/shuyin-update/releases/download",
-  "headline": "v1.0.1 正式版 · 三端同一套体验",
+  "headline": "v1.0.2 正式版 · 三端同一套体验",
   "items": [
     {
       "id": "android",
-      "version": "1.0.1",
-      "tag": "v1.0.1",
-      "file": "shuyin-android-1.0.1.apk",
+      "version": "1.0.2",
+      "tag": "v1.0.2",
+      "file": "shuyin-android-1.0.2.apk",
       "size": 4188083,
       "mirror": ""
     },
     {
       "id": "car",
-      "version": "1.0.1",
-      "tag": "v1.0.1",
-      "file": "shuyin-car-1.0.1.apk",
+      "version": "1.0.2",
+      "tag": "v1.0.2",
+      "file": "shuyin-car-1.0.2.apk",
       "size": 4188147,
       "mirror": ""
     },
     {
       "id": "windows",
-      "version": "1.0.1",
-      "tag": "v1.0.1",
-      "file": "shuyin-windows-1.0.1.exe",
+      "version": "1.0.2",
+      "tag": "v1.0.2",
+      "file": "shuyin-windows-1.0.2.exe",
       "size": 6315126,
       "mirror": ""
     },
     {
       "id": "ios",
-      "version": "1.0.1",
-      "tag": "v1.0.1",
-      "file": "shuyin-ios-1.0.1.ipa",
+      "version": "1.0.2",
+      "tag": "v1.0.2",
+      "file": "shuyin-ios-1.0.2.ipa",
       "size": 11424921,
       "mirror": ""
     },
     {
       "id": "macos",
-      "version": "1.0.1",
-      "tag": "v1.0.1",
-      "file": "shuyin-macos-1.0.1.dmg",
+      "version": "1.0.2",
+      "tag": "v1.0.2",
+      "file": "shuyin-macos-1.0.2.dmg",
       "size": 11771372,
       "mirror": ""
     }

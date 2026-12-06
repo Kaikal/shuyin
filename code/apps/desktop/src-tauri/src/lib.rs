@@ -11,7 +11,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.1.batch33";
+pub const BUILD_TAG: &str = "1.0.2";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -182,33 +182,33 @@ fn log_file_in(dir: &std::path::Path) -> PathBuf {
 }
 
 /*
- * ---- 日志镜像（临时排障功能，**上线前删掉**）----
+ * ---- 日志镜像（临时排障功能，**已关闭**）----
  *
  * 用户 2026-12-04：「播一会就停」要抓现场日志，可 iOS 的日志在 App 沙箱
  * `cache/logs` 里，只有点设置页「导出日志」才拷到「文件」App 能看到的
  * `Documents/疏音`。而这个 App **一打开就会继续播放**，等日志导出来现场早没了
  * （用户原话：「每次打开应用他又会播放，然后有干扰判断」）。
  *
- * 所以排障期把每一行**同时**写一份到 `Documents/疏音/logs/`：
+ * 排障期把每一行**同时**写一份到 `Documents/疏音/logs/`：
  * 人在「文件」App 里直接看，全程不用启动疏音、不会打断正在发生的问题。
  *
- * 正式版把 `LOG_MIRROR_ENABLED` 置 false（或整段删掉）——
- * 每行多开一次文件，长期开着没必要。
+ * 2026-12-06 用户要求关掉：正式版不该往下载目录实时写日志，只保留设置页的
+ * 「导出日志」。这里保留开关是为了以后真需要时能再打开，默认一律 false。
  */
-const LOG_MIRROR_ENABLED: bool = cfg!(target_os = "ios");
+const LOG_MIRROR_ENABLED: bool = false;
 
 /// 镜像目录。启动时由 `init_log_mirror` 注入（音频线程没有 AppHandle）。
 static LOG_MIRROR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
 
 /// 启动时调一次：算出「文件」App 里那个镜像目录。
 fn init_log_mirror(app: &AppHandle) -> Option<PathBuf> {
-    if !LOG_MIRROR_ENABLED {
-        return None;
-    }
     #[cfg(target_os = "ios")]
     {
-        // 与「导出日志」的目标同源：Documents/疏音
-        Some(default_download_dir(app).join("logs"))
+        if LOG_MIRROR_ENABLED {
+            // 与「导出日志」的目标同源：Documents/疏音
+            return Some(default_download_dir(app).join("logs"));
+        }
+        None
     }
     #[cfg(not(target_os = "ios"))]
     {

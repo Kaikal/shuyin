@@ -1330,6 +1330,17 @@ enum Cmd {
     /// `hold` = 用户主动按的暂停（停输出、保留暂停的卡，见 `Cmd::Pause` 的处理）；
     /// false = 让路（来电/别的 App 抢会话/定时关闭/停止），同样停 AudioUnit。
     Pause { hold: bool },
+    /// 换歌取链这几秒：**先把上一首停住**，别让「卡上是新歌、耳朵里还是旧歌」。
+    ///
+    /// 2026-12-06 用户实报：锁屏点上一曲/下一曲，歌曲信息当场换了，声音还停在
+    /// 上一首，过了好几秒才切。以前是「卡等声音一起换」，为的是信息对得上；
+    /// 现在为了立刻有反馈改成「按下去就换卡」，旧歌就必须同步闭嘴——不然用户
+    /// 听到的是「点了没反应」的另一种版本：信息动了，声音没动。
+    ///
+    /// 和 `Pause` 的区别：这不是用户按的暂停，**不写 `pause_at` / `want_play`**，
+    /// 取到链后 `Cmd::Play` 会直接接上；位置/时长按目标曲先归零，卡上的进度
+    /// 不会带着上一首的秒数（`mark_pending` 再挡一道心跳回写）。
+    HaltForSwitch { duration_hint: f64 },
     /// iOS：App 刚进后台、而当前是「用户暂停」状态 → 记一笔暂停态补推。
     ///
     /// 不再拉静音保活（静音渲染会让系统把卡画成「正在播放」）。
@@ -1551,6 +1562,8 @@ impl Player {
                         }
                         // 这一代作废所有在飞的「后台取链」结果（见 relay_next 的 gen 校验）
                         sh.load_gen.fetch_add(1, Ordering::SeqCst);
+                        /* 新的 Play 已经开始：换歌挂起结束，之后 Resume 不再被挡 */
+                        sh.relay_target.store(usize::MAX, Ordering::SeqCst);
                         /* 新的加载：上一次「用户按暂停」的记号不再代表当前意图 */
                         *sh.pause_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         let path = src.as_str().to_string();
@@ -1853,6 +1866,39 @@ impl Player {
                             spawn_ahead(&sh, &tx_self);
                         }
                     }
+                    Ok(Cmd::HaltForSwitch { duration_hint }) => {
+                        /*
+                         * 只停这一首的 sink，不碰 `pause_at` / `want_play`：
+                         * 用户没有按暂停，只是在等下一首的链。取到链后
+                         * `Cmd::Play` 会直接把新 sink 接上。
+                         *
+                         * AudioUnit 也**不关**：后台取链最长要 9 秒 + 探活 4 秒，
+                         * 关掉输出 iOS 可能把进程挂起，relay 线程跟着冻死；留着
+                         * 空转静音既省事又把「接歌窗口」撑住。
+                         */
+                        if let Some(s) = sink.as_ref() {
+                            s.pause();
+                        }
+                        sh.playing.store(false, Ordering::SeqCst);
+                        sh.spectrum.clear();
+                        *sh.started_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        *sh.position_base.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+                        *sh.played.lock().unwrap_or_else(|e| e.into_inner()) =
+                            (0.0, Instant::now());
+                        /* 卡上先按目标曲的时长摆，进度条从 0 开始等这首真正接上 */
+                        *sh.duration.lock().unwrap_or_else(|e| e.into_inner()) =
+                            duration_hint.max(0.0);
+                        /* 上一首的缓冲进度不该画到新歌名下；换一只新计数器，
+                           旧 reader 还在写它自己那份 Arc，不会再冒到新卡上 */
+                        sh.buf_total.store(0, Ordering::SeqCst);
+                        if let Ok(mut g) = sh.buf_fetched.lock() {
+                            *g = Arc::new(AtomicU64::new(0));
+                        }
+                        log_line(&format!(
+                            "halt: 换歌取链，先停上一首 idx={}",
+                            sh.index.load(Ordering::SeqCst)
+                        ));
+                    }
                     Ok(Cmd::Pause { hold }) => {
                         /* 用户明确说「别放了」：状态式保活从此不再接管 */
                         sh.want_play.store(false, Ordering::SeqCst);
@@ -2047,6 +2093,21 @@ impl Player {
                         }
                     }
                     Ok(Cmd::Resume) => {
+                        /*
+                         * **正在等下一首的链：别把上一首的 sink 放出来。**
+                         *
+                         * `HaltForSwitch` 把旧歌停住之后，卡上已经是新歌。这 1~9 秒里
+                         * 用户要是点了播放（或蓝牙/系统送来一条 resume），旧 sink 还在
+                         * `sink` 里——不挡的话，耳朵里会突然响起上一首（从 0 秒），
+                         * 而卡上是新歌，又回到「信息与声音对不上」。
+                         *
+                         * `relay_target != MAX` 正好就是「换歌挂起中」：取到链的
+                         * `Cmd::Play` 会把它清掉并自动起播，这里什么都不用做。
+                         */
+                        if sh.relay_target.load(Ordering::SeqCst) != usize::MAX {
+                            log_line("resume ignored: waiting for next track");
+                            continue;
+                        }
                         *sh.pause_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         /* 用户要听了：状态式保活重新生效，额度也重新给满 */
                         sh.want_play.store(true, Ordering::SeqCst);
@@ -2971,6 +3032,21 @@ impl Player {
     /// 「咔一下、转圈、又从头放一遍」（2026-11-24 反馈）。
     /// 直接把这个答案交回去，前端可以当场决定：能 resume 就 resume，不能就重新加载。
     pub fn resume(&self) -> bool {
+        /*
+         * **换歌挂起中（卡已换、链还在取）：什么都不做。**
+         *
+         * `HaltForSwitch` 已经把上一首停住、`sink` 还挂着。这时候要是走下面的
+         * 重建 / resume，`RebuildStream` 会把 `cur_src`（上一首）重新加载起来
+         * ——卡上是新歌、耳朵里又响上一首。等 `Cmd::Play` 落地自己会起播；
+         * 期间来的系统 resume / 来电恢复一律不接。
+         *
+         * `audio_interrupted` / `route_flapped` 不在这里消费：取到链的
+         * `Cmd::Play` 会看 `audio_interrupted` 决定要不要重建；`route_flapped`
+         * 留给下一轮真正的 resume。
+         */
+        if self.shared.relay_target.load(Ordering::SeqCst) != usize::MAX {
+            return self.shared.has_sink.load(Ordering::SeqCst);
+        }
         let has = self.shared.has_sink.load(Ordering::SeqCst);
         if has {
             /*
@@ -3623,6 +3699,12 @@ fn relay_dir(
          * 让心跳别拿旧位置覆盖这张新卡；`Cmd::Play` 落地、`sh.index` 换过去后自动解封。
          */
         sh.relay_target.store(item.index, Ordering::SeqCst);
+        /* 卡要提前换，旧歌就得同步停：不然「信息换了、声音还上一首」（2026-12-06） */
+        if announce {
+            let _ = tx.send(Cmd::HaltForSwitch {
+                duration_hint: item.duration,
+            });
+        }
         crate::smtc::mark_pending(engine_cur);
         card_for(&item);
         sh.auto.store(-1, Ordering::SeqCst);
@@ -3658,6 +3740,12 @@ fn relay_dir(
             APP.get().and_then(|app| crate::cache_lookup_any(app, &item.id))
         });
     if let Some(p) = local {
+        /* 卡要提前换，旧歌就得同步停（同 ready 那条，见 `HaltForSwitch`） */
+        if announce {
+            let _ = tx.send(Cmd::HaltForSwitch {
+                duration_hint: item.duration,
+            });
+        }
         /*
          * 换歌那一刻起，心跳**不许**再拿「引擎此刻的位置」覆盖卡片。
          *
@@ -3728,6 +3816,15 @@ fn relay_dir(
      */
     sh.relay_target.store(item.index, Ordering::SeqCst);
     if announce {
+        /*
+         * **旧歌先停。**
+         *
+         * 卡在下面一行就换成了目标曲；不先把上一首停掉，取链这 1~9 秒里
+         * 用户看到的是新歌信息、耳朵里还是上一首（2026-12-06 实报）。
+         */
+        let _ = tx.send(Cmd::HaltForSwitch {
+            duration_hint: item.duration,
+        });
         crate::smtc::mark_pending(engine_cur);
         card_for(&item);
     }
