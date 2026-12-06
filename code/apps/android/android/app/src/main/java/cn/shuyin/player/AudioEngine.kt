@@ -267,6 +267,16 @@ class AudioEngine(context: Context, val tap: TapAudioProcessor) {
             return (exo.bufferedPosition * 100 / d).coerceIn(0L, 100L).toInt()
         }
 
+    /**
+     * 已缓冲到的绝对位置（毫秒）。
+     *
+     * 和 [bufferedPercent] 的区别：**不依赖 `duration`**。流媒体还没解析出时长时
+     * 百分比永远是 0，拿它判断「有没有在缓冲」会把正常加载误判成卡死；
+     * 绝对位置只要在涨就说明数据还在进来（见 PlaybackService 的 prepare 看门狗）。
+     */
+    val bufferedPositionMs: Int
+        get() = exo.bufferedPosition.coerceAtLeast(0L).toInt()
+
     fun start() {
         /*
          * **起播必须淡入。**

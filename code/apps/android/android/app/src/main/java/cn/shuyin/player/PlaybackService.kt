@@ -125,6 +125,21 @@ class PlaybackService : Service() {
         /** 封面最多试几把（弱网下第一次常常只拿到一半就断了，见 loadArtAsync） */
         private const val ART_TRIES = 3
 
+        /**
+         * prepare 看门狗：这么久还没 READY，且**缓冲一点没涨**，才认定播放器卡死。
+         *
+         * 2026-12-06 华为 ALN-AL00 实证：曲终自动接下一首后，`ExoPlayer:Playb`
+         * 线程在 D 状态里卡了 15 分钟，`onPrepared` / `onError` / `onCompletion`
+         * 一个都没来。界面停在暂停、位置 0，用户按播放也只是把 `wantPlay` 记下来
+         * 继续等——因为没有任何一条路径会问「它是不是永远准备不好了」。
+         *
+         * 25 秒是给正常慢网留的余量：连接/读取超时各 15 秒，真网络问题会先走
+         * `onError`。而且这里不是「到点就杀」——每 25 秒看一眼 `bufferedPosition`
+         * 有没有涨，只要还在往前缓冲就一直等下去（弱网整首下十分钟也合法）。
+         * 只有**连续一个周期一点没涨**才按卡死处理。
+         */
+        private const val PREP_TIMEOUT_MS = 25_000L
+
         fun emptySnapshot(): JSONObject = JSONObject().apply {
             put("playing", false)
             put("position", 0.0)
@@ -248,6 +263,15 @@ class PlaybackService : Service() {
     private var loadSeq = 0
     /** 失败自救的代号：新的 open / 新的错误都会把它顶掉，迟到的定时器自己退出 */
     private var errSkipSeq = 0
+    /**
+     * prepare 看门狗的代号。
+     *
+     * `open()` 递增它并记住当次的值；`onPrepared` / `onError` / 超时也递增。
+     * 迟到的定时器发现代号变了就自己退出——和 [errSkipSeq] 同一套「一次性令牌」。
+     */
+    private var prepWatch = 0
+    /** 服务已经销毁：迟到的定时器不许再拉起播放 */
+    private var destroyed = false
 
     /**
      * 「短曲终」记账：`(下标, 连续次数)`，和 iOS `player.rs` 里的 `short_end` 同一套。
@@ -528,10 +552,16 @@ class PlaybackService : Service() {
         val at = index
         val tok = ++errSkipSeq
         main.postDelayed({
+            if (destroyed) return@postDelayed
             if (tok != errSkipSeq) return@postDelayed
             /* 前端已经重新装载过了（或者用户点了别的歌）：不抢方向盘 */
             if (loadSeq != seq) return@postDelayed
-            if (wantPlay || mp == null) return@postDelayed
+            /*
+             * 只认「用户是不是还想听」。**不再要求 `mp != null`**：
+             * prepare 卡死时看门狗已经把播放器摘掉了，这时候 `mp` 恰好是 null，
+             * 但预告表里还有下一首，正是最该接上的时候（2026-12-06 华为自停）。
+             */
+            if (wantPlay) return@postDelayed
             /*
              * 这段等待里用户按过暂停：他刚说了「别放」，
              * 到点自己接下一首是最招人烦的越权。
@@ -550,6 +580,115 @@ class PlaybackService : Service() {
             playPrefetched(next)
             push()
         }, delayMs)
+    }
+
+    /**
+     * prepare 卡死之后的收尸：**主线程绝不做 `release()`**。
+     *
+     * `ExoPlayer.release()` 会等播放线程退出，而卡死的那条线程正躺在内核的
+     * 不可中断睡眠里（2026-12-06 华为日志：`ExoPlayer:Playb` 连续 15 分钟 D 状态，
+     * 上下文切换数一动不动）。在主线里等它 = 整个服务一起冻住，连暂停/下一首
+     * 都点不动。所以先把它从 [mp] 摘掉，再丢到后台线程去释放；后台线程就算
+     * 永远卡着，也只泄漏一条线程，不影响界面和下一首。
+     *
+     * 卡死的那份本地缓存也在**这条后台线程里删**：如果卡住的原因正是存储 I/O
+     * （D 状态），主线程上 `delete()` 一样会被拖住。`badFile` 只接受
+     * `cache/audio` 下的路径，用户自己导入/下载的歌不动。
+     */
+    private fun releaseDetached(p: AudioEngine, why: String, badFile: String? = null) {
+        Thread({
+            if (badFile != null && !badFile.startsWith("content://")) {
+                try {
+                    val f = java.io.File(badFile).canonicalFile
+                    val root = Sy.cacheAudio.canonicalFile
+                    if (f.path.startsWith(root.path + java.io.File.separator) && f.isFile && f.delete()) {
+                        LockScreen.trace("prep timeout: 已删除卡住的缓存 ${f.name}")
+                    }
+                } catch (_: Throwable) { /* 删不掉不影响换源 */ }
+            }
+            try { p.tap.shutdown() } catch (_: Throwable) {}
+            try { p.release() } catch (_: Throwable) {}
+            LockScreen.trace("release detached done ($why)")
+        }, "sy-release").apply { isDaemon = true }.start()
+    }
+
+    /**
+     * 排一次 prepare 看门狗（见 [PREP_TIMEOUT_MS]）。
+     *
+     * 判断依据不是「过了多久」，而是「缓冲有没有在涨」：ExoPlayer 在弱网下
+     * 慢慢拉一首 10 分钟的歌可以耗很久，那不该被杀；而卡死在 D 状态的线程
+     * 连一个字节都不会再吐，`bufferedPosition` 会停在原地。所以每 25 秒看
+     * 一眼，涨了就再排一轮，连续一轮没涨才交给 [onPrepTimeout] 收尸。
+     */
+    private fun armPrepWatch(player: AudioEngine, watch: Int) {
+        var lastBuf = 0
+        val tick = object : Runnable {
+            override fun run() {
+                if (destroyed || watch != prepWatch || mp !== player || prepared) return
+                /*
+                 * 已知断网：ExoPlayer 正按 NetTolerantPolicy 自己重试，这不是卡死。
+                 * 继续等网回来（[netWatch] 会重新 prepare），期间不杀播放器；
+                 * `lastBuf = -1` 让网回来后的第一次检查先重新取样，别拿断网前的
+                 * 旧进度把刚重启的加载误判成「没涨」。
+                 */
+                if (netStall) {
+                    lastBuf = -1
+                    main.postDelayed(this, PREP_TIMEOUT_MS)
+                    return
+                }
+                val buf = try { player.bufferedPositionMs } catch (_: Throwable) { -1 }
+                val pos = try { player.currentPosition } catch (_: Throwable) { 0 }
+                /* 还在往前缓冲（或者已经拖到别的位置）：不是卡死，只是慢 */
+                if (buf > lastBuf || pos > 0) {
+                    lastBuf = buf
+                    main.postDelayed(this, PREP_TIMEOUT_MS)
+                    return
+                }
+                onPrepTimeout(
+                    player,
+                    "prepare ${PREP_TIMEOUT_MS / 1000}s 无进展 (buffered=${buf}ms pos=${pos / 1000}s)",
+                )
+            }
+        }
+        main.postDelayed(tick, PREP_TIMEOUT_MS)
+    }
+
+    /**
+     * 看门狗到点：播放器既没 READY，也没报错，也没曲终——当作卡死处理。
+     *
+     * 处理顺序是有讲究的：
+     *   1. 先摘引用，让用户下一次按播放能走兜底重开，而不是对着一具尸体等；
+     *   2. 删掉卡住的那份本地缓存（只碰 `cache/audio`），让前端 `salvage`
+     *      绕过缓存重取直链时不会又拿到同一个坏文件；
+     *   3. 报错交给前端换源；JS 被系统冻住时由 [armErrSkip] 接预告表下一首。
+     */
+    private fun onPrepTimeout(player: AudioEngine, why: String) {
+        if (destroyed || mp !== player) return
+        prepWatch += 1
+        val pos = try { player.currentPosition / 1000 } catch (_: Exception) { -1 }
+        LockScreen.trace(
+            "prep timeout idx=$index pos=${pos}s src=${if (trackUrl != null) "url" else "file"} " +
+                "path=${trackPath ?: "-"} why=$why",
+        )
+        val wanted = wantPlay
+        mp = null
+        prepared = false
+        wantPlay = false
+        /*
+         * 本地文件卡死：清掉路径，避免「点播放 → 又打开同一个文件 → 又卡 25 秒」。
+         * 缓存目录里的那份在后台线程里删（见 [releaseDetached]）；用户自己导入 /
+         * 下载的歌只清路径、不动文件。
+         */
+        val bad = trackPath
+        trackPath = null
+        releaseDetached(player, why, bad)
+        if (wanted) {
+            errorText = "播放器无响应，已自动重新加载"
+            /* 前端 `salvage` 优先；它没接手（后台 JS 冻住）就由这里接下一首 */
+            armErrSkip("prep-timeout")
+        }
+        push()
+        updateNotif()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -713,10 +852,13 @@ class PlaybackService : Service() {
          * （`setPlayingInService`）、还是预告表接下一首。以前三者长得一模一样，
          * 只能靠时间猜（2026-11-15 就是这么绕了两轮的）。
          */
-        LockScreen.trace("open[$why] autoplay=$autoplay at=$startAt url=${trackUrl != null} index=$index")
+        LockScreen.trace("open[$why] autoplay=$autoplay at=$startAt url=${trackUrl != null} path=${trackPath ?: "-"} index=$index")
         /* 新的一轮装载：作废之前排的「失败自救」定时器 */
         loadSeq += 1
         errSkipSeq += 1
+        /* 同时作废上一轮的 prepare 看门狗（见文件头的 PREP_TIMEOUT_MS） */
+        prepWatch += 1
+        val watch = prepWatch
         /*
          * 远程源：从「决定加载」这一刻就把网按住。
          *
@@ -736,9 +878,24 @@ class PlaybackService : Service() {
         /* 队列清空那次 stopPlayback 会把会话置为失活（为了让 MIUI 不再画空白媒体卡），
            重新开一首时得把它唤回来，否则新歌没有媒体卡、锁屏也没有控制。 */
         safe { session?.isActive = true }
-        safe { mp?.tap?.shutdown() }
-        safe { mp?.release() }
+        /*
+         * 换源时把旧播放器收掉。
+         *
+         * **没 READY 的那只不能同步 release**：它可能正卡在 prepare 的内核 I/O 里
+         * （2026-12-06 华为自停就是这个形状），`ExoPlayer.release()` 会等播放线程
+         * 退出，主线一等同整个服务一起冻住。已经 READY 的播放器线程是活的，
+         * 同步释放能保证旧声音立刻停，不会和新歌叠在一起。
+         */
+        val old = mp
         mp = null
+        if (old != null) {
+            if (prepared) {
+                safe { old.tap.shutdown() }
+                safe { old.release() }
+            } else {
+                releaseDetached(old, "open-replace")
+            }
+        }
 
         /*
          * 每次换歌建一个新的旁路器：它带着上一首的环形缓冲和采样率，
@@ -753,6 +910,9 @@ class PlaybackService : Service() {
         player.setVolume(if (duckedFrom >= 0f) volume * 0.2f else volume)
 
         player.onPrepared = prep@{
+            /* 已经被换掉的旧播放器：迟到的 READY 不能碰当前状态，更不能自己起播 */
+            if (mp !== player) return@prep
+            prepWatch += 1
             prepared = true
             applyPreferredOut(player)
             val dur = player.duration / 1000.0
@@ -809,7 +969,9 @@ class PlaybackService : Service() {
             updateNotif()
             push()
         }
-        player.onCompletion = {
+        player.onCompletion = end@{
+            /* 换歌 / 看门狗摘掉之后才到的曲终：旧播放器的回声，丢弃 */
+            if (mp !== player) return@end
             /*
              * 「播完当前这首就关」优先于预告表：这一首放完就该睡了，
              * 再自动接一首等于定时器白设。
@@ -878,9 +1040,17 @@ class PlaybackService : Service() {
                 }
             }
         }
-        player.onError = { what, extra ->
+        player.onError = err@{ what, extra ->
+            /* 旧播放器迟到的错误：不能拿它去救/停当前这首 */
+            if (mp !== player) return@err
             val net = extra == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
                 extra == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
+            /*
+             * 断网错误**不撤看门狗**：ExoPlayer 会在 NetTolerantPolicy 窗口里自己重试，
+             * 看门狗看到 `netStall` 只会继续等；网回来重新 prepare 之后，如果那次
+             * 装载又卡死，还得靠它收尸。终态错误（403 / 解码失败）才撤。
+             */
+            if (!net) prepWatch += 1
             /*
              * 这一行是排查「在线歌放着放着停了」的唯一线索，必须带全：
              * `code` 分得清 DNS 失败（2001）/ 读超时（2002）/ 403 防盗链（2003），
@@ -906,6 +1076,7 @@ class PlaybackService : Service() {
                 updateNotif()
             } else {
                 /* 403/404（直链过期、防盗链）、解码失败：重试无意义，交前端换源 */
+                prepWatch += 1
                 errorText = "播放失败（$what/$extra）"
                 wantPlay = false
                 push()
@@ -921,7 +1092,8 @@ class PlaybackService : Service() {
                 armErrSkip("$what/$extra")
             }
         }
-        player.onSeekComplete = {
+        player.onSeekComplete = seek@{
+            if (mp !== player) return@seek
             seekingFlag = false
             push()
         }
@@ -929,9 +1101,21 @@ class PlaybackService : Service() {
         try {
             player.setSource(trackPath, trackUrl)
             player.prepareAsync()
+            /*
+             * 从这里开始计时。看门狗只认「这一次 open」：`watch` 对不上、播放器
+             * 已经被换掉、或者已经 READY，都说明它该退场了。
+             */
+            armPrepWatch(player, watch)
         } catch (e: Exception) {
+            /* 连音源都没交出去：不能再让界面停在「准备中」干等（见 PREP_TIMEOUT_MS） */
+            prepWatch += 1
+            val wanted = wantPlay
             errorText = "无法打开音频：${e.message}"
+            wantPlay = false
+            /* 用户本来就没让放（会话恢复的预加载）：别过 15 秒自己接下一首 */
+            if (wanted) armErrSkip("open:${e.javaClass.simpleName}")
             push()
+            updateNotif()
         }
 
         // 时长提示：prepare 之前 duration 还是 0，前端界面先用平台的时长顶着
@@ -1111,15 +1295,30 @@ class PlaybackService : Service() {
     private fun stopPlayback() {
         wantPlay = false
         endedFlag = false
+        /* 播放器要拆了：看门狗和自救定时器都不许再碰它 */
+        prepWatch += 1
+        errSkipSeq += 1
         /* 用户把播放停掉了：耳机再回来也不该自己开始放 */
         resumeOnDeviceBack = false
         /* 队列被清空 / 用户停了：预告作废，别再自己接一首出来 */
         synchronized(prefetch) { prefetch.clear() }
         autoAdvanced = -1
-        safe { mp?.stop() }
-        safe { mp?.tap?.shutdown() }
-        safe { mp?.release() }
+        /*
+         * 和 [open] 同一个道理：没 READY 的播放器可能卡在 prepare 的内核 I/O 里，
+         * `stop()` / `release()` 都会等播放线程，主线程一等同整个服务一起冻住。
+         * 已经 READY 的照旧同步停，保证用户按「停」的这一刻声音就断。
+         */
+        val p = mp
         mp = null
+        if (p != null) {
+            if (prepared) {
+                safe { p.stop() }
+                safe { p.tap.shutdown() }
+                safe { p.release() }
+            } else {
+                releaseDetached(p, "stop")
+            }
+        }
         prepared = false
         trackPath = null
         trackUrl = null
@@ -2743,6 +2942,10 @@ class PlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        /* 服务要没了：迟到的看门狗 / 自救定时器一律不许再拉起播放 */
+        destroyed = true
+        prepWatch += 1
+        errSkipSeq += 1
         stopTick()
         try { unregisterReceiver(screenRx) } catch (_: Exception) { /* 没注册成功 */ }
         try { unregisterReceiver(noisyRx) } catch (_: Exception) { /* 没注册成功 */ }
@@ -2754,9 +2957,22 @@ class PlaybackService : Service() {
         FloatingLyrics.onShownChanged = null
         DynamicIsland.shutdown()
         if (instance === this) instance = null
-        safe { mp?.tap?.shutdown() }
-        safe { mp?.release() }
+        /*
+         * 销毁时同样不能对「没 READY」的播放器同步 release：它可能正卡在
+         * prepare 的内核 I/O 里（见 releaseDetached）。服务反正要走了，
+         * 后台线程慢慢收尸即可。
+         */
+        val p = mp
         mp = null
+        if (p != null) {
+            if (prepared) {
+                safe { p.tap.shutdown() }
+                safe { p.release() }
+            } else {
+                releaseDetached(p, "destroy")
+            }
+        }
+        prepared = false
         session?.release()
         session = null
         super.onDestroy()
