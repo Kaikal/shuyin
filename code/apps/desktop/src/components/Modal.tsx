@@ -19,9 +19,17 @@ interface Props {
   children: React.ReactNode
   footer?: React.ReactNode
   width?: number
+  /**
+   * 能不能关（Esc / 点遮罩 / 右上角 ×）。
+   *
+   * 默认 true。强制更新那类「必须处理完才能继续」的弹窗传 false：
+   * 以前只把「以后再说」藏起来，右上角那颗 × 和点遮罩照样能关，
+   * 用户一点就回到界面继续用旧版本，等于没强制（2026-12-06 实报）。
+   */
+  dismissible?: boolean
 }
 
-export function Modal({ open, title, hint, onClose, children, footer, width = 460 }: Props) {
+export function Modal({ open, title, hint, onClose, children, footer, width = 460, dismissible = true }: Props) {
   const cardRef = useRef<HTMLDivElement>(null)
   /**
    * 最新一次的 onClose。调用方基本都是内联箭头函数，每次渲染都是新引用；
@@ -32,6 +40,9 @@ export function Modal({ open, title, hint, onClose, children, footer, width = 46
    */
   const closeRef = useRef(onClose)
   closeRef.current = onClose
+  /** `dismissible` 同理：Esc 监听只在 open 时挂一次，用 ref 读最新值 */
+  const dismissRef = useRef(dismissible)
+  dismissRef.current = dismissible
 
   /**
    * 退场留白：`open` 已经变 false 了还留它 200ms，让动画把卡片收回去。
@@ -72,6 +83,12 @@ export function Modal({ open, title, hint, onClose, children, footer, width = 46
     }, 30)
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (!dismissRef.current) {
+          /* 强制更新：Esc 也不许关，连事件都别再往下传 */
+          e.preventDefault()
+          e.stopPropagation()
+          return
+        }
         e.stopPropagation()
         closeRef.current()
       }
@@ -96,7 +113,7 @@ export function Modal({ open, title, hint, onClose, children, footer, width = 46
       /* 退场这一帧只负责放动画：遮罩立刻不吃点击，否则关掉后 200ms 里点哪都没反应 */
       data-closing={open ? undefined : 'true'}
       aria-hidden={open ? undefined : true}
-      onPointerDown={e => { if (open && e.target === e.currentTarget) onClose() }}
+      onPointerDown={e => { if (open && dismissible && e.target === e.currentTarget) onClose() }}
     >
       <div
         className="modal-card themed"
@@ -111,9 +128,11 @@ export function Modal({ open, title, hint, onClose, children, footer, width = 46
             <h4 className="modal-title">{title}</h4>
             {hint && <span className="modal-hint">{hint}</span>}
           </div>
-          <button className="icon-btn modal-x" aria-label="关闭" onClick={onClose}>
-            <IconClose width={15} height={15} />
-          </button>
+          {dismissible && (
+            <button className="icon-btn modal-x" aria-label="关闭" onClick={onClose}>
+              <IconClose width={15} height={15} />
+            </button>
+          )}
         </header>
         <div className="modal-body">{children}</div>
         {footer && <footer className="modal-foot">{footer}</footer>}

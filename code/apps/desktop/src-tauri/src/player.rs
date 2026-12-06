@@ -1572,8 +1572,19 @@ impl Player {
                         /* 新的一首已经接上：曲终的静默保活到此结束 */
                         #[cfg(target_os = "ios")]
                         sh.hold_until.store(0, Ordering::SeqCst);
-                        /* 用户/队列又往前走了一首：保活额度重新给满 */
-                        sh.want_play.store(true, Ordering::SeqCst);
+                        /*
+                         * **`want_play` 跟 `autoplay` 走，不能一律置 true。**
+                         *
+                         * `autoplay=false` 只有两种来路：启动恢复上一次的暂停态
+                         * （`restore noAuto`），或者取链途中用户按过暂停。两种都是
+                         * 「用户要的是别出声」。以前这里无条件置 true，后台那套
+                         * 「状态式静默保活」就会把 AudioUnit 又拉起来渲染静音——
+                         * 卡片明明推的是暂停（rate=0），iOS 却因为进程真的在出声，
+                         * 把灵动岛/锁屏画成播放态（2026-12-06 实报：强杀重开再回
+                         * 桌面，岛显示在播、实际没声音）。保活只该服务「用户要听、
+                         * 但链还没到」。
+                         */
+                        sh.want_play.store(autoplay, Ordering::SeqCst);
                         sh.hold_spent.store(false, Ordering::SeqCst);
                         /* 新的一首要出声：暂停保活也到此结束 */
                         sh.pause_hold_until.store(0, Ordering::SeqCst);
@@ -2611,12 +2622,19 @@ impl Player {
                          * 「这首歌放了五秒就没了，然后卡住」。
                          *
                          * 这里先拿**同一个源**从断点重开，连断两次才认命往下走。
-                         * 门槛（≤45 秒的歌不管、前 3 秒不管、离结尾还差 15 秒以上）
-                         * 是照着「真歌不会这样收尾」定的，正常的短歌/彩蛋不受影响。
+                         * 门槛（≤45 秒的歌不管、离结尾还差 15 秒以上）是照着
+                         * 「真歌不会这样收尾」定的，正常的短歌/彩蛋不受影响。
+                         *
+                         * **别再要求「至少播过 3 秒」**：2026-12-06 又抓到两连跳
+                         * `end idx=1 pos=1.83/215.00` → `auto -> idx=2` →
+                         * `end idx=2 pos=1.06/158.00` → `auto -> idx=3`。两首都只响
+                         * 一两秒就报 EOF（拉流被服务端提前关掉），旧门槛把它们当成
+                         * 真曲终，于是一首接一首地跳。真歌不会在一两秒处结束：只要
+                         * 离结尾还差 15 秒以上，就按断流处理，先同曲续播。
                          */
                         {
                             let idx0 = sh.index.load(Ordering::SeqCst);
-                            let short = dur0 > 45.0 && pos0 > 3.0 && pos0 + 15.0 < dur0;
+                            let short = dur0 > 45.0 && pos0 + 15.0 < dur0;
                             if short {
                                 let n = {
                                     let mut g = sh.short_end.lock().unwrap_or_else(|e| e.into_inner());

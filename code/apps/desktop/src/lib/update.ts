@@ -109,10 +109,26 @@ export async function autoCheckUpdate(): Promise<UpdateInfo | null> {
   if (Date.now() - last < CHECK_GAP) return null
   const info = await fetchUpdate()
   if (!info) return null
-  void settings.set(KEYS.updateLastAt, Date.now())
+  /*
+   * **强制更新不记「上次检查时间」。**
+   *
+   * 记了的话，用户发现弹窗关不掉就强杀重开：3 分钟内的自动检查会被
+   * `CHECK_GAP` 挡掉，这一整个会话都不再弹，等于留了一条绕过强制的路。
+   * 非强制（或已经是最新版）照常记，避免频繁出网。
+   */
+  if (!(info.force && info.has_update)) {
+    void settings.set(KEYS.updateLastAt, Date.now())
+  }
   if (!info.has_update) return null
-  const skip = (await settings.get<string>(KEYS.updateSkip)) ?? ''
-  if (skip === info.latest) return null
+  /*
+   * 强制更新不看 `update.skip`：以前用户点过「以后再说」，这一版就再也不弹，
+   * 哪怕后来服务端把它改成了强制（2026-12-06 实报：force 了但用户早先点过
+   * 以后再说，启动时根本不弹）。强制就是必须处理，旧记录不作数。
+   */
+  if (!info.force) {
+    const skip = (await settings.get<string>(KEYS.updateSkip)) ?? ''
+    if (skip === info.latest) return null
+  }
   return info
 }
 

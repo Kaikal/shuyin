@@ -579,6 +579,8 @@ export function App() {
     if (!bridge.isNative) return
     let stop = false
     const timers = [4000, 13_000, 35_000].map(ms => window.setTimeout(() => {
+      /* 已经弹过（尤其是强制更新）就别再出网了，后面的重试是给「前一次没查成」留的 */
+      if (stop) return
       void autoCheckUpdate().then(i => {
         if (stop || !i) return
         stop = true
@@ -1130,8 +1132,19 @@ export function App() {
       {/* 发现新版本：启动时查一次，弹应用内弹窗（不是系统白框） */}
       <UpdateDialog
         info={upd}
-        onSkip={() => { if (upd) void skipVersion(upd.latest); setUpd(null) }}
-        onGo={() => { if (upd) void openDownload(upd.url); setUpd(null) }}
+        onSkip={() => {
+          if (!upd) return
+          /* 强制更新：任何「关闭」都不生效（× / 遮罩 / Esc 已在 Modal 里挡掉） */
+          if (upd.force) return
+          void skipVersion(upd.latest)
+          setUpd(null)
+        }}
+        /*
+         * 强制更新：打开下载页**不关弹窗**。
+         * 以前点「立即更新」就把弹窗收掉，用户从浏览器回来照样能用旧版本，
+         * 强制更新等于没做（2026-12-06 实报）。
+         */
+        onGo={() => { if (upd) void openDownload(upd.url); if (!upd?.force) setUpd(null) }}
       />
       <TrackDetail
         track={detail}

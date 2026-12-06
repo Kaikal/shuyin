@@ -100,6 +100,8 @@ export function UpdateDialog({
       open
       title={`发现新版本 v${info.latest}`}
       hint={`当前 v${info.current}${info.date ? ` · 新版发布于 ${info.date}` : ''}`}
+      /* 强制更新：× / 点遮罩 / Esc 全部禁用；下载中也别让人中途关掉 */
+      dismissible={!info.force && !busy}
       onClose={busy ? () => {} : onSkip}
       width={470}
       footer={<>
