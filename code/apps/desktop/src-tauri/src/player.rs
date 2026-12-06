@@ -1013,6 +1013,12 @@ pub struct PlayerSnapshot {
     /// 两端通吃；这个结构体整体是 camelCase，所以这里单独 rename。
     #[serde(rename = "sleep_track")]
     pub sleep_track: bool,
+    /// 正在重建输出流（iOS 拔耳机 / 蓝牙改道 / 被打断后恢复）。
+    ///
+    /// 前端「按了播放到底响了没有」的回查据此放宽等待：重建 + 重新缓冲本来
+    /// 就要好几秒，900ms 就判死会把刚起来的播放推倒重来（用户看到的正是
+    /// 「点播放又自动暂停、又从头加载」）。
+    pub rebuilding: bool,
 }
 
 /// 前端事先递过来的「接下来几首」直链。
@@ -1216,6 +1222,34 @@ pub struct Shared {
     /// `sink.play()` 照样让进度往前走，用户看到的却是「锁屏显示在播、一点声没有」
     /// （2026-12-05 用户实测）。重建流（= 重启应用做的那件事）是唯一可靠解法。
     pub route_flapped: AtomicBool,
+    /// 最近一次**重建输出流**的时刻（Unix 毫秒，0 = 没重建过）。
+    ///
+    /// 重建流（拔耳机 / 蓝牙改道 / 恢复播放时发现流是死的）会重配音频会话，
+    /// iOS 会为此发一条「会话被打断」的中断通知——**那是我们自己引起的**。
+    /// 中断处理那条路会 `pause_now()` 真停输出，于是「点播放 → 重建 → 被自己的
+    /// 中断停掉 → 前端判定 resume 死了 → 重新加载 → 又是 master 全量下载」，
+    /// 用户看到的就是「点播放又自动暂停，反反复复」（2026-12-06 实报：
+    /// 「山风山风等等我」那首点了播放自动暂停，循环好几次）。
+    ///
+    /// 重建窗口内来的中断**不算数**：不暂停、不标记「被打断」。
+    pub rebuild_at: AtomicU64,
+    /// 此刻正在重建输出流（见 [`Shared::rebuild_at`]）。
+    ///
+    /// 和 `rebuild_at` 分开：这里要的是「精确的进行中」，中断观察据此忽略
+    /// 自己引起的那一下；`rebuild_at` 留给前端的状态帧放宽判死窗口。
+    pub rebuilding: AtomicBool,
+    /// 最近一次**锁屏上一曲/下一曲**已经切向哪一首（`usize::MAX` = 没有挂起）。
+    ///
+    /// 卡上的歌名现在会**立刻**换成目标曲（用户报「不马上换信息就像没点成功」），
+    /// 但引擎还在放上一首，`sh.index` 还没动。这期间用户再按一次下一曲，
+    /// 不能还从旧下标算，否则两下只前进一首、中间那首被跳过。
+    pub relay_target: AtomicUsize,
+    /// 最近播过的那几首的音源（index → 直链/本地路径），给锁屏「上一曲」用。
+    ///
+    /// 上一曲的目标歌刚刚还在响，它那条地址我们已经拿到过（预告表递来的，
+    /// 或原生自己现场取的链）。记一份，上一曲就能**立刻**切过去——不必再等一次
+    /// 取链（真机上能等 9 秒，用户看着像没点成功：2026-12-06 实报）。
+    pub recent_src: Mutex<Vec<(usize, TrackSrc)>>,
 }
 
 impl Default for Shared {
@@ -1260,7 +1294,23 @@ impl Default for Shared {
             stream_running: AtomicBool::new(true),
             app_bg: AtomicBool::new(false),
             route_flapped: AtomicBool::new(false),
+            rebuild_at: AtomicU64::new(0),
+            rebuilding: AtomicBool::new(false),
+            relay_target: AtomicUsize::new(usize::MAX),
+            recent_src: Mutex::new(Vec::new()),
         }
+    }
+}
+
+/// 重建输出流时的「进行中」标记，离开作用域自动清掉。
+///
+/// 音频线程里 `RebuildStream` 那条分支有很多出口（没有当前曲目、加载失败、
+/// 解码器 panic……），手写每条 `store(false)` 漏一个就永远停在「正在重建」，
+/// 之后所有真中断都会被忽略。RAII 最稳。
+struct RebuildGuard<'a>(&'a AtomicBool);
+impl Drop for RebuildGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -1530,6 +1580,14 @@ impl Player {
                          */
                         if sh.audio_interrupted.swap(false, Ordering::SeqCst) {
                             crate::smtc::ensure_session();
+                            /*
+                             * 顺手也打上「正在重建」：新建 AudioUnit 同样会让
+                             * iOS 回一条「会话被打断」，不挡住的话这次换歌
+                             * 会被自己那条中断停掉（见 `Player::rebuilding_now`）。
+                             */
+                            sh.rebuild_at.store(now_ms(), Ordering::SeqCst);
+                            sh.rebuilding.store(true, Ordering::SeqCst);
+                            let _rebuild_guard = RebuildGuard(&sh.rebuilding);
                             match OutputStreamBuilder::open_default_stream() {
                                 Ok(ns) => {
                                     stream = ns;
@@ -1574,6 +1632,10 @@ impl Player {
                         let failed: Option<String> = match loaded {
                             Ok(Ok(s)) => {
                                 sh.index.store(index, Ordering::SeqCst);
+                                /* 记下这首的地址：锁屏「上一曲」要立刻切回来，别再等取链 */
+                                remember_src(&sh, index, src.clone());
+                                /* 声音已经换到这首：挂起的 relay 目标作废 */
+                                sh.relay_target.store(usize::MAX, Ordering::SeqCst);
                                 sh.remote.store(remote, Ordering::SeqCst);
                                 *sh.track.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
 
@@ -2027,6 +2089,15 @@ impl Player {
                     Ok(Cmd::RebuildStream { resume, start_at }) => {
                         /* 新流是「活的」：暂停保活到此结束（旧流反正已经扔了） */
                         sh.pause_hold_until.store(0, Ordering::SeqCst);
+                        /*
+                         * 先打「正在重建」的记号：重配音频会话会引出一条
+                         * 「会话被打断」，中断观察要先看见这枚记号才会忽略它
+                         * （见 `Player::rebuilding_now` 与 smtc 的 Began 分支）。
+                         * `_rebuild_guard` 离开作用域自动清掉，`continue` 也覆盖。
+                         */
+                        sh.rebuild_at.store(now_ms(), Ordering::SeqCst);
+                        sh.rebuilding.store(true, Ordering::SeqCst);
+                        let _rebuild_guard = RebuildGuard(&sh.rebuilding);
                         /*
                          * iOS 音频被别的 App / 来电打断后：系统把我们的 AudioUnit
                          * 停了，cpal 不会自己重启，rodio 的 `sink.play()` 又只改
@@ -2721,6 +2792,14 @@ impl Player {
         if let Ok(mut c) = self.shared.chain.lock() {
             *c = payload;
         }
+        /*
+         * 换队列 = 另一条时间线：上一轮挂起的上下曲目标、最近播过的地址
+         * 都按旧下标算的，留着会让「上一曲」跳到新队列里一首不相干的歌。
+         */
+        self.shared.relay_target.store(usize::MAX, Ordering::SeqCst);
+        if let Ok(mut v) = self.shared.recent_src.lock() {
+            v.clear();
+        }
     }
 
     /// 换一份预告表（前端在「当前这首已经在放」之后递过来）。
@@ -2862,6 +2941,21 @@ impl Player {
             || self.shared.route_flapped.load(Ordering::SeqCst)
     }
 
+    /// 此刻是不是正在重建输出流（或刚重建完的那一小段）。
+    ///
+    /// 重建会重配音频会话，iOS 会为此回调一条「被打断」。那条路本来要
+    /// `pause_now()` 把刚起来的播放停掉——它分不清「系统真打断」和
+    /// 「我们自己重建」。这里给它一个判据：重建开始后的一小段时间里来的
+    /// 中断一律忽略（`rebuilding` 精确覆盖进行中，`rebuild_at` 兜住
+    /// 「刚重建完、回调才到」的尾部）。
+    pub fn rebuilding_now(&self) -> bool {
+        if self.shared.rebuilding.load(Ordering::SeqCst) {
+            return true;
+        }
+        let at = self.shared.rebuild_at.load(Ordering::SeqCst);
+        at > 0 && now_ms().saturating_sub(at) < 2500
+    }
+
     /// 输出口变了（拔耳机 / 蓝牙断开 / 重新接上）：下次 resume 重建输出流。
     ///
     /// 由 250ms 心跳轮询调用，见 `smtc::route_flap`。
@@ -2891,7 +2985,22 @@ impl Player {
              */
             let interrupted = self.shared.audio_interrupted.swap(false, Ordering::SeqCst);
             let flapped = self.shared.route_flapped.swap(false, Ordering::SeqCst);
-            if interrupted || flapped {
+            /*
+             * **暂停状态下输出口变了：不必重建。**
+             *
+             * 暂停时输出流本来就是停的（`stream.pause_stream()`），插拔耳机 /
+             * 连上蓝牙只是把「下次从哪个口出声」换了。这时候直接 resume，
+             * 系统会按当前输出口把流拉起来——重建反而要重配音频会话，
+             * iOS 会因此回一条「会话被打断」：Begans 那条路把刚起来的播放
+             * 又停掉，前端判定 resume 死了 → 重新加载 → 再重建……用户看到的
+             * 就是「点播放又自动暂停，反反复复」（2026-12-06 实报：暂停时连上
+             * 蓝牙，「山风山风等等我」点了好几次都这样）。
+             *
+             * 只有「**正在播** + 输出口变了」才需要重建（那时旧流确实还在跑，
+             * 但声音被改道 / 硬件参数对不上）。
+             */
+            let playing = self.shared.playing.load(Ordering::SeqCst);
+            if interrupted || (flapped && playing) {
                 let at = {
                     let (p, _) = *self.shared.played.lock().unwrap_or_else(|e| e.into_inner());
                     p
@@ -2899,6 +3008,11 @@ impl Player {
                 log_line(&format!(
                     "resume -> rebuild stream (interrupted={interrupted} route_flapped={flapped}) at={at:.1}"
                 ));
+                /*
+                 * 先把「正在重建」的窗口打开，再动音频会话：
+                 * `ensure_session_hard` 这一下本身就可能引来中断。
+                 */
+                self.shared.rebuild_at.store(now_ms(), Ordering::SeqCst);
                 /* 会话可能已经是「active 但没声」的状态：强制再要一次 */
                 crate::smtc::ensure_session_hard();
                 let _ = self.tx.send(Cmd::RebuildStream { resume: true, start_at: at });
@@ -3043,6 +3157,7 @@ impl Player {
             relayed: sh.relayed.load(Ordering::SeqCst),
             sleep,
             sleep_track,
+            rebuilding: sh.rebuilding.load(Ordering::SeqCst),
         }
     }
 }
@@ -3191,6 +3306,59 @@ enum Dir {
     Prev,
 }
 
+/// 记一份「这首的地址」。只留最近 [`RECENT_SRC_MAX`] 首，够上一曲切回来即可。
+fn remember_src(sh: &Shared, index: usize, src: TrackSrc) {
+    if let Ok(mut v) = sh.recent_src.lock() {
+        v.retain(|(i, _)| *i != index);
+        v.push((index, src));
+        let n = v.len();
+        if n > RECENT_SRC_MAX {
+            v.drain(0..n - RECENT_SRC_MAX);
+        }
+    }
+}
+
+const RECENT_SRC_MAX: usize = 12;
+
+/// 手里现成的音源：预告表里这首（已取好的直链）或最近刚播过的同一首。
+///
+/// 锁屏点「下一首」时，预告表通常已经把接下来几首的直链递过来了；「上一首」
+/// 则是刚刚还在响的那首，地址记在 `recent_src` 里。两条都用现成的，
+/// 不必再走一次 1~9 秒的现场取链——用户点下去就能听到切换，不会以为没点中
+/// （2026-12-06 实报：锁屏上一曲/下一曲延时高，像没点成功）。
+fn ready_src(sh: &Shared, index: usize) -> Option<(TrackSrc, f64)> {
+    /* 预告表：把同下标那一项取走（别的还留给曲终/后续 next 用） */
+    if let Ok(mut q) = sh.prefetch.lock() {
+        if let Some(pos) = q.iter().position(|p| p.index == index) {
+            let it = q[pos].clone();
+            let src = match (&it.url, &it.path) {
+                (Some(u), _) if !u.is_empty() => Some(TrackSrc::Url(u.clone())),
+                (_, Some(p)) if !p.is_empty() && std::path::Path::new(p).is_file() => {
+                    Some(TrackSrc::File(p.clone()))
+                }
+                _ => None,
+            };
+            if let Some(s) = src {
+                q.remove(pos);
+                return Some((s, it.duration));
+            }
+        }
+    }
+    /* 最近播过的同一首（典型是「上一曲」）：地址还是热的 */
+    if let Ok(v) = sh.recent_src.lock() {
+        if let Some((_, s)) = v.iter().rev().find(|(i, _)| *i == index) {
+            let ok = match s {
+                TrackSrc::File(p) => std::path::Path::new(p).is_file(),
+                TrackSrc::Url(u) => !u.is_empty(),
+            };
+            if ok {
+                return Some((s.clone(), 0.0));
+            }
+        }
+    }
+    None
+}
+
 /// 系统媒体卡片（锁屏 / 控制中心）换到这一首。
 ///
 /// `card_for` 是**原生自己接歌**的唯一收口（直链表接上的、现场取链接上的都走这里），
@@ -3337,12 +3505,21 @@ const RELAY_RETRY_SECS: u64 = 15;
 /// 返回 true = 已经安排上了（同步放本地文件，或起了取链线程），调用方不要再置
 /// `ended`；返回 false = 接不上（没有原料 / 没有宿主），退回老路等前端醒来。
 fn relay_next(sh: &Arc<Shared>, tx: &Sender<Cmd>) -> bool {
-    relay_dir(sh, tx, 0, Dir::Next)
+    let ok = relay_dir(sh, tx, 0, Dir::Next, true);
+    if !ok {
+        /* 没安排上：挂起目标作废，下一轮从引擎真实下标重新算 */
+        sh.relay_target.store(usize::MAX, Ordering::SeqCst);
+    }
+    ok
 }
 
 /// 锁屏 / 控制中心按「上一曲」：同一条 relay 通道，方向反过来。
 fn relay_prev(sh: &Arc<Shared>, tx: &Sender<Cmd>) -> bool {
-    relay_dir(sh, tx, 0, Dir::Prev)
+    let ok = relay_dir(sh, tx, 0, Dir::Prev, true);
+    if !ok {
+        sh.relay_target.store(usize::MAX, Ordering::SeqCst);
+    }
+    ok
 }
 
 /// `skip` = 跳过窗口里的前几首（取链失败后接着往后试，见下方失败分支）。
@@ -3351,11 +3528,34 @@ fn relay_prev(sh: &Arc<Shared>, tx: &Sender<Cmd>) -> bool {
 /// 静音，再也不往下走了」——后台连着放几小时，撞上一首坏的概率并不低。
 /// 宁可跳过那一首，也不能让整条链断掉。
 fn relay_from(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize) -> bool {
-    relay_dir(sh, tx, skip, Dir::Next)
+    let ok = relay_dir(sh, tx, skip, Dir::Next, false);
+    if !ok {
+        sh.relay_target.store(usize::MAX, Ordering::SeqCst);
+    }
+    ok
 }
 
-fn relay_dir(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize, dir: Dir) -> bool {
-    let cur = sh.index.load(Ordering::SeqCst);
+/// `announce` = 这一轮是**用户按的**上一曲/下一曲（不是曲终自动接）。
+///
+/// 用户按的那一下要「立刻换卡」给反馈；曲终自动接没人盯着，卡等真的接上再换，
+/// 免得取链失败时卡在几个候选曲之间来回跳。
+fn relay_dir(
+    sh: &Arc<Shared>,
+    tx: &Sender<Cmd>,
+    skip: usize,
+    dir: Dir,
+    announce: bool,
+) -> bool {
+    /*
+     * 从哪一首往后数。
+     *
+     * 正常情况是引擎当前下标；但上一轮 relay 已经把卡换成目标曲、声音还在路上
+     * 时，`sh.index` 仍是旧歌。这时候用户再按一次下一曲，必须从**挂起的目标**
+     * 往后数，否则两下只前进一首、中间那首被跳过（2026-12-05 实报）。
+     */
+    let engine_cur = sh.index.load(Ordering::SeqCst);
+    let pending = sh.relay_target.load(Ordering::SeqCst);
+    let cur = if pending != usize::MAX { pending } else { engine_cur };
     if cur == usize::MAX {
         return false;
     }
@@ -3407,6 +3607,40 @@ fn relay_dir(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize, dir: Dir) -> bool 
      */
     sh.load_gen.fetch_add(1, Ordering::SeqCst);
 
+    /*
+     * **手里已有这首的地址就直接换：不再现场取链。**
+     *
+     * · 下一首：预告表已经把接下来几首的直链递过来了（`PrefetchItem.url`）；
+     * · 上一首：刚才还在响，地址记在 `recent_src` 里。
+     *
+     * 两条都是「点下去就换」，把锁屏上下曲从 1~9 秒的等待变成一瞬间
+     * （2026-12-06 实报：点了迟迟不换歌，像没点成功）。
+     */
+    if let Some((src, dur)) = ready_src(sh, item.index) {
+        /*
+         * 卡上的歌名**立刻**换成目标曲（用户 2026-12-06：「点上一曲下一曲延时有点高，
+         * 不能点了立马切换歌曲信息，就会让人误以为没点成功」）。`mark_pending`
+         * 让心跳别拿旧位置覆盖这张新卡；`Cmd::Play` 落地、`sh.index` 换过去后自动解封。
+         */
+        sh.relay_target.store(item.index, Ordering::SeqCst);
+        crate::smtc::mark_pending(engine_cur);
+        card_for(&item);
+        sh.auto.store(-1, Ordering::SeqCst);
+        sh.relayed.store(item.index as i64, Ordering::SeqCst);
+        let d = if dur > 0.0 { dur } else { item.duration };
+        log_line(&format!("relay(ready) -> idx={} \"{}\"", item.index, item.title));
+        let _ = tx.send(Cmd::Play {
+            src,
+            index: item.index,
+            duration_hint: d,
+            start_at: 0.0,
+            autoplay: true,
+            /* 锁屏上下曲：内部动作，不带代号 */
+            epoch: 0,
+        });
+        return true;
+    }
+
     // 本地文件 / 整曲缓存：不用取链，直接接
     //
     // 前端递过来的 `path` 只是「递表那一刻」的快照。整张歌单只递一次之后，
@@ -3431,7 +3665,8 @@ fn relay_dir(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize, dir: Dir) -> bool 
          * 的秒数；不挡住的话，刚归零的卡一秒后又被推回上一首的位置——用户
          * 2026-12-05 报的「锁屏点下一首，进度条不归零」就是这个。
          */
-        crate::smtc::mark_pending(cur);
+        crate::smtc::mark_pending(engine_cur);
+        sh.relay_target.store(item.index, Ordering::SeqCst);
         /*
          * **auto / relayed 互斥。**
          *
@@ -3477,22 +3712,25 @@ fn relay_dir(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize, dir: Dir) -> bool 
     }
 
     /*
-     * **卡上的歌名等真的接上了再换。**
+     * **取链这几秒：卡先换，声音还在路上。**
      *
-     * 取链要 1~9 秒，这期间引擎还在播上一首。以前是**先换卡**（图的是「别让
-     * 卡停在上一首，看起来像卡住了」），于是那几秒里卡上写的是新歌、耳朵里响的
-     * 还是旧歌——用户看到的就是「歌名和歌曲信息对不上」（2026-12-05 实报：
-     * 「我点了上一首，就发现歌名和歌曲信息对不上」）。
+     * 2026-12-05 那版是「等取到链再换卡」，为的是不出现「卡上写新歌、耳朵里还是
+     * 旧歌」。但真机上取链要 1~9 秒，用户 2026-12-06 的反馈是：「点上一曲下一曲
+     * 延时有点高，不能点了立马切换歌曲信息，就会让人误以为没点成功」。
      *
-     * 而且这段时间里引擎的下标还是旧的：用户再按一次下一曲，是从**旧歌**算的
-     * 「下一首」→ 中间那首被跳过（那一轮日志里 next 从 10 直接跳到了 11）。
-     *
-     * 现在统一成「声音换了，卡才换」：卡和耳朵里永远是同一首，下标也跟着
-     * 声音走（`Cmd::Play` 一落地 `sh.index` 就变了）。
+     * 所以改成：**按下去卡就换**，`mark_pending` 让进度条停在 0、不被旧歌的
+     * 位置盖回去；取到链、探活过了才真正出声。连按两次的「中间那首被跳过」由
+     * `relay_target` 解决——第二次从挂起的目标往后数，而不是从引擎的旧下标。
      *
      * 只动卡片、不动 `relayed` 的那条规矩仍然成立（取链失败时前端不该按
-     * 「原生接到了第 N+1 首」对齐过队列）。
+     * 「原生接到了第 N+1 首」对齐过队列）；整轮全废时 `relay_fail` 会把卡退回
+     * 实际在播那一首。
      */
+    sh.relay_target.store(item.index, Ordering::SeqCst);
+    if announce {
+        crate::smtc::mark_pending(engine_cur);
+        card_for(&item);
+    }
 
     let sh2 = sh.clone();
     let tx2 = tx.clone();
@@ -3543,7 +3781,7 @@ fn relay_dir(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize, dir: Dir) -> bool 
                                 "relay 试听片段跳过 idx={} \"{}\" ({:.0}s/{:.0}s)",
                                 item.index, item.title, p.duration, item.duration
                             ));
-                            relay_fail(sh2, tx2, gen, skip, dir);
+                            relay_fail(sh2, tx2, gen, skip, dir, announce);
                             return;
                         }
                         sh2.auto.store(-1, Ordering::SeqCst);
@@ -3583,17 +3821,17 @@ fn relay_dir(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize, dir: Dir) -> bool 
                             "relay 探活太短 idx={} {} got={}B",
                             item.index, item.title, p.got
                         ));
-                        relay_fail(sh2, tx2, gen, skip, dir);
+                        relay_fail(sh2, tx2, gen, skip, dir, announce);
                     }
                     Err(e) => {
                         log_line(&format!("relay 探活失败 idx={} {e}", item.index));
-                        relay_fail(sh2, tx2, gen, skip, dir);
+                        relay_fail(sh2, tx2, gen, skip, dir, announce);
                     }
                 }
             }
             Err(e) => {
                 log_line(&format!("relay 失败 idx={} {e}", item.index));
-                relay_fail(sh2, tx2, gen, skip, dir);
+                relay_fail(sh2, tx2, gen, skip, dir, announce);
             }
         }
     });
@@ -3604,7 +3842,7 @@ fn relay_dir(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize, dir: Dir) -> bool 
 ///
 /// 抽出来是因为「取链失败」和「取到了但探活不过」走的是同一条退路，
 /// 早先只有前者会往后跳，后者会拿着一条废链硬播。
-fn relay_fail(sh: Arc<Shared>, tx: Sender<Cmd>, gen: u64, skip: usize, dir: Dir) {
+fn relay_fail(sh: Arc<Shared>, tx: Sender<Cmd>, gen: u64, skip: usize, dir: Dir, announce: bool) {
     if sh.load_gen.load(Ordering::SeqCst) != gen {
         return;
     }
@@ -3616,7 +3854,7 @@ fn relay_fail(sh: Arc<Shared>, tx: Sender<Cmd>, gen: u64, skip: usize, dir: Dir)
      * 方向要跟着传：按「上一曲」时撞上一首没资源的，该继续往前找，
      * 不能反手往后面跳——用户点的是 ⏮。
      */
-    if skip < RELAY_SKIP_MAX && relay_dir(&sh, &tx, skip + 1, dir) {
+    if skip < RELAY_SKIP_MAX && relay_dir(&sh, &tx, skip + 1, dir, announce) {
         return;
     }
     sh.ended.store(true, Ordering::SeqCst);
@@ -3636,6 +3874,8 @@ fn relay_fail(sh: Arc<Shared>, tx: Sender<Cmd>, gen: u64, skip: usize, dir: Dir)
          * 「点了一下下一首，播放被重置了」。换歌挂起记号也在这里解封。
          */
         crate::smtc::clear_pending();
+        /* 整轮全废：挂起的目标也作废，下一轮从引擎真实下标重新算 */
+        sh.relay_target.store(usize::MAX, Ordering::SeqCst);
         let cur = sh.index.load(Ordering::SeqCst);
         let hit = sh
             .chain

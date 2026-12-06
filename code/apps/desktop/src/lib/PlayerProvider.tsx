@@ -265,6 +265,8 @@ type LiveProbe = {
   index?: number
   playing?: boolean
   want?: boolean
+  /** 原生正在重建输出流（iOS 拔耳机 / 蓝牙改道 / 被打断后恢复） */
+  rebuilding?: boolean
   trackPath?: string | null
   trackUrl?: string | null
   track_path?: string | null
@@ -4071,6 +4073,21 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       if (hasSrc && tries < 2) {
         tries += 1
         resumeGuard.current = window.setTimeout(check, 1200)
+        return
+      }
+      /*
+       * **原生正在重建输出流：再给它一点时间。**
+       *
+       * iOS 拔耳机 / 蓝牙改道 / 被打断之后，resume 会走「重建输出流」那条路：
+       * 重配会话 + 重新缓冲在线音频，真机上要好几秒。以前这里 900ms + 两次
+       * 1.2s 就判「resume 死了」，把正在重建的播放推倒重来 → 又一次取链
+       * → 又一次重建，用户听到的就是「点播放又自动暂停，反反复复」。
+       * 重建有原生的 `rebuilding` 真值，最多再多等 4×1.5s。
+       */
+      const rebuilding = live?.rebuilding === true
+      if (rebuilding && tries < 4) {
+        tries += 1
+        resumeGuard.current = window.setTimeout(check, 1500)
         return
       }
       void bridge.trace(`resumefail idx=${index} at=${at.toFixed(1)} live=${live ? 1 : 0}`

@@ -867,6 +867,28 @@ mod apple {
                         // Began：别跟系统抢，先自己停，并记下「输出流已被系统打断」
                         1 => {
                             /*
+                             * **正在重建输出流：这条中断是我们自己引起的。**
+                             *
+                             * 重建要重新配置音频会话（`setActive` / 新建 AudioUnit），
+                             * iOS 会回一条 `AVAudioSessionInterruptionNotification`。
+                             * 照下面那条路 `pause_now()`，刚起来的播放当场被停掉；
+                             * 前端 900ms 回查判「resume 死了」→ 重新加载 → 又重建
+                             * → 又一条中断……用户看到的就是「点播放又自动暂停，
+                             * 反复好几次」（2026-12-06「山风山风等等我」实报）。
+                             *
+                             * 这里只忽略「重建进行中 / 刚结束」的那一小段，
+                             * 真来电 / 别的 App 抢会话会落在窗口之外，照常处理。
+                             */
+                            if let Some(p) = app2.try_state::<crate::player::Player>() {
+                                if p.rebuilding_now() {
+                                    crate::append_log(
+                                        &app2,
+                                        "interruption: began during rebuild -> ignored",
+                                    );
+                                    return;
+                                }
+                            }
+                            /*
                              * 收画中画窗也会让音频会话「中断」一下（AVKit 终止
                              * PiP 播放）。那不是来电/别人抢音频，暂停了音乐就是
                              * 用户说的「关桌面歌词，歌停了」（2026-11-29）。

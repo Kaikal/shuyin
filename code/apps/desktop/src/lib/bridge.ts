@@ -235,6 +235,8 @@ export interface PlayerStateSnapshot {
   relayed?: number
   /** 原生手里「下一首预告表」还剩几首 */
   pf?: number
+  /** 原生正在重建输出流（iOS 拔耳机 / 蓝牙改道 / 被打断后恢复） */
+  rebuilding?: boolean
 }
 
 export interface ScanProgressPayload {
