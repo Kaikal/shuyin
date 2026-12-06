@@ -9,11 +9,11 @@
 
 | | 版本 | 形态 |
 |---|---|---|
-| Windows | `1.0.0` | Tauri 2 + Rust 后端（rodio + symphonia），安装包约 6 MB |
-| Android 手机 / 平板 | `1.0.0` | Kotlin + WebView 壳，约 4 MB |
-| Android 车机 | `1.0.0` | 同壳横向版（`cn.shuyin.player.car`，可与手机版共存） |
-| iPhone | `1.0.0` | 同一套 Tauri 壳，未签名 IPA，需自签名 |
-| macOS | `1.0.0` | Apple 芯片与 Intel 通用，与 Windows 同架构 |
+| Windows | `1.0.2` | Tauri 2 + Rust 后端（rodio + symphonia），安装包约 6 MB |
+| Android 手机 / 平板 | `1.0.2` | Kotlin + WebView 壳，约 4 MB |
+| Android 车机 | `1.0.2` | 同壳横向版（`cn.shuyin.player.car`，可与手机版共存） |
+| iPhone | `1.0.2` | 同一套 Tauri 壳，未签名 IPA，需自签名 |
+| macOS | `1.0.2` | Apple 芯片与 Intel 通用，与 Windows 同架构 |
 
 ## 下载
 
@@ -33,6 +33,15 @@
 | `shuyin-windows-<版本>.exe` | Windows 安装包（未签名，SmartScreen 提示「未知发布者」时选「更多信息 → 仍要运行」） |
 | `shuyin-ios-<版本>.ipa` | iPhone 未签名包（Sideloadly / 爱思助手 / AltStore 自签，7 天有效期） |
 | `shuyin-macos-<版本>.dmg` | macOS 未签名包（首次打开右键 →「打开」） |
+
+## 最近更新
+
+**1.0.2**（2026-12-06）
+
+- 锁屏 / 媒体键切上一曲、下一曲：歌曲信息当场切换，取链期间先停住上一首，不会再出现「信息换了、声音还是上一首」
+- 点播放又自动暂停反复好几次：重建输出流期间自己引起的中断不再把播放停掉
+- 锁屏切歌更快：下一首优先用预告表里已取好的直链，上一首用刚播过的地址，不再现场等 1~9 秒
+- 关闭正式版的实时日志镜像，不再往歌曲下载目录写日志；需要时仍可在设置页导出日志
 
 ## 功能
 
