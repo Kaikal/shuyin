@@ -1,18 +1,17 @@
 {
-  "version": "1.0.2",
-  "android": "1.0.2",
-  "car": "1.0.2",
+  "version": "1.0.3",
+  "android": "1.0.3",
+  "car": "1.0.3",
   "date": "2026-12-06",
   "notes": [
-    "锁屏 / 媒体键切上一曲、下一曲：歌曲信息当场切换，取链期间先停住上一首，不会再出现「信息换了、声音还是上一首」",
-    "点播放又自动暂停反复好几次：重建输出流期间自己引起的中断不再把播放停掉",
-    "锁屏切歌更快：下一首优先用预告表里已取好的直链，上一首用刚播过的地址，不再现场等 1~9 秒",
-    "关闭正式版的实时日志镜像，不再往歌曲下载目录写日志；需要时仍可在设置页导出日志"
+    "暂停时灵动岛 / 锁屏不再误显示「正在播放」：启动恢复暂停态时不再偷偷拉起音频输出",
+    "在线曲目被服务端提前掐断时不再一首接一首地连跳，先按同一首断点续播，连断两次才接下一首",
+    "强制更新现在真的拦得住：Esc、点遮罩、右上角关闭全部失效，重启应用仍会继续提示"
   ],
   "url": "https://shuyin.pages.dev/#download",
-  "android_url": "https://gitee.com/ghpgitee/shuyin-update/releases/download/v1.0.2/shuyin-android-1.0.2.apk",
-  "android_url_alt": "https://github.com/Kaikal/shuyin/releases/download/v1.0.2/shuyin-android-1.0.2.apk",
-  "car_url": "https://gitee.com/ghpgitee/shuyin-update/releases/download/v1.0.2/shuyin-car-1.0.2.apk",
-  "car_url_alt": "https://github.com/Kaikal/shuyin/releases/download/v1.0.2/shuyin-car-1.0.2.apk",
+  "android_url": "https://gitee.com/ghpgitee/shuyin-update/releases/download/v1.0.3/shuyin-android-1.0.3.apk",
+  "android_url_alt": "https://github.com/Kaikal/shuyin/releases/download/v1.0.3/shuyin-android-1.0.3.apk",
+  "car_url": "https://gitee.com/ghpgitee/shuyin-update/releases/download/v1.0.3/shuyin-car-1.0.3.apk",
+  "car_url_alt": "https://github.com/Kaikal/shuyin/releases/download/v1.0.3/shuyin-car-1.0.3.apk",
   "force": true
 }
