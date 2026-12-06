@@ -1,17 +1,16 @@
 {
-  "version": "1.0.3",
-  "android": "1.0.3",
-  "car": "1.0.3",
+  "version": "1.0.4",
+  "android": "1.0.4",
+  "car": "1.0.4",
   "date": "2026-12-06",
   "notes": [
-    "暂停时灵动岛 / 锁屏不再误显示「正在播放」：启动恢复暂停态时不再偷偷拉起音频输出",
-    "在线曲目被服务端提前掐断时不再一首接一首地连跳，先按同一首断点续播，连断两次才接下一首",
-    "强制更新现在真的拦得住：Esc、点遮罩、右上角关闭全部失效，重启应用仍会继续提示"
+    "部分安卓机型上「歌自己停了、按播放也没反应」：播放器在准备阶段卡死时，25 秒内自动识别、换源重载，后台也会接上下一首",
+    "弱网缓冲不会被误判成卡死：断网恢复后照常续播；换歌、停止时也不会再被卡死的播放器拖住"
   ],
   "url": "https://shuyin.pages.dev/#download",
-  "android_url": "https://gitee.com/ghpgitee/shuyin-update/releases/download/v1.0.3/shuyin-android-1.0.3.apk",
-  "android_url_alt": "https://github.com/Kaikal/shuyin/releases/download/v1.0.3/shuyin-android-1.0.3.apk",
-  "car_url": "https://gitee.com/ghpgitee/shuyin-update/releases/download/v1.0.3/shuyin-car-1.0.3.apk",
-  "car_url_alt": "https://github.com/Kaikal/shuyin/releases/download/v1.0.3/shuyin-car-1.0.3.apk",
+  "android_url": "https://gitee.com/ghpgitee/shuyin-update/releases/download/v1.0.4/shuyin-android-1.0.4.apk",
+  "android_url_alt": "https://github.com/Kaikal/shuyin/releases/download/v1.0.4/shuyin-android-1.0.4.apk",
+  "car_url": "https://gitee.com/ghpgitee/shuyin-update/releases/download/v1.0.4/shuyin-car-1.0.4.apk",
+  "car_url_alt": "https://github.com/Kaikal/shuyin/releases/download/v1.0.4/shuyin-car-1.0.4.apk",
   "force": true
 }

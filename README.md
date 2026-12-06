@@ -9,11 +9,11 @@
 
 | | 版本 | 形态 |
 |---|---|---|
-| Windows | `1.0.3` | Tauri 2 + Rust 后端（rodio + symphonia），安装包约 6 MB |
-| Android 手机 / 平板 | `1.0.3` | Kotlin + WebView 壳，约 4 MB |
-| Android 车机 | `1.0.3` | 同壳横向版（`cn.shuyin.player.car`，可与手机版共存） |
-| iPhone | `1.0.3` | 同一套 Tauri 壳，未签名 IPA，需自签名 |
-| macOS | `1.0.3` | Apple 芯片与 Intel 通用，与 Windows 同架构 |
+| Windows | `1.0.4` | Tauri 2 + Rust 后端（rodio + symphonia），安装包约 6 MB |
+| Android 手机 / 平板 | `1.0.4` | Kotlin + WebView 壳，约 4 MB |
+| Android 车机 | `1.0.4` | 同壳横向版（`cn.shuyin.player.car`，可与手机版共存） |
+| iPhone | `1.0.4` | 同一套 Tauri 壳，未签名 IPA，需自签名 |
+| macOS | `1.0.4` | Apple 芯片与 Intel 通用，与 Windows 同架构 |
 
 ## 下载
 
@@ -35,6 +35,11 @@
 | `shuyin-macos-<版本>.dmg` | macOS 未签名包（首次打开右键 →「打开」） |
 
 ## 最近更新
+
+**1.0.4**（2026-12-06）
+
+- 修复部分安卓机型「歌自己停了、按播放也没反应」：播放器在准备阶段卡死时，25 秒内自动识别、换源重载，后台也会接上下一首，不再永远停在那里
+- 弱网缓冲不会被误判成卡死：断网恢复后照常续播；换歌、停止时也不会再被卡死的播放器拖住
 
 **1.0.3**（2026-12-06）
 
