@@ -11,7 +11,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.4";
+pub const BUILD_TAG: &str = "1.0.4.batch1";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -4418,6 +4418,67 @@ pub fn run() {
                     #[cfg(any(target_os = "ios", target_os = "macos"))]
                     {
                         if let Some(p) = handle.try_state::<Player>() {
+                            /*
+                             * ---- 中断看门狗 ----
+                             *
+                             * 蓝牙断开 / 耳机被别的设备抢走这类中断，iOS **只发
+                             * Began 不发 Ended**：2026-12-08 的日志里 4 次
+                             * `interruption: began`、0 次 `ended`，位置停在
+                             * 209 秒整整 9 分钟，用户一直以为在播（卡上是暂停，
+                             * 但 App 里进度条不动、点了也没反应）。
+                             *
+                             * 恢复逻辑只能写在自己的心跳里：
+                             *   · 先问「别家 App 还在出声吗」——在放就继续等，
+                             *     这时候抢会话会把对方的声掐掉；
+                             *   · 它静下来了就把会话要回来（`setActive`）；
+                             *     要到了 = 中断确实结束了；
+                             *   · 按「打断前在不在播」决定恢复播放，还是只把
+                             *     卡 claim 回来（绝不替用户开播）。
+                             *
+                             * 10 分钟还没等到（长电话 / 一直有别的音频）就
+                             * 收手：再等下去只是白耗电，用户回来点播放时
+                             * `audio_interrupted` 还会让 resume 走重建，声音照样
+                             * 能回来。
+                             */
+                            #[cfg(target_os = "ios")]
+                            {
+                                let now = crate::player::now_ms();
+                                if let Some(since) = p.due_interrupt_recovery(now, 2_500) {
+                                    if now.saturating_sub(since) > 600_000 {
+                                        p.clear_interrupt_watch();
+                                        append_log(
+                                            &handle,
+                                            "interruption: watchdog 10 分钟没等到 -> 收手",
+                                        );
+                                    } else {
+                                        p.mark_interrupt_try(now);
+                                        if crate::smtc::try_end_interruption() {
+                                            let was = p.take_interruption();
+                                            if was {
+                                                /*
+                                                 * resume 内部会消费
+                                                 * `audio_interrupted` 走 RebuildStream
+                                                 * （死掉的 AudioUnit 只能重建），
+                                                 * 所以先 resume 再收手。
+                                                 */
+                                                p.resume();
+                                                p.clear_interrupt_watch();
+                                            } else {
+                                                p.clear_interrupt();
+                                                let (_, _, ppos, pdur) = p.state_lite();
+                                                crate::smtc::refresh_idle(ppos, pdur);
+                                            }
+                                            append_log(
+                                                &handle,
+                                                &format!(
+                                                    "interruption: watchdog 收到会话 was={}",
+                                                    i32::from(was)
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                             let (idx, playing, pos, dur) = p.state_lite();
                             /*
                              * 刚换歌、引擎还没换过去：这时候 `pos` 是**上一首**的
@@ -4486,6 +4547,22 @@ pub fn run() {
                                 && p.holding_pause()
                                 && crate::smtc::card_age() >= 2.0
                             {
+                                /*
+                                 * 每 30 秒再要一次会话。
+                                 *
+                                 * iOS 在 App 长时间没出声时会悄悄把会话收回去
+                                 * （`isActive` 变 false，也没人通知我们）。会话一没，
+                                 * Now Playing 的槽位跟着丢，卡就消失了——用户
+                                 * 2026-12-08 报的「暂停一段时间播放条就没了」。
+                                 *
+                                 * `ensure_session` 幂等：会话还在就只是一次
+                                 * `isActive` 读，代价可以忽略；被收走了就当场要回来。
+                                 * 注意这条路**只动会话、不碰输出**：AudioUnit 仍然
+                                 * 停着，卡上永远是暂停态。
+                                 */
+                                if crate::smtc::card_age() >= 30.0 {
+                                    crate::smtc::ensure_session();
+                                }
                                 crate::smtc::refresh_idle(pos, dur);
                             }
                         }

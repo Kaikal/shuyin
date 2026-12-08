@@ -152,6 +152,115 @@ pub struct ChainPayload {
 }
 
 /* ------------------------------------------------------------------ */
+/* 音源健康度（熔断）                                                    */
+/* ------------------------------------------------------------------ */
+
+/// 音源连续失败到一定次数就先歇一会儿，别每首歌都白等它十几秒。
+///
+/// 2026-12-08 的日志（8 小时）：星海音乐源 **0 成功 / 164 失败**、星澜聚合
+/// 1 / 126，两个源每次都把预算耗完才回来（中位 18 秒）；真正能出链的只有杰翔
+/// （78%）和轻量（44%）。用户感觉「切歌要转很久」，很大一部分是在等这两个
+/// 已经死掉的源——它们既不返回地址、也不快速失败。
+///
+/// 只统计**网络层**失败（超时 / DNS / 连不上）。「返回空地址」是这首没货，
+/// 换首歌它可能就有了，拿它熔断会误伤冷门歌。成功一次立刻复活。
+mod health {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Default, Clone, Copy)]
+    struct St {
+        /// 连续网络失败次数
+        fails: u32,
+        /// 冷却到这个时刻（Unix 毫秒，0 = 没在冷却）
+        cool_until: u64,
+        /// 被熔断过几次（决定冷却时长）
+        trips: u32,
+    }
+
+    static TBL: Mutex<Option<HashMap<String, St>>> = Mutex::new(None);
+
+    /// 连续失败几次就熔断
+    const FAILS_TO_TRIP: u32 = 3;
+    /// 第一次熔断冷静 5 分钟
+    const COOL_BASE_MS: u64 = 5 * 60_000;
+    /// 最长冷静半小时（真挂了的源，别整晚一直给它机会）
+    const COOL_MAX_MS: u64 = 30 * 60_000;
+
+    fn with<R>(f: impl FnOnce(&mut HashMap<String, St>) -> R) -> R {
+        let mut g = TBL.lock().unwrap_or_else(|e| e.into_inner());
+        f(g.get_or_insert_with(HashMap::new))
+    }
+
+    pub fn cooling(key: &str, now: u64) -> bool {
+        with(|m| m.get(key).map(|s| s.cool_until > now).unwrap_or(false))
+    }
+
+    /// 冷却还剩多少毫秒（没在冷却就是 0）。只给日志用。
+    pub fn cool_left(key: &str, now: u64) -> u64 {
+        with(|m| {
+            m.get(key)
+                .map(|s| s.cool_until.saturating_sub(now))
+                .unwrap_or(0)
+        })
+    }
+
+    pub fn note_ok(key: &str) {
+        with(|m| {
+            let s = m.entry(key.to_string()).or_default();
+            s.fails = 0;
+            s.cool_until = 0;
+            s.trips = 0;
+        })
+    }
+
+    /// 记一次网络失败。返回 `Some(冷却毫秒)` = 这一下把它打进冷却了。
+    pub fn note_net_fail(key: &str, now: u64) -> Option<u64> {
+        with(|m| {
+            let s = m.entry(key.to_string()).or_default();
+            s.fails = s.fails.saturating_add(1);
+            if s.fails < FAILS_TO_TRIP {
+                return None;
+            }
+            s.fails = 0;
+            s.trips = s.trips.saturating_add(1);
+            /* 5 / 10 / 20 / 30 分钟：老挂的源不该每小时都来打扰一次 */
+            let cool = COOL_BASE_MS
+                .saturating_mul(1u64 << (s.trips.saturating_sub(1)).min(3))
+                .min(COOL_MAX_MS);
+            s.cool_until = now + cool;
+            Some(cool)
+        })
+    }
+
+    /// 全部源都在冷却时用：清空冷却，给它们一次机会。
+    ///
+    /// 典型场景是「刚换 WiFi / 刚恢复网络」——那时候所有源都因为断网被熔断，
+    /// 抱着冷却不放等于一首也放不了。
+    pub fn reset_all() {
+        with(|m| {
+            for s in m.values_mut() {
+                s.cool_until = 0;
+                s.fails = 0;
+            }
+        });
+    }
+}
+
+/// 这条失败像不像「网络不通」——只有这种才进熔断。
+///
+/// 日志里的形状（2026-12-08）：`音质 master 返回了空地址（已超时）`、
+/// `yy.zddyr.top DNS 解析失败`、`api.xinghai.com 卡满 10 秒`。
+/// 空地址本身不算（那是没货），但后面跟了「已超时」就算。
+fn net_like(e: &str) -> bool {
+    const NEEDLES: [&str; 12] = [
+        "超时", "timeout", "timed out", "dns", "DNS", "解析", "连接", "network", "Network",
+        "连不上", "refused", "connect",
+    ];
+    NEEDLES.iter().any(|n| e.contains(n))
+}
+
+/* ------------------------------------------------------------------ */
 /* 宿主句柄                                                             */
 /* ------------------------------------------------------------------ */
 
@@ -263,8 +372,16 @@ impl ScriptHost {
         let mut errs: Vec<String> = Vec::new();
 
         // ① 全部发出去（不等）
-        type Pending = (String, std::sync::mpsc::Receiver<Result<String, String>>);
+        type Pending = (String, String, std::sync::mpsc::Receiver<Result<String, String>>);
         let mut wait: Vec<Pending> = Vec::new();
+        /*
+         * 先按「健康度」分两堆。冷却中的直接不发包——这一步省下的是**整首的
+         * 等待预算**：`resolve` 是「等到最慢那个才收工」，死掉的源会把 9 秒
+         * （锁屏接歌）/ 20 秒（预取）整个吃满。
+         */
+        let now = wall_ms();
+        let mut live: Vec<&ChainSource> = Vec::new();
+        let mut cooled: Vec<&ChainSource> = Vec::new();
         for source in scripts {
             // 空正文十有八九是清单损坏 / 取 code 失败。直接报出来比让它
             // 去 QuickJS 里抛一个「语法错误」更容易定位。
@@ -272,6 +389,34 @@ impl ScriptHost {
                 errs.push(format!("{}: 脚本正文是空的", source.label()));
                 continue;
             }
+            if health::cooling(&source.key(), now) {
+                cooled.push(source);
+            } else {
+                live.push(source);
+            }
+        }
+        /*
+         * 全都在冷却：给这一轮一次机会。
+         *
+         * 刚换 WiFi / 刚恢复网络时所有源都会被熔断，这时候还抱着冷却不放，
+         * 用户看到的就是「一首也放不了、还显示全部在冷却」。
+         */
+        if live.is_empty() && !cooled.is_empty() {
+            (self.log)(&format!(
+                "[srchost] {} 个音源全在冷却 -> 清空冷却，给这一轮一次机会",
+                cooled.len()
+            ));
+            health::reset_all();
+            live = std::mem::take(&mut cooled);
+        }
+        for source in cooled {
+            errs.push(format!(
+                "{}: 冷却中（还剩 {}s）",
+                source.label(),
+                health::cool_left(&source.key(), now) / 1000
+            ));
+        }
+        for source in live {
             let tx = match self.slot_for(source) {
                 Ok(tx) => tx,
                 Err(e) => {
@@ -292,7 +437,7 @@ impl ScriptHost {
                 errs.push(format!("{}: 取链线程已退出", source.label()));
                 continue;
             }
-            wait.push((source.label(), rrx));
+            wait.push((source.key(), source.label(), rrx));
         }
 
         /*
@@ -310,16 +455,34 @@ impl ScriptHost {
         let mut fallback: Option<String> = None;
         let total = wait.len();
         let mut taken: Vec<bool> = vec![false; total];
+        /*
+         * 失败记账：只有**网络层**失败才计入熔断。
+         *
+         * 「这首歌没货」（空地址）和「脚本不支持这个平台」换首歌/换个平台就好了，
+         * 拿它们熔断会让冷门歌连累整晚的取链。
+         */
+        let note_fail = |key: &str, e: &str| -> String {
+            if net_like(e) {
+                match health::note_net_fail(key, wall_ms()) {
+                    Some(ms) => format!("{e}（连续网络失败，冷却 {} 分钟）", ms / 60_000),
+                    None => e.to_string(),
+                }
+            } else {
+                e.to_string()
+            }
+        };
         loop {
             let mut alive = 0usize;
             for i in 0..total {
                 if taken[i] {
                     continue;
                 }
-                let (label, rx) = &wait[i];
+                let (key, label, rx) = &wait[i];
                 match rx.try_recv() {
                     Ok(Ok(url)) if !url.is_empty() => {
                         taken[i] = true;
+                        /* 出链了就复活，冷却 / 连败计数一起清 */
+                        health::note_ok(key);
                         // 首选直接交付：用户配的顺序就是答案
                         if i == 0 || wall_ms() >= grace || fallback.is_some() {
                             return Ok(url);
@@ -333,7 +496,7 @@ impl ScriptHost {
                     }
                     Ok(Err(e)) => {
                         taken[i] = true;
-                        errs.push(format!("{label}: {e}"));
+                        errs.push(format!("{label}: {}", note_fail(key, &e)));
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => alive += 1,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -369,9 +532,11 @@ impl ScriptHost {
          * "K×H测试: 取链超时（已超时）"，第二条到底试没试过、为什么死，
          * 日志完全看不出来——2026-11-26 那轮排查就是这么被带偏的。
          */
-        for (i, (label, _)) in wait.iter().enumerate() {
+        for (i, (key, label, _)) in wait.iter().enumerate() {
             if !taken[i] {
-                errs.push(format!("{label}: 取链超时"));
+                /* 抽水抽到 deadline = 这条源没在预算里给出地址，记一次网络失败 */
+                let e = note_fail(key, "取链超时");
+                errs.push(format!("{label}: {e}"));
             }
         }
         Err(errs.join("；"))
@@ -2050,5 +2215,57 @@ mod tests {
         assert_eq!(old.items[0].id, "");
         assert!(old.items[0].path.is_none());
         assert!(old.items[0].raw.is_none());
+    }
+
+    /// 熔断：连续三次网络失败进冷却，成功一次就复活。
+    #[test]
+    fn health_opens_after_three_net_fails() {
+        /* key 带后缀，避开并行跑的其他用例（表是进程级静态） */
+        let k = "测试源#trip1";
+        assert_eq!(health::note_net_fail(k, 1_000), None, "第一次只记账");
+        assert_eq!(health::note_net_fail(k, 1_000), None, "第二次只记账");
+        assert!(!health::cooling(k, 1_000), "两次还不该熔断");
+        let cool = health::note_net_fail(k, 1_000).expect("第三次该熔断");
+        assert_eq!(cool, 5 * 60_000, "第一次冷静 5 分钟");
+        assert!(health::cooling(k, 1_000));
+        assert!(health::cooling(k, 1_000 + 4 * 60_000), "冷却期内一直在冷却");
+        assert!(!health::cooling(k, 1_000 + 5 * 60_000), "到点自己放出来");
+        /* 成功一次：连败和冷却一起清 */
+        health::note_ok(k);
+        assert!(!health::cooling(k, 1_000));
+    }
+
+    /// 反复熔断要越冷越久（老挂的源别每 5 分钟就来试一次），封顶半小时。
+    #[test]
+    fn health_backoff_grows_and_caps() {
+        let k = "测试源#trip2";
+        let mut t = 10_000_000u64;
+        let mut cools = Vec::new();
+        for _ in 0..5 {
+            let mut got = None;
+            for _ in 0..3 {
+                got = health::note_net_fail(k, t);
+            }
+            let c = got.expect("每轮三次失败都该熔断");
+            cools.push(c);
+            /* 跳过冷却期：模拟「放出来又挂了」 */
+            t += c + 1;
+        }
+        assert_eq!(cools[0], 5 * 60_000);
+        assert_eq!(cools[1], 10 * 60_000);
+        assert_eq!(cools[2], 20 * 60_000);
+        assert_eq!(cools[3], 30 * 60_000, "封顶半小时");
+        assert_eq!(cools[4], 30 * 60_000);
+    }
+
+    /// 只有网络层错误算失败：空地址 / 不支持平台不该把源熔断。
+    #[test]
+    fn net_like_only_counts_network() {
+        assert!(net_like("音质 master 返回了空地址（已超时）"));
+        assert!(net_like("yy.zddyr.top DNS 解析失败"));
+        assert!(net_like("Connection refused"));
+        assert!(!net_like("音质 320k 返回了空地址"));
+        assert!(!net_like("音源未声明支持 wy"));
+        assert!(!net_like("脚本正文是空的"));
     }
 }

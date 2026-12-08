@@ -504,11 +504,25 @@ pub fn ensure_session() {}
 /// 这时候要的是「再要一次会话」，不是「看一眼觉得没事就走」。
 #[cfg(target_os = "ios")]
 pub fn ensure_session_hard() {
-    apple::reactivate_hard();
+    let _ = apple::reactivate_hard();
 }
 
 #[cfg(not(target_os = "ios"))]
 pub fn ensure_session_hard() {}
+
+/// 中断结束了没有？结束就顺手把会话要回来（iOS）。
+///
+/// 2026-12-08：蓝牙断开只发 Began 不发 Ended，日志里 4 次 began / 0 次 ended，
+/// 位置冻在 209 秒 9 分钟不动。心跳拿它当看门狗，几秒试一次，拿到了就恢复。
+#[cfg(target_os = "ios")]
+pub fn try_end_interruption() -> bool {
+    apple::try_end_interruption()
+}
+
+#[cfg(not(target_os = "ios"))]
+pub fn try_end_interruption() -> bool {
+    false
+}
 
 /// 读一次当前输出口，跟上次记账比；变了就返回 true（iOS）。
 ///
@@ -783,19 +797,59 @@ mod apple {
     }
 
     /// 强行再激活一次（不看 `isActive` 那份缓存判断，见 `ensure_session_hard`）。
-    pub(super) fn reactivate_hard() {
+    ///
+    /// 返回「系统这次给没给」——看门狗靠它判断中断到底结束了没有：别的 App 还
+    /// 占着会话时 `setActive` 会失败，成功就说明硬件已经还回来了。
+    pub(super) fn reactivate_hard() -> bool {
         unsafe {
             let Some(session_cls) = cls("AVAudioSession") else {
-                return;
-            };
-            let sess: *mut AnyObject = objc2::msg_send![session_cls, sharedInstance];
+                return false;
+            };            let sess: *mut AnyObject = objc2::msg_send![session_cls, sharedInstance];
             if sess.is_null() {
-                return;
+                return false;
             }
             let mut err: *mut AnyObject = std::ptr::null_mut();
             let ok: bool = objc2::msg_send![sess, setActive: true error: &mut err];
             crate::player::log(&format!("audio: session reactivate (hard) ok={ok}"));
+            ok
         }
+    }
+
+    /// 别家 App 这会儿还在出声吗？
+    ///
+    /// 中断之后我们**不能**仗着自己是 `playback` 会话就去抢：用户正在听微信语音 /
+    /// 看视频，我们一 `setActive` 就把对方的声掐了。先问一句，等它自己结束。
+    ///
+    /// 用 `isOtherAudioPlaying`：iOS 6 就有，iOS 17 起标了 deprecated 但仍在。
+    /// 裸 `msg_send` 打一个点不存在的方法会直接 unrecognized selector 崩，
+    /// 所以先 `respondsToSelector` 探一下。
+    #[cfg(target_os = "ios")]
+    pub(super) fn other_audio_playing() -> bool {
+        unsafe {
+            let Some(session_cls) = cls("AVAudioSession") else {
+                return false;
+            };
+            let sess: *mut AnyObject = objc2::msg_send![session_cls, sharedInstance];
+            if sess.is_null() {
+                return false;
+            }
+            let sel = objc2::sel!(isOtherAudioPlaying);
+            let has: bool = objc2::msg_send![sess, respondsToSelector: sel];
+            if !has {
+                return false;
+            }
+            let v: bool = objc2::msg_send![sess, isOtherAudioPlaying];
+            v
+        }
+    }
+
+    /// 中断看门狗的一次尝试：别的 App 静下来了、会话也拿回来了 → `true`。
+    #[cfg(target_os = "ios")]
+    pub(super) fn try_end_interruption() -> bool {
+        if other_audio_playing() {
+            return false;
+        }
+        reactivate_hard()
     }
 
     /// 轮询版的路由变化检测：读当前输出口，和 `LAST_OUT` 比。
@@ -925,6 +979,32 @@ mod apple {
                             p.pause_now();
                             p.note_interruption(playing);
                             p.mark_audio_interrupted();
+                            /*
+                             * **给这次中断挂一个看门狗。**
+                             *
+                             * 蓝牙断开 / 耳机被别的设备抢走这类中断，iOS 只发
+                             * Began 不发 Ended（2026-12-08 日志：4 次 began、
+                             * 0 次 ended，位置停在 209 秒整整 9 分钟，用户
+                             * 以为在播）。恢复逻辑全写在 Ended 分支里，于是
+                             * 永远等不到——必须自己判「它结束了没有」。
+                             *
+                             * 只给「本来在播」的挂：本来就暂停着的中断，用户
+                             * 没在等声音回来，看门狗一恢复就成了自己偷偷开播。
+                             */
+                            if playing {
+                                p.mark_interrupt_begin(crate::player::now_ms());
+                            }
+                            /*
+                             * 不管本来在不在播，都把「暂停态补推」挂上。
+                             *
+                             * `pause_now()` 走的是 `hold: false`（让路），它会把
+                             * `pause_hold_until` 清零——心跳于是不再补推系统卡，
+                             * 卡上的字和进度就停在被打断那一刻（日志里
+                             * `age=465.2` 就是这么来的）。补一次，让卡在我们
+                             * 还在跑的时候一直是「暂停」这张正确的脸：rate=0，
+                             * 绝不会被画成在播。
+                             */
+                            p.hold_paused();
                             reapply(false, pos, dur);
                             crate::append_log(
                                 &app2,
@@ -958,6 +1038,10 @@ mod apple {
                                 .try_state::<crate::player::Player>()
                                 .map(|p| p.take_interruption())
                                 .unwrap_or(false);
+                            /* 真收到了 Ended：看门狗到此收手，别再自己试 */
+                            if let Some(p) = app2.try_state::<crate::player::Player>() {
+                                p.clear_interrupt_watch();
+                            }
                             crate::append_log(
                                 &app2,
                                 &format!("interruption: ended should_resume={should} was_playing={was}"),

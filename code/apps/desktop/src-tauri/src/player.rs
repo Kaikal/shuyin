@@ -1135,6 +1135,18 @@ pub struct Shared {
     /// 都在同一条死的 AudioUnit 上打转，只有重启应用（重建 stream）才能恢复。
     /// 这里记一笔，让下一次 resume 走重建输出流，而不是在死流上空转。
     pub audio_interrupted: AtomicBool,
+    /// iOS：**这一次打断是什么时候开始的**（Unix 毫秒，0 = 没有待恢复的打断）。
+    ///
+    /// 为什么需要它（2026-12-08 用户报「打断之后放一段时间，锁屏歌词不动、卡也
+    /// 慢慢没了」）：蓝牙断开 / 别人抢音频这类中断，iOS **只发 Began 不发
+    /// Ended**——日志里 4 次 `interruption: began`、0 次 `ended`，位置停在
+    /// 209 秒整整 9 分钟。恢复逻辑全写在 Ended 分支里，于是永远等不到。
+    ///
+    /// 记下开始时刻，250ms 心跳就能当看门狗：等够几秒之后自己试着把会话要回来，
+    /// 要到了就按 `interrupt_resume` 决定恢复播放还是只把卡 claim 回来。
+    pub interrupt_at: AtomicU64,
+    /// iOS：看门狗上一次尝试恢复的时刻（Unix 毫秒），用来做「每 2 秒试一次」的节流。
+    pub interrupt_try_at: AtomicU64,
     /// iOS：**被打断那一刻是不是在播**（中断结束后据此决定要不要自己接回来）。
     ///
     /// 不能只信系统的 `AVAudioSessionInterruptionOptionShouldResume`：微信语音条、
@@ -1282,6 +1294,8 @@ impl Default for Shared {
             has_sink: AtomicBool::new(false),
             relay_retrying: AtomicBool::new(false),
             audio_interrupted: AtomicBool::new(false),
+            interrupt_at: AtomicU64::new(0),
+            interrupt_try_at: AtomicU64::new(0),
             interrupt_resume: AtomicBool::new(false),
             pause_at: Mutex::new(None),
             js_at: Mutex::new(None),
@@ -2645,6 +2659,23 @@ impl Player {
                                     g.1
                                 };
                                 let src = sh.cur_src.lock().ok().and_then(|g| g.clone());
+                                /*
+                                 * **第二次还在断 = 换一条链。**
+                                 *
+                                 * 2026-12-08 日志：一首歌在 7.1s / 7.7s / 8.4s 连断
+                                 * 三次，每次都从断点续播，第三次才被认作曲终，接着
+                                 * 52 秒空档。同一个 URL 在同一个位置断，说明服务端
+                                 * 那份文件本身是坏的（坏分段 / 试听截断），在它上面
+                                 * 反复 seek 只是重复撞墙。重新问一次平台，往往拿到的是
+                                 * 另一台 CDN 的地址。
+                                 *
+                                 * 换源失败就退回老办法（同链续播），最多还是三次。
+                                 */
+                                if n == 2
+                                    && respawn_from_other_source(&sh, &tx_self, idx0, pos0, dur0)
+                                {
+                                    continue;
+                                }
                                 if n <= 2 {
                                     if let Some(src) = src {
                                         log_line(&format!(
@@ -3008,6 +3039,66 @@ impl Player {
     /// `RebuildStream`——重建被系统停掉的 AudioUnit，而不是在死流上空转。
     pub fn mark_audio_interrupted(&self) {
         self.shared.audio_interrupted.store(true, Ordering::SeqCst);
+    }
+
+    /// iOS：记下「这一次打断从什么时候开始」，交给心跳当看门狗。
+    ///
+    /// 只记第一次：蓝牙断开期间 iOS 可能连发好几条 Began，每次都刷新时刻会让
+    /// 看门狗永远等不到「够久」那一拍。
+    pub fn mark_interrupt_begin(&self, now: u64) {
+        let _ = self.shared.interrupt_at.compare_exchange(
+            0,
+            now,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+
+    /// 心跳问：「该不该试一次自己把中断收尾了？」
+    ///
+    /// 返回 `Some(打断开始时刻)` = 可以试；`None` = 不用/还不到点。
+    ///
+    /// 为什么要等 `gap_ms` 才动手：Began 之后系统要几百毫秒才真正把会话还回来，
+    /// 立刻去 `setActive` 十有八九失败，还会额外引出一条中断通知。
+    /// 为什么每 `gap_ms` 才试一次：`setActive` 是跨进程调用，250ms 一拍地打
+    /// 没有意义，8 秒内试四次足够。
+    pub fn due_interrupt_recovery(&self, now: u64, gap_ms: u64) -> Option<u64> {
+        if !self.shared.audio_interrupted.load(Ordering::SeqCst) {
+            return None;
+        }
+        let since = self.shared.interrupt_at.load(Ordering::SeqCst);
+        if since == 0 || now.saturating_sub(since) < gap_ms {
+            return None;
+        }
+        let last = self.shared.interrupt_try_at.load(Ordering::SeqCst);
+        if last != 0 && now.saturating_sub(last) < gap_ms {
+            return None;
+        }
+        Some(since)
+    }
+
+    /// 看门狗记一笔「这次试过了」。
+    pub fn mark_interrupt_try(&self, now: u64) {
+        self.shared.interrupt_try_at.store(now, Ordering::SeqCst);
+    }
+
+    /// 中断这条路走完了（恢复了 / 本来就没在播）：把三枚记号一起清干净。
+    ///
+    /// `audio_interrupted` 也要清：它决定下一次 resume 走不走重建输出流。
+    /// 留着的话用户下次点播放会白重建一次新的 AudioUnit（会多一次会话重配，
+    /// 出声慢半拍）。
+    pub fn clear_interrupt(&self) {
+        self.shared.audio_interrupted.store(false, Ordering::SeqCst);
+        self.clear_interrupt_watch();
+    }
+
+    /// 只让看门狗收手，**保留** `audio_interrupted`（下次 resume 还要靠它重建流）。
+    ///
+    /// 收到系统那条 Ended 时用它：中断确实结束了，但输出流已经死了，
+    /// 马上要 resume 的这一步必须走 RebuildStream。
+    pub fn clear_interrupt_watch(&self) {
+        self.shared.interrupt_at.store(0, Ordering::SeqCst);
+        self.shared.interrupt_try_at.store(0, Ordering::SeqCst);
     }
 
     /// 被打断过、或者输出口变过（都意味着「这条输出流不可信」）。
@@ -3633,6 +3724,74 @@ fn relay_from(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize) -> bool {
 ///
 /// 用户按的那一下要「立刻换卡」给反馈；曲终自动接没人盯着，卡等真的接上再换，
 /// 免得取链失败时卡在几个候选曲之间来回跳。
+/// 这条链反复断在同一个位置：换一条链重来。
+///
+/// 2026-12-08 日志：一首歌在 7.1s / 7.7s / 8.4s 连断三次，每次都从断点续播，
+/// 第三次才被认作曲终，接着 52 秒空档。同一个 URL 在同一个位置断，说明服务端
+/// 那份文件本身是坏的（坏分段 / 试听截断），在它上面反复 seek 只是重复撞墙。
+/// 重新问一次平台，拿到的往往就是另一台 CDN 的地址。
+///
+/// 拿不到就返回 false，调用方退回「同链续播」老办法，行为不会倒挂。
+fn respawn_from_other_source(
+    sh: &std::sync::Arc<Shared>,
+    tx: &Sender<Cmd>,
+    index: usize,
+    at: f64,
+    dur: f64,
+) -> bool {
+    let Some(host) = sh.host.get().cloned() else {
+        return false;
+    };
+    let (item, scripts, cookies) = {
+        let Ok(c) = sh.chain.lock() else { return false };
+        let Some(it) = c.items.iter().find(|i| i.index == index).cloned() else {
+            return false;
+        };
+        (it, c.scripts.clone(), c.cookies.clone())
+    };
+    if scripts.is_empty() {
+        return false;
+    }
+    let Some(raw_text) = item.raw.clone() else {
+        return false;
+    };
+    let Ok(raw) = serde_json::from_str::<serde_json::Value>(&raw_text) else {
+        return false;
+    };
+    let sh2 = sh.clone();
+    let tx2 = tx.clone();
+    let gen = sh.load_gen.load(Ordering::SeqCst);
+    log_line(&format!(
+        "end short idx={index} pos={at:.2}/{dur:.2} -> 换一条链重取"
+    ));
+    std::thread::spawn(move || {
+        /* 现场要出声，按 320k 保「有声」；用户设的高音质留给预取 */
+        let q = crate::srchost::cap_quality(&item.quality, "320k");
+        let r = host.resolve(&scripts, &item.platform, &q, &raw, &cookies, 9_000);
+        /* 期间用户自己点了别的歌：这次结果作废，绝不能把新歌顶掉 */
+        if sh2.load_gen.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        match r {
+            Ok(url) if !url.is_empty() => {
+                log_line(&format!("end short idx={index} 换源成功，从 {at:.1}s 续上"));
+                let _ = tx2.send(Cmd::Play {
+                    src: TrackSrc::Url(url),
+                    index,
+                    duration_hint: dur,
+                    start_at: at,
+                    autoplay: true,
+                    /* 内部动作：不带代号 */
+                    epoch: 0,
+                });
+            }
+            Ok(_) => log_line(&format!("end short idx={index} 换源失败：空地址")),
+            Err(e) => log_line(&format!("end short idx={index} 换源失败：{e}")),
+        }
+    });
+    true
+}
+
 fn relay_dir(
     sh: &Arc<Shared>,
     tx: &Sender<Cmd>,
@@ -4236,9 +4395,12 @@ fn short_name(path: &str) -> String {
         .to_string()
 }
 
-/// 当前 Unix 毫秒。只用来算「保活到点没有」，不需要绝对准确。
+/// 当前 Unix 毫秒。只用来算「保活到点没有」「打断过了多久」，不需要绝对准确。
+///
+/// 用墙钟而不是 `Instant`：iOS 进程被挂起期间 `Instant` 不走（睡 8 小时醒来
+/// 只「过去」几十毫秒），所有「等一会儿」的判断都会因此永不到点。
 #[allow(dead_code)] // 只有 iOS 用（见 hold_until）
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -4396,11 +4558,71 @@ fn load(
     attach(mixer, decoder, sh, duration, false)
 }
 
-/// 在线曲目：HTTP Range 流式解码。
+/// 这个拉流错误是不是「重开一次就好」的连接类故障。
+///
+/// `Socket is not connected (os error 57)` 是 macOS/iOS 上**复用了一条已经失效的
+/// keep-alive 连接**的典型报错（打断、切后台、蓝牙断开之后旧 socket 已经被系统
+/// 收掉，连接池里还留着它）。这种错误重开一次基本都成功，可它以前被当成
+/// 「这首歌放不了」→ 前端判网络错误 → 直接跳下一首。2026-12-08 的日志里
+/// 7 次拉流失败有 8 条是它（同一次重试里两个分片各报一次），用户看到的就是
+/// 「被电话打断后按播放，歌直接跳到下一首」。
+///
+/// 判据只认连接层：HTTP 403/404、解码失败、内容不是音频这些**重试也没用**，
+/// 必须让它们原样上报，别把时间浪费在重试上。
+fn stream_err_transient(e: &str) -> bool {
+    const NEEDLES: [&str; 12] = [
+        "Socket is not connected",
+        "os error 57",
+        "Connection reset",
+        "os error 54",
+        "Broken pipe",
+        "os error 32",
+        "connection closed",
+        "connection aborted",
+        "timed out",
+        "timeout",
+        "UnexpectedEof",
+        "unexpected end of file",
+    ];
+    NEEDLES.iter().any(|n| e.contains(n))
+}
+
+/// 在线曲目：HTTP Range 流式解码（带一次连接级重试）。
 ///
 /// 时长只能用前端从平台结果里带过来的 `duration_hint`（搜索/歌单接口都给秒数），
 /// 远端文件不先下完是拿不到权威时长的；拿不到就让它是 0，进度条按未知处理。
 fn load_remote(
+    mixer: &Mixer,
+    url: &str,
+    sh: &Shared,
+    duration_hint: f64,
+) -> Result<Sink, String> {
+    let mut last = String::new();
+    /* 1 次原始 + 2 次重试。退避只为了错开「旧 socket 还没被内核回收」那一瞬 */
+    for attempt in 0..3u32 {
+        match load_remote_once(mixer, url, sh, duration_hint) {
+            Ok(s) => {
+                if attempt > 0 {
+                    log_line(&format!("拉流重试第 {} 次成功", attempt));
+                }
+                return Ok(s);
+            }
+            Err(e) => {
+                if !stream_err_transient(&e) {
+                    return Err(e);
+                }
+                last = e;
+                if attempt < 2 {
+                    log_line(&format!("拉流失败（第 {} 次，连接级）：{last}", attempt + 1));
+                    std::thread::sleep(Duration::from_millis(if attempt == 0 { 250 } else { 700 }));
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
+fn load_remote_once(
     mixer: &Mixer,
     url: &str,
     sh: &Shared,
@@ -4684,5 +4906,21 @@ mod tests {
         assert_eq!(take_next_prefetch(&sh).map(|i| i.index), Some(4));
         assert_eq!(take_next_prefetch(&sh).map(|i| i.index), Some(4));
         assert!(take_next_prefetch(&sh).is_none());
+    }
+
+    /// 拉流重试的判据：连接级错误必须重试，业务错误一次都不许多试。
+    ///
+    /// 2026-12-08 的日志里，「打断之后按播放直接跳到下一首」就是
+    /// `Socket is not connected` 被当成「这首歌放不了」——其实重开一次就好。
+    #[test]
+    fn transient_stream_errors() {
+        assert!(stream_err_transient("拉流失败：Socket is not connected (os error 57)"));
+        assert!(stream_err_transient("Connection reset by peer"));
+        assert!(stream_err_transient("拉流失败：timed out"));
+        assert!(stream_err_transient("Broken pipe (os error 32)"));
+        /* 这些重试也没用，必须原样上报 */
+        assert!(!stream_err_transient("HTTP 403 Forbidden"));
+        assert!(!stream_err_transient("解码失败（可能不是音频文件）：unsupported"));
+        assert!(!stream_err_transient("拉流失败：HTTP 404 "));
     }
 }
