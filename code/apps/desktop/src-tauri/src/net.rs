@@ -68,7 +68,11 @@ fn b64_encode(bytes: &[u8]) -> String {
     s
 }
 
-fn b64_decode(s: &str) -> Option<Vec<u8>> {
+/// 标准 base64 解码（带 `=` 补位）。
+///
+/// `pub(crate)` 是为了酷狗歌词：它把整份 LRC 用 base64 塞在 `content` 里
+/// （见 `ios_media::fetch_kg_lyric`），原生那边得自己解开。
+pub(crate) fn b64_decode(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() / 4 * 3);
     let mut buf: u32 = 0;
     let mut bits: u32 = 0;

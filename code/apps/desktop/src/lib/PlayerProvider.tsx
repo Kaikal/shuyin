@@ -18,7 +18,7 @@ import { forceOnlineLyrics, loadLyrics, lyricAt } from './lyrics'
 import { KEYS, SCAN_VERSION, settings } from './settings'
 import { NoPlayableSourceError, type PlatformSource } from '@shuyin/lx-provider'
 import { favRecOf, useFavs } from './favTracks'
-import { recordHistory } from './history'
+import { mergeNativePending, recordHistory } from './history'
 import {
   coverForTrack, effectiveSong, ensureRegistry, forgetSubstitute, getPreferredQuality, isCacheCopyTrack, isOnlineTrack, nativeChainItem,
   nativeCookies, nativeScripts, NoSourceError, noteQualityWorks, onlineLyric, pinSongs,
@@ -332,9 +332,15 @@ async function lyricsFor(t: LocalTrack, retry = false): Promise<LyricsDoc> {
 /**
  * 歌词预告：一次递几首。
  *
- * 跟直链的 6 首对齐就够——后台连着放的那几首，卡上要有词。
+ * 从 6 提到 12（2026-12-09）。原来按直链的 6 首对齐——那时歌词只进原生内存，
+ * 多递一首就多吃一次平台歌词接口。现在两条路都变宽了：
+ *   · 递过去的词会命中 `lyric_prefetch` 的内存缓存（后台接歌直接有词）；
+ *   · `lyricsFor` 里本平台精确取到的那份会**落盘**，原生换歌时按曲目 id
+ *     直接读（见 `ios_media::bind_lyrics`）——所以多预取的每一首都是
+ *     「后台断网也有词」的库存。
+ * 12 首 ≈ 40 分钟的后台余量，再往上加就是白白吃平台配额。
  */
-const LYRIC_PREFETCH_N = 6
+const LYRIC_PREFETCH_N = 12
 
 /**
  * 把「接下来几首」的歌词递给原生（后台自动接歌时它要靠这个推卡上的当前句）。
@@ -351,19 +357,39 @@ const LYRIC_PREFETCH_N = 6
  *     歌词晚一步到不影响出声，晚很多步才影响卡上有没有词；
  *   · 拉不到就跳过——原生那边还有自己找 lrclib 的一条兜底。
  */
-async function pushLyricsForPlan(plan: { index: number; track: LocalTrack }[]): Promise<void> {
+async function pushLyricsForPlan(
+  plan: { index: number; track: LocalTrack }[],
+  alive: () => boolean = () => true,
+): Promise<void> {
   const items: Array<{ title: string; artist: string; lines: { t: number; x: string }[] }> = []
-  for (const { track } of plan.slice(0, LYRIC_PREFETCH_N)) {
-    const doc = await lyricsFor(track).catch(() => null)
-    const lines = (doc?.lines ?? []).filter(l => l.time >= 0)
-    if (!lines.length) continue
-    items.push({
-      title: track.title ?? '',
-      artist: track.artist ?? '',
-      lines: lines.map(l => ({ t: l.time, x: l.text ?? '' })),
-    })
+  const picked = plan.slice(0, LYRIC_PREFETCH_N)
+  /*
+   * 并发 3，不是一首一首来。
+   *
+   * 12 首串行等下来最坏要一两分钟（某个平台接口偶尔会卡到超时），
+   * 而用户在十几秒里就会切下一首——那一轮的结果全过期，还占着平台配额。
+   * 每轮都用 `alive` 认一下「这一轮还算不算数」，被新一轮顶掉就撒手。
+   */
+  let next = 0
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      if (!alive()) return
+      const at = next++
+      if (at >= picked.length) return
+      const doc = await lyricsFor(picked[at].track).catch(() => null)
+      if (!alive()) return
+      const lines = (doc?.lines ?? []).filter(l => l.time >= 0)
+      if (!lines.length) continue
+      const t = picked[at].track
+      items.push({
+        title: t.title ?? '',
+        artist: t.artist ?? '',
+        lines: lines.map(l => ({ t: l.time, x: l.text ?? '' })),
+      })
+    }
   }
-  if (!items.length) return
+  await Promise.all([worker(), worker(), worker()])
+  if (!items.length || !alive()) return
   try {
     await bridge.invoke('lyric_prefetch', { items })
     void bridge.trace(`lyric prefetch send=${items.length}`)
@@ -1906,6 +1932,23 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
          * 现在交给 `salvage`：先按当前进度重载一次（绕过缓存，坏的可能恰恰是
          * 落盘的那份），还不行就跳下一首。
          */
+        /*
+         * 原生把这一首放起来了：那条失败提示作废。
+         *
+         * 救火有两条独立的路同时开跑：前端 `salvage` 重载失败后把「加载失败」
+         * 贴到歌词位，而原生 `relay_retry_later` 十几秒后自己把同一首接上了。
+         * 用户看到的就是「歌在响，播放条上写着加载失败」（2026-12-09 截图）。
+         *
+         * 这条提示只描述「这一首现在能不能听」——声音来了，它就该走。
+         * 判下标的理由和上面那段一样：换歌窗口里 `p.playing` 可能还是上一首的。
+         */
+        if (p.playing && !p.error) {
+          const here = curLoad.current
+          const idxNow = (p as { index?: number }).index
+          if (here && (idxNow === undefined || idxNow === here.index)) {
+            setTrackError(v => (v ? null : v))
+          }
+        }
         if (p.error) {
           setTrackError(p.error)
           const at = typeof p.index === 'number' ? p.index : -1
@@ -2427,6 +2470,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     void recordHistory(t)
   }, [snapshot.playing, currentId, queueState])
 
+  /**
+   * 启动时把**原生**记下的后台播放并进来（iOS 后台 JS 被冻，上面那条 effect
+   * 不会跑，见 lib/history.ts 的 `mergeNativePending`）。
+   *
+   * 只做一次：回到前台那几次由 history.ts 里的 visibilitychange 监听负责，
+   * 不必在这里跟着播放状态反复拉。
+   */
+  useEffect(() => { void mergeNativePending() }, [])
+
   /* ---------------- 下一首预告（安卓：息屏时自动接歌靠它） ---------------- */
   /**
    * 往前预告几首。
@@ -2625,6 +2677,30 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       plan.push({ index: walk.index, track: t })
     }
     /*
+     * 歌词单独走一份**更长**的计划。
+     *
+     * 直链要现在就取（每一首都是一次平台取链，`PREFETCH_N` 才 6），
+     * 歌词不一样：`lyricsFor` 命中的是平台歌词接口，代价小得多，而且
+     * `exact` 那一路会**落盘**——原生后台换歌时按曲目 id 直接读（见
+     * `ios_media::bind_lyrics`）。多预取一首 = 后台多一首「断网也有词」。
+     *
+     * 2026-12-09 的日志里 183 次心跳有 86 次卡上没有词：直接原因是
+     * 「预推只覆盖 6 首，之后 JS 冻着没人补」。
+     */
+    const lyricPlan: { index: number; track: LocalTrack }[] = []
+    {
+      let w = base
+      for (let k = 0; k < LYRIC_PREFETCH_N; k++) {
+        const n = advance(w)
+        if (!n) break
+        w = n
+        const t = w.queue[w.index]
+        if (!t) break
+        if (lyricPlan.some(x => x.index === w.index)) break
+        lyricPlan.push({ index: w.index, track: t })
+      }
+    }
+    /*
      * **同一份计划刚递交过就别再取链。**
      *
      * 定时器（队列一变就 1.2s 重排）和 `visibilitychange` 会在同一首歌上反复
@@ -2676,6 +2752,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         if (imgUrl && !coverPath) rememberCover(imgUrl, 0)
         const head = {
           index: plan[i].index,
+          /*
+           * 曲目 id 一并递过去：原生后台接歌推系统卡时，要拿它去缓存目录读
+           * 前端落盘的歌词（`lrc_<hash(id)>.lrc`）。没有 id 就只能退回
+           * 「歌名 - 歌手」——用户 2026-12-09 报的「锁屏歌词推不过去」。
+           */
+          id: t.id,
           title: t.title,
           artist: t.artist,
           album: t.album,
@@ -2764,7 +2846,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      *     歌词晚一步到不影响出声，晚很多步才影响卡上有没有词；
      *   · 拉不到就跳过（原生那边还有自己找 lrclib 的一条兜底）。
      */
-    void pushLyricsForPlan(plan)
+    void pushLyricsForPlan(lyricPlan, () => seq === prefetchSeq.current)
     } finally {
       pfBusy.current = false
       pfRunningIdx.current = -1
@@ -3362,6 +3444,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      * （用户 2026-12-05 截图）。清表那条不带归属：空表本身就是「不知道」。
      */
     const t = currentTrack(queueState)
+    /*
+     * 归属键必须是真的。
+     *
+     * 队列还没同步好时 `currentTrack` 会返回 null，以前这里就推过去一条
+     * `title: ''` —— 原生把「这张表」记在 (`''`,`''`) 名下，下一次换歌
+     * `bind_lyrics` 一看 key 不对就**把表清掉**，卡上只剩歌名歌手。
+     * 宁可这次不推（表还是上一首的，下一拍会重推），也不要把归属写坏。
+     */
+    if (!t || !t.title.trim()) return
     const head = lines[0]
     const tail = lines[lines.length - 1]
     /* id 也进签名：两首歌行数/首尾句恰好一样时，不能因为签名相同就漏推 */

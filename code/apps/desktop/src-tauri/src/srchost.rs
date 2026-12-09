@@ -252,12 +252,27 @@ mod health {
 /// 日志里的形状（2026-12-08）：`音质 master 返回了空地址（已超时）`、
 /// `yy.zddyr.top DNS 解析失败`、`api.xinghai.com 卡满 10 秒`。
 /// 空地址本身不算（那是没货），但后面跟了「已超时」就算。
-fn net_like(e: &str) -> bool {
+///
+/// `pub(crate)`：`player.rs` 判「这一轮失败是断网还是歌没有」要用同一把尺子
+/// （见 `relay_net_fail`），两边判据必须一致，不能各写一份。
+pub(crate) fn net_like(e: &str) -> bool {
     const NEEDLES: [&str; 12] = [
         "超时", "timeout", "timed out", "dns", "DNS", "解析", "连接", "network", "Network",
         "连不上", "refused", "connect",
     ];
     NEEDLES.iter().any(|n| e.contains(n))
+}
+
+/// 这个失败是不是「**这个源**给不出可用的地址」——比 `net_like` 宽一档。
+///
+/// 只用于**熔断**，不能拿去判「是不是断网」（`player.rs` 的 `relay_net_fail`
+/// 用的是 `net_like`：那边判错的代价是整晚吃光歌单）。
+///
+/// 多出来的是「无效URL」：FFAPI 这种源稳定回一句 `返回无效URL`，
+/// 既不算网络失败也不算成功，以前永远漏出熔断——2026-12-09 的日志里它
+/// 一轮轮地打满 25 次，一次也没被冷落过。
+pub(crate) fn dead_like(e: &str) -> bool {
+    net_like(e) || e.contains("无效URL") || e.contains("无效 URL")
 }
 
 /* ------------------------------------------------------------------ */
@@ -365,6 +380,27 @@ impl ScriptHost {
         cookies: &HashMap<String, String>,
         budget_ms: u64,
     ) -> Result<String, String> {
+        self.resolve_excluding(scripts, platform, quality, raw, cookies, budget_ms, &[])
+    }
+
+    /// 同 [`Self::resolve`]，但**不要** `deny` 里那几条地址。
+    ///
+    /// 用途只有一个：探活发现某条直链根本不是音频（平台回了 404 / 一页 HTML，
+    /// 网易那条免登录 `outer/url` 对会员歌就是这样）。那条链接是**这首歌**在这个
+    /// 源上的答案，换首歌就变了——但同一首歌换**另一个源**往往有真音频。
+    /// 把死链列进 `deny`，下次就等别的源给地址，而不是又拿同一条去撞墙。
+    ///
+    /// 全部源都只给出被拒的地址时返回 `Err`（调用方据此跳过这一首）。
+    pub fn resolve_excluding(
+        &self,
+        scripts: &[ChainSource],
+        platform: &str,
+        quality: &str,
+        raw: &serde_json::Value,
+        cookies: &HashMap<String, String>,
+        budget_ms: u64,
+        deny: &[String],
+    ) -> Result<String, String> {
         if scripts.is_empty() {
             return Err("没有可用音源脚本".into());
         }
@@ -372,7 +408,20 @@ impl ScriptHost {
         let mut errs: Vec<String> = Vec::new();
 
         // ① 全部发出去（不等）
-        type Pending = (String, String, std::sync::mpsc::Receiver<Result<String, String>>);
+        /*
+         * 第 4 项是「这条活是什么时候发出去的」。
+         *
+         * 有了它才能判「这一次失败是秒回（真没货）还是把预算耗光了才回」——
+         * 星海 / 星澜每分钟都报「音质 128k 返回了空地址」，可它们其实是跑满
+         * 6 秒 / 档之后才说没货的（2026-12-09 日志：175 次、中位 18 秒）。
+         * 光看错误串永远认不出它们是死源。
+         */
+        type Pending = (
+            String,
+            String,
+            std::sync::mpsc::Receiver<Result<String, String>>,
+            u64,
+        );
         let mut wait: Vec<Pending> = Vec::new();
         /*
          * 先按「健康度」分两堆。冷却中的直接不发包——这一步省下的是**整首的
@@ -437,7 +486,7 @@ impl ScriptHost {
                 errs.push(format!("{}: 取链线程已退出", source.label()));
                 continue;
             }
-            wait.push((source.key(), source.label(), rrx));
+            wait.push((source.key(), source.label(), rrx, wall_ms()));
         }
 
         /*
@@ -461,14 +510,31 @@ impl ScriptHost {
          * 「这首歌没货」（空地址）和「脚本不支持这个平台」换首歌/换个平台就好了，
          * 拿它们熔断会让冷门歌连累整晚的取链。
          */
-        let note_fail = |key: &str, e: &str| -> String {
-            if net_like(e) {
-                match health::note_net_fail(key, wall_ms()) {
-                    Some(ms) => format!("{e}（连续网络失败，冷却 {} 分钟）", ms / 60_000),
-                    None => e.to_string(),
-                }
+        /*
+         * 满预算的比例线。到这条线还不出链，就算这个源「这次白等了」。
+         *
+         * 0.82 而不是 1.0：预算和实际耗时总有几十毫秒抖动，卡死在 1.0 上
+         * 会让真正的死源永远差一口气命中。
+         */
+        let slow_ms = (per.as_millis() as u64) * 82 / 100;
+        let note_fail = |key: &str, e: &str, slow: bool| -> String {
+            /*
+             * 三种都算「这个源给不出可用的地址」：
+             *   · 网络层失败（超时 / DNS / 连不上）——`net_like`；
+             *   · 明确回了「无效URL」——FFAPI 这类，一路都在回这句，
+             *     既不算成功也不算失败，以前永远漏出熔断；
+             *   · 没报错、但把整档预算耗光才说没货——星海 / 星澜的真身。
+             */
+            let why = if dead_like(e) {
+                "网络/地址无效"
+            } else if slow {
+                "耗尽取链预算"
             } else {
-                e.to_string()
+                return e.to_string();
+            };
+            match health::note_net_fail(key, wall_ms()) {
+                Some(ms) => format!("{e}（{why}，连续失败，冷却 {} 分钟）", ms / 60_000),
+                None => e.to_string(),
             }
         };
         loop {
@@ -477,10 +543,18 @@ impl ScriptHost {
                 if taken[i] {
                     continue;
                 }
-                let (key, label, rx) = &wait[i];
+                let (key, label, rx, started) = &wait[i];
                 match rx.try_recv() {
                     Ok(Ok(url)) if !url.is_empty() => {
                         taken[i] = true;
+                        /*
+                         * 这条地址刚被探活判死（不是音频 / 403）：**不算它出链**。
+                         * 既不能拿去用，也不能记「健康」——它给的就是死的。
+                         */
+                        if deny.iter().any(|d| *d == url) {
+                            errs.push(format!("{label}: 只给出同一条失效链接"));
+                            continue;
+                        }
                         /* 出链了就复活，冷却 / 连败计数一起清 */
                         health::note_ok(key);
                         // 首选直接交付：用户配的顺序就是答案
@@ -492,11 +566,24 @@ impl ScriptHost {
                     }
                     Ok(Ok(_)) => {
                         taken[i] = true;
-                        errs.push(format!("{label}: 返回了空地址"));
+                        /*
+                         * 「没货」要看它是**怎么**说的。
+                         *
+                         * 秒回一句「没货」= 这个源确实没这首（换首歌它就有了），
+                         * 不该熔断。把整档预算跑满才说「没货」= 它根本没在干活，
+                         * 只是拖到超时再报一句好听的话——星海 175 次、星澜 141 次
+                         * 全是这个形态（2026-12-09）。
+                         */
+                        let slow = wall_ms().saturating_sub(*started) >= slow_ms;
+                        errs.push(format!(
+                            "{label}: {}",
+                            note_fail(key, "返回了空地址", slow)
+                        ));
                     }
                     Ok(Err(e)) => {
                         taken[i] = true;
-                        errs.push(format!("{label}: {}", note_fail(key, &e)));
+                        let slow = wall_ms().saturating_sub(*started) >= slow_ms;
+                        errs.push(format!("{label}: {}", note_fail(key, &e, slow)));
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => alive += 1,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -532,10 +619,10 @@ impl ScriptHost {
          * "K×H测试: 取链超时（已超时）"，第二条到底试没试过、为什么死，
          * 日志完全看不出来——2026-11-26 那轮排查就是这么被带偏的。
          */
-        for (i, (key, label, _)) in wait.iter().enumerate() {
+        for (i, (key, label, _, _)) in wait.iter().enumerate() {
             if !taken[i] {
-                /* 抽水抽到 deadline = 这条源没在预算里给出地址，记一次网络失败 */
-                let e = note_fail(key, "取链超时");
+                /* 抽水抽到 deadline = 这条源没在预算里给出地址，一定是白等满 */
+                let e = note_fail(key, "取链超时", true);
                 errs.push(format!("{label}: {e}"));
             }
         }
@@ -1918,6 +2005,28 @@ mod tests {
         assert!(host
             .resolve(std::slice::from_ref(&src), "wy", "320k", &raw, &HashMap::new(), 3_000)
             .is_err());
+
+        /*
+         * 被探活判死的那条地址要能排除掉。
+         *
+         * 2026-12-09 的日志里 33 次失败是「直链返回的不是音频（text/html）」：
+         * 网易那条免登录直链对会员歌只回一页 HTML，而重试时如果不排除它，
+         * 拿回来的还是同一条，白白再撞一次墙。
+         *
+         * 这个假源只有一条地址，排除之后就该一个都拿不到（`Err`）。
+         */
+        let deny = vec!["https://example.com/abc123.flac.mp3".to_string()];
+        assert!(host
+            .resolve_excluding(
+                std::slice::from_ref(&src),
+                "tx",
+                "flac",
+                &raw,
+                &HashMap::new(),
+                3_000,
+                &deny,
+            )
+            .is_err());
     }
 
     /// 异步 HTTP 桥：promise 风格和回调风格都要能拿到响应。
@@ -2233,6 +2342,24 @@ mod tests {
         /* 成功一次：连败和冷却一起清 */
         health::note_ok(k);
         assert!(!health::cooling(k, 1_000));
+    }
+
+    /// 熔断的额外判据只该多认「无效URL」，别把别的错误也拉进来。
+    ///
+    /// 2026-12-09 的日志：FFAPI 稳定回 `返回无效URL`，一轮轮打满 25 次也
+    /// 没被冷落过；而「返回了空地址」在**秒回**时是真没货（冷门歌换一首
+    /// 就有了），拿它熔断会误伤。两者必须分开。
+    #[test]
+    fn dead_like_only_adds_invalid_url() {
+        assert!(dead_like("FFAPI: 返回无效URL"));
+        assert!(dead_like("FFAPI: 返回无效 URL"));
+        /* 网络类照旧算 */
+        assert!(dead_like("取链超时"));
+        assert!(dead_like("yy.zddyr.top DNS 解析失败"));
+        /* 明确「没货」但没耗预算：不算 */
+        assert!(!dead_like("音质 320k 返回了空地址"));
+        /* 脚本压根不支持这个平台：也不算（换个平台就有） */
+        assert!(!dead_like("音源未声明支持 wy"));
     }
 
     /// 反复熔断要越冷越久（老挂的源别每 5 分钟就来试一次），封顶半小时。

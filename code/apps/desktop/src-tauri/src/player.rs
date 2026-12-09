@@ -1042,7 +1042,40 @@ pub struct PrefetchItem {
     /// 原生自己接歌时推系统卡要填这个（那颗 ♡ 是原生写的）：没有它，
     /// 用户收藏过的歌在锁屏上会被画成空心（2026-12-05 实报）。
     pub fav: bool,
+    /// 这条地址是什么时候拿到的（前端递表的那一刻）。
+    ///
+    /// **直链有期限**：平台回的是带签名的临时地址，放一小时后照样"取得到"，
+    /// 一拉就 403。后台 JS 冻着没人换表，只能靠时间判——见 `fresh()`。
+    pub at: Instant,
+    /// 曲目 id（`online:wy:123` / 本地曲目自带的那种）。
+    ///
+    /// 只为一件事：换歌推卡时拿来读**前端落盘的歌词**（见
+    /// `ios_media::bind_lyrics`）。以前接歌时手里只有歌名和歌手，前端冻着
+    /// 又推不了表，卡上就只剩「歌名 - 歌手」。
+    pub id: String,
 }
+
+impl PrefetchItem {
+    /// 表里这一项还能不能直接用。
+    ///
+    /// 本地文件永远有效；直链只认 [`PF_URL_TTL`] 以内的。
+    /// 过期不是「这首歌不能放」，是**这条地址死了**——调用方该退回现场取链
+    /// （`relay_dir` → `host.resolve`），而不是拿着它去撞 403 然后把整首跳过。
+    fn fresh(&self) -> bool {
+        if self.path.as_deref().is_some_and(|p| !p.is_empty()) {
+            return true;
+        }
+        self.at.elapsed() < PF_URL_TTL
+    }
+}
+
+/// 预告表里直链的保鲜期。
+///
+/// 2026-12-09 的日志：表是 `1796792701` 递的（JS 还在前台），之后 JS 被冻了
+/// 39 分钟，曲终还用着那批地址 —— `play 失败 idx=26/27/28/29/30 remote=true:
+/// 拉流失败：HTTP 403` 一口气连跳五首。十分钟足够覆盖正常的前台补表节奏，
+/// 后台超过这个点就该重新问平台。
+const PF_URL_TTL: Duration = Duration::from_secs(600);
 
 pub struct Shared {
     pub playing: AtomicBool,
@@ -1262,6 +1295,20 @@ pub struct Shared {
     /// 或原生自己现场取的链）。记一份，上一曲就能**立刻**切过去——不必再等一次
     /// 取链（真机上能等 9 秒，用户看着像没点成功：2026-12-06 实报）。
     pub recent_src: Mutex<Vec<(usize, TrackSrc)>>,
+    /// 「同一首换源重取」的节流：下标 + 时刻。
+    ///
+    /// 403 / 401 是**这条链接死了**，不是这首歌没有（网易那条免登录直链过期后
+    /// 就回 403）。整首跳过太亏：重新问一次平台，拿到的往往是另一台 CDN 的地址。
+    /// 但同一首不能无限重取——403 → 重取 → 403 会打转，所以两分钟内只许一次，
+    /// 再来就老实往下接一首。
+    pub rebind_at: Mutex<Option<(usize, Instant)>>,
+    /// 连续几首「没能出声」（原生自动接歌那条路）。成功起播就清零。
+    ///
+    /// 三首连着放不出来，基本不是三首歌同时坏了，而是网断了 / 音源全挂了。
+    /// 这时候**绝不能继续往后跳**：后台没人看着，一路跳下去会把整张歌单吃光——
+    /// 2026-12-09 那次断网一分多钟，`end idx=25` 之后连着 `play 失败` 26~30，
+    /// 五首歌一次都没响过就从队列里过去了。
+    pub dead_streak: AtomicUsize,
 }
 
 impl Default for Shared {
@@ -1312,6 +1359,8 @@ impl Default for Shared {
             rebuilding: AtomicBool::new(false),
             relay_target: AtomicUsize::new(usize::MAX),
             recent_src: Mutex::new(Vec::new()),
+            rebind_at: Mutex::new(None),
+            dead_streak: AtomicUsize::new(0),
         }
     }
 }
@@ -1736,6 +1785,13 @@ impl Player {
                                     s.play();
                                     *sh.started_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                                     sh.playing.store(true, Ordering::SeqCst);
+                                    /* 出声了：连续失败计数清零（断网那段过去了） */
+                                    sh.dead_streak.store(0, Ordering::SeqCst);
+                                    /*
+                                     * 真的出声了才记历史：加载失败的那一首不该出现在
+                                     * 「最近播放」里（和前端那条口径一致）。
+                                     */
+                                    note_history(&sh, index);
                                 } else {
                                     *sh.started_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                     sh.playing.store(false, Ordering::SeqCst);
@@ -1807,7 +1863,50 @@ impl Player {
                              * 其它加载失败（404 / 解码不了）换源也白搭，直接往后接。
                              */
                             let trial_reject = remote && msg.contains("试听片段");
-                            if auto_chain && trial_reject {
+                            /*
+                             * **地址过期（403/401/410）≠ 这首歌没有。**
+                             *
+                             * 平台回的是带签名的临时直链，放久了或者被别处用过
+                             * 就回 403——同一首歌问第二次往往就是另一个 CDN 的
+                             * 地址、照样能放。以前这里一律「往下接一首」，用户
+                             * 听到的就是「连着跳过好几首，那几首一次都没响过」
+                             * （2026-12-09 日志 idx=26~30 一秒内连跳五首，全是 403）。
+                             *
+                             * 同曲重取放线程里做（取链 1~9 秒，不能挡音频线程）；
+                             * 重取失败或探活不过，它会自己 `relay_next` 往下接，
+                             * 不会停在这儿。
+                             */
+                            let expired = auto_chain && remote && url_expired(&msg);
+                            /*
+                             * 连着几首都放不出来 → 按断网处理，停在这儿等网。
+                             *
+                             * 见 `Shared::dead_streak`：断网时每一首都「取链失败」
+                             * 或「拉流失败」，继续往后接就是把整张歌单吃空。
+                             * 停在当前这一首、挂一个自愈重试，网回来接着放同一首。
+                             */
+                            let streak = if auto_chain {
+                                sh.dead_streak.fetch_add(1, Ordering::SeqCst) + 1
+                            } else {
+                                /* 用户自己点的那首失败：前端会提示并重试，不参与计数 */
+                                0
+                            };
+                            let net_storm = auto_chain
+                                && streak >= NET_STREAK_MAX
+                                && crate::srchost::net_like(&msg);
+                            if net_storm {
+                                log_line(&format!(
+                                    "play 失败 idx={index} 连续 {streak} 首没出声：停在原地等网"
+                                ));
+                                sh.ended.store(true, Ordering::SeqCst);
+                                relay_retry_later(sh.clone(), tx_self.clone(), true);
+                            } else if expired
+                                && allow_rebind(&sh, index)
+                                && rebind_same_track(&sh, &tx_self, index, Some(&path))
+                            {
+                                log_line(&format!(
+                                    "play 失败 idx={index} 地址过期 -> 同曲换源重取"
+                                ));
+                            } else if auto_chain && trial_reject {
                                 let sh3 = sh.clone();
                                 let tx3 = tx_self.clone();
                                 let gen = sh.load_gen.load(Ordering::SeqCst);
@@ -2727,6 +2826,7 @@ impl Player {
                                  * 等前端醒来再换的话，新歌已经响着、卡片还挂在上一首。
                                  */
                                 card_for_parts(
+                                    n.id.clone(),
                                     n.title.clone(),
                                     n.artist.clone(),
                                     n.album.clone(),
@@ -3425,12 +3525,25 @@ fn take_next_prefetch(sh: &Shared) -> Option<PrefetchItem> {
             return None;
         }
     }
-    let item = q.pop_front();
-    if let Some(n) = &item {
+    /*
+     * 逐项往外吃，**过期的直链直接丢掉**（本地路径不算，它永远有效）。
+     *
+     * 后台 JS 冻着时这张表是「几十年前」递的：地址早成了 403，拿去接就是
+     * 「切过去了、没声音、再跳下一首」——2026-12-09 一口气连跳了五首。
+     * 丢掉之后返回 None，交给 relay 现场取链，听的还是这首歌。
+     */
+    while let Some(item) = q.pop_front() {
         /* 吃掉一项之后，这张表的「起点」就跟着往前挪一首 */
-        sh.pf_base.store(n.index, Ordering::SeqCst);
+        sh.pf_base.store(item.index, Ordering::SeqCst);
+        if item.fresh() {
+            return Some(item);
+        }
+        log_line(&format!(
+            "pf 过期 idx={} \"{}\" -> 现场取链",
+            item.index, item.title
+        ));
     }
-    item
+    None
 }
 
 /// 队列顺序里的「下一首」。
@@ -3516,6 +3629,19 @@ fn ready_src(sh: &Shared, index: usize) -> Option<(TrackSrc, f64)> {
     if let Ok(mut q) = sh.prefetch.lock() {
         if let Some(pos) = q.iter().position(|p| p.index == index) {
             let it = q[pos].clone();
+            /*
+             * 地址过期了就当表里没有这一首：**别拿它去撞 403**。
+             * 撞上去的结果是「整首跳过」（2026-12-09 连跳五首），
+             * 而退回现场取链只是多等一两秒，听的还是同一首歌。
+             */
+            if !it.fresh() {
+                q.remove(pos);
+                log_line(&format!(
+                    "pf 过期 idx={index} \"{}\" -> 现场取链",
+                    it.title
+                ));
+                return None;
+            }
             let src = match (&it.url, &it.path) {
                 (Some(u), _) if !u.is_empty() => Some(TrackSrc::Url(u.clone())),
                 (_, Some(p)) if !p.is_empty() && std::path::Path::new(p).is_file() => {
@@ -3544,6 +3670,43 @@ fn ready_src(sh: &Shared, index: usize) -> Option<(TrackSrc, f64)> {
     None
 }
 
+/// 「这首真的出声了」——记一条播放历史。
+///
+/// 为什么不靠前端：iOS 后台把 WebView 冻住之后，`PlayerProvider` 里那条
+/// 「`snapshot.playing` 变了就 `recordHistory`」的 effect 根本不会跑
+/// （2026-12-09 的日志里 JS trace 断 39 分钟，原生 `pos=` 一秒没断）。
+/// 用户看到的是「后台放了一路，历史里一首没有」。
+///
+/// 这里只往 `history-pending.jsonl` 追加一行，前端醒来时取走并合并
+/// （见 `crate::history` 头部）。**放线程里做**：这条在音频线程上跑，
+/// 查原料链要拿锁、写文件要 I/O，都不能挡着出声。
+fn note_history(sh: &Arc<Shared>, index: usize) {
+    let sh = sh.clone();
+    std::thread::spawn(move || {
+        let hit = sh
+            .chain
+            .lock()
+            .ok()
+            .and_then(|c| c.items.iter().find(|i| i.index == index).cloned());
+        let Some(it) = hit else { return };
+        /* `online:wy:123456` → `wy`；本地曲目没有 platform，留空 */
+        let source = it
+            .id
+            .strip_prefix("online:")
+            .and_then(|r| r.split(':').next())
+            .unwrap_or("");
+        crate::history::note_start(
+            &it.id,
+            &it.title,
+            &it.artist,
+            &it.album,
+            it.duration,
+            &it.cover,
+            source,
+        );
+    });
+}
+
 /// 系统媒体卡片（锁屏 / 控制中心）换到这一首。
 ///
 /// `card_for` 是**原生自己接歌**的唯一收口（直链表接上的、现场取链接上的都走这里），
@@ -3551,6 +3714,7 @@ fn ready_src(sh: &Shared, index: usize) -> Option<(TrackSrc, f64)> {
 /// 就停在上一首。
 fn card_for(item: &crate::srchost::ChainItem) {
     card_for_parts(
+        item.id.clone(),
         item.title.clone(),
         item.artist.clone(),
         item.album.clone(),
@@ -3578,6 +3742,7 @@ fn fav_of(title: &str, artist: &str, fallback: bool) -> bool {
 /// 要退回实际在播的那首」才传引擎真值——那时候歌根本没换，写 0 等于把进度条
 /// 抹掉（见 `relay_fail`）。
 fn card_for_parts(
+    id: String,
     title: String,
     artist: String,
     album: String,
@@ -3629,7 +3794,7 @@ fn card_for_parts(
          *
          * 顺序不能反：先 update 再 bind，第一秒的卡一定是错的。
          */
-        let need_lyrics = crate::ios_media::bind_lyrics(&title, &artist);
+        let need_lyrics = crate::ios_media::bind_lyrics(&title, &artist, &id);
         crate::smtc::update(
             &app,
             title.clone(),
@@ -3648,7 +3813,12 @@ fn card_for_parts(
          * 放后面会被「没有封面」这条早退挡掉。
          */
         if !need_lyrics {
-            crate::ios_media::spawn_fetch_lyrics(title.clone(), artist.clone(), dur);
+            crate::ios_media::spawn_fetch_lyrics(
+                title.clone(),
+                artist.clone(),
+                dur,
+                id.clone(),
+            );
         }
         let art = crate::coverart::resolve(&cover);
         let Some(a) = art else { return };
@@ -3679,8 +3849,35 @@ fn card_for_parts(
     });
 }
 
+/// 「这一轮失败是网络问题，不是这首歌没有」。
+///
+/// 只用来决定**要不要继续往后跳**：断网时往后跳等于白扔歌，歌真的没有时
+/// 停在原地才是错。两者的区别只有一个——源到底有没有「明确答过」：
+///
+/// · `空地址` / `未找到可播链接` / `未声明支持` = 源答了「我这没有这首歌」
+///   → 不是断网，该跳过这一首接着放下一首；
+/// · 其余带网络字样的（超时 / DNS / Socket / 连接失败）、或者全部在冷却
+///   → 断网，别动歌单。
+///
+/// 判据和 `srchost::net_like` 共用同一把尺子（那边用它算熔断）。
+fn relay_net_fail(err: &str) -> bool {
+    if err.contains("空地址")
+        || err.contains("未找到可播链接")
+        || err.contains("未声明支持")
+        || err.contains("试听片段")
+    {
+        return false;
+    }
+    crate::srchost::net_like(err) || err.contains("冷却中")
+}
+
 /// 取链失败后最多往后跳几首再试（连跳三首都废，就当这轮真没得放了）
 const RELAY_SKIP_MAX: usize = 3;
+/// 连着几首没出声就按「断网」处理：不再往后跳，停在原地等网。
+///
+/// 三首是权衡：一首两首还可能是「这两首恰好没资源」，三首连着废基本就是网的问题。
+/// 到了这条线还继续跳，后台没人看着，整张歌单会被一路吃空。
+const NET_STREAK_MAX: usize = 3;
 /// 全失败之后自愈重试：次数与间隔（6 次 × 15 秒 ≈ 一分半的断网容错）
 const RELAY_RETRY_MAX: usize = 6;
 const RELAY_RETRY_SECS: u64 = 15;
@@ -3690,7 +3887,7 @@ const RELAY_RETRY_SECS: u64 = 15;
 /// 返回 true = 已经安排上了（同步放本地文件，或起了取链线程），调用方不要再置
 /// `ended`；返回 false = 接不上（没有原料 / 没有宿主），退回老路等前端醒来。
 fn relay_next(sh: &Arc<Shared>, tx: &Sender<Cmd>) -> bool {
-    let ok = relay_dir(sh, tx, 0, Dir::Next, true);
+    let ok = relay_dir(sh, tx, 0, Dir::Next, true, false);
     if !ok {
         /* 没安排上：挂起目标作废，下一轮从引擎真实下标重新算 */
         sh.relay_target.store(usize::MAX, Ordering::SeqCst);
@@ -3700,20 +3897,7 @@ fn relay_next(sh: &Arc<Shared>, tx: &Sender<Cmd>) -> bool {
 
 /// 锁屏 / 控制中心按「上一曲」：同一条 relay 通道，方向反过来。
 fn relay_prev(sh: &Arc<Shared>, tx: &Sender<Cmd>) -> bool {
-    let ok = relay_dir(sh, tx, 0, Dir::Prev, true);
-    if !ok {
-        sh.relay_target.store(usize::MAX, Ordering::SeqCst);
-    }
-    ok
-}
-
-/// `skip` = 跳过窗口里的前几首（取链失败后接着往后试，见下方失败分支）。
-///
-/// 为什么必须能跳：一首歌取链失败就置 `ended`，用户听到的是「放到第 N 首突然
-/// 静音，再也不往下走了」——后台连着放几小时，撞上一首坏的概率并不低。
-/// 宁可跳过那一首，也不能让整条链断掉。
-fn relay_from(sh: &Arc<Shared>, tx: &Sender<Cmd>, skip: usize) -> bool {
-    let ok = relay_dir(sh, tx, skip, Dir::Next, false);
+    let ok = relay_dir(sh, tx, 0, Dir::Prev, true, false);
     if !ok {
         sh.relay_target.store(usize::MAX, Ordering::SeqCst);
     }
@@ -3792,12 +3976,139 @@ fn respawn_from_other_source(
     true
 }
 
+/// 这条错误是不是「地址失效」而不是「这首歌没有」。
+///
+/// 403 / 401 / 410 是**平台在拒绝这条链**：签名过期、被别的 IP 用过、CDN 那边
+/// 换了规则——同一首歌问第二次往往就是另一台机器上的地址。404 和解码失败不在此列
+/// （那是这首歌/这个文件真有问题），继续沿用「跳过这一首」的老办法。
+fn url_expired(msg: &str) -> bool {
+    msg.contains("HTTP 403") || msg.contains("HTTP 401") || msg.contains("HTTP 410")
+}
+
+/// 同一首「换源重取」的节流：两分钟内只许一次。
+///
+/// 不节流的话，403 → 重取 → 又是 403 会打转（而且每一轮都烧 9 秒配额）。
+/// 只有**同一首**才互相节流：换了一首就该立刻允许，不能因为上一首刚试过
+/// 就让这首歌白背一次「不许换源」。
+fn allow_rebind(sh: &Shared, index: usize) -> bool {
+    let Ok(mut g) = sh.rebind_at.lock() else {
+        return false;
+    };
+    if let Some((i, t)) = *g {
+        if i == index && t.elapsed() < Duration::from_secs(120) {
+            return false;
+        }
+    }
+    *g = Some((index, Instant::now()));
+    true
+}
+
+/// 同曲换源重取：这条地址死了（403 / 探活不是音频）之后，问平台要一条新的，
+/// 从 0 秒接着放。
+///
+/// `deny` = 刚判死的那条地址。传下去之后 `host.resolve` 会**跳过它**，等别的
+/// 源给地址——同一首歌换另一个源往往就有真音频（网易那条免登录 `outer/url`
+/// 对会员歌只会回一页 HTML，而别的聚合源拿得到整曲）。
+///
+/// 和 `respawn_from_other_source` 的区别只有一个：**失败也要有人往下接**。
+/// 那条是「流在同一个位置反复断」，失败还能退回同链续播；这条是「这首根本没
+/// 放出来」，失败不接就永远是静音。所以失败 / 探活不过都直接 `relay_next`。
+fn rebind_same_track(
+    sh: &Arc<Shared>,
+    tx: &Sender<Cmd>,
+    index: usize,
+    deny: Option<&str>,
+) -> bool {
+    let Some(host) = sh.host.get().cloned() else {
+        return false;
+    };
+    let (item, scripts, cookies) = {
+        let Ok(c) = sh.chain.lock() else { return false };
+        let Some(it) = c.items.iter().find(|i| i.index == index).cloned() else {
+            return false;
+        };
+        (it, c.scripts.clone(), c.cookies.clone())
+    };
+    if scripts.is_empty() {
+        return false;
+    }
+    let Some(raw_text) = item.raw.clone() else {
+        return false;
+    };
+    let Ok(raw) = serde_json::from_str::<serde_json::Value>(&raw_text) else {
+        return false;
+    };
+    let sh2 = sh.clone();
+    let tx2 = tx.clone();
+    let gen = sh.load_gen.load(Ordering::SeqCst);
+    let deny: Vec<String> = deny.filter(|d| !d.is_empty()).map(|d| vec![d.to_string()]).unwrap_or_default();
+    std::thread::spawn(move || {
+        let q = crate::srchost::cap_quality(&item.quality, "320k");
+        let r = host.resolve_excluding(&scripts, &item.platform, &q, &raw, &cookies, 9_000, &deny);
+        /* 期间用户自己点了别的歌 / 前端接手了：这次结果作废 */
+        if sh2.load_gen.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        if sh2.playing.load(Ordering::SeqCst) {
+            return;
+        }
+        let url = match r {
+            Ok(u) if !u.is_empty() => u,
+            Ok(_) => {
+                log_line(&format!("play 失败 idx={index} 同曲换源：空地址 -> 往下接"));
+                let _ = relay_next(&sh2, &tx2);
+                return;
+            }
+            Err(e) => {
+                log_line(&format!("play 失败 idx={index} 同曲换源失败：{e} -> 往下接"));
+                let _ = relay_next(&sh2, &tx2);
+                return;
+            }
+        };
+        /*
+         * 取到链 ≠ 能播：这条新地址照样可能是 404 / 一页 HTML / 试听片段。
+         * 探活一次（16KB / 4 秒），过了才喂给播放器。
+         */
+        match crate::net::probe_audio(&url) {
+            Ok(p) if p.got >= 8 * 1024 && !looks_like_trial(&p, item.duration) => {
+                log_line(&format!(
+                    "play 失败 idx={index} 同曲换源成功（{}/{}B）",
+                    p.content_type, p.got
+                ));
+                let dur = if p.duration > 0.0 { p.duration } else { item.duration };
+                let _ = tx2.send(Cmd::Play {
+                    src: TrackSrc::Url(url),
+                    index,
+                    duration_hint: dur,
+                    start_at: 0.0,
+                    autoplay: true,
+                    /* 内部动作：不带代号 */
+                    epoch: 0,
+                });
+            }
+            Ok(p) => {
+                log_line(&format!(
+                    "play 失败 idx={index} 同曲换源探活太短 {}B -> 往下接",
+                    p.got
+                ));
+                let _ = relay_next(&sh2, &tx2);
+            }
+            Err(e) => {
+                log_line(&format!("play 失败 idx={index} 同曲换源探活失败 {e} -> 往下接"));
+                let _ = relay_next(&sh2, &tx2);
+            }
+        }
+    });
+    true
+}
+
 fn relay_dir(
     sh: &Arc<Shared>,
     tx: &Sender<Cmd>,
-    skip: usize,
+    tries: usize,
     dir: Dir,
     announce: bool,
+    same: bool,
 ) -> bool {
     /*
      * 从哪一首往后数。
@@ -3805,6 +4116,14 @@ fn relay_dir(
      * 正常情况是引擎当前下标；但上一轮 relay 已经把卡换成目标曲、声音还在路上
      * 时，`sh.index` 仍是旧歌。这时候用户再按一次下一曲，必须从**挂起的目标**
      * 往后数，否则两下只前进一首、中间那首被跳过（2026-12-05 实报）。
+     *
+     * 失败重试也走这一条：`relay_target` 此刻正是**刚才废掉的那一首**，
+     * 从这里往后走一步就是下一首。
+     *
+     * **以前这里还叠了一个 `skip` 跳步，两笔账一起算 —— 那是「整片歌从没播过」
+     * 的根因（2026-12-09 日志：idx=1 曲终失败后依次试 2 → 4 → 7 → 11，
+     * 一步跨 1、2、3、4 首，中间六首既没取链也没出声）。现在只认 `relay_target`，
+     * 每次失败只往前挪一首。
      */
     let engine_cur = sh.index.load(Ordering::SeqCst);
     let pending = sh.relay_target.load(Ordering::SeqCst);
@@ -3818,10 +4137,18 @@ fn relay_dir(
     };
     let (scripts, cookies, item) = {
         let Ok(chain) = sh.chain.lock() else { return false };
-        let mut it = step(&chain, cur);
-        for _ in 0..skip {
-            it = it.and_then(|i| step(&chain, i.index));
-        }
+        /*
+         * `same` = 重试**这一首**而不是下一首。
+         *
+         * 只给「连着几首都没出声」那条退路用：那种情况不是歌坏了而是网断了，
+         * 往后跳等于白扔歌（断网期间跳掉的那几首，用户再也想不起来去听）。
+         * 重试同一首，网一回来就接着放。
+         */
+        let it = if same {
+            chain.items.iter().find(|i| i.index == cur).cloned()
+        } else {
+            step(&chain, cur)
+        };
         let Some(item) = it else {
             /*
              * 表里没有「当前这首」的下一项 = 前端没把原料递过来
@@ -3829,7 +4156,7 @@ fn relay_dir(
              * 「后台为什么接不上」的关键：链里 0 首 vs 有货但取链失败。
              */
             log_line(&format!(
-                "relay 无下一项 cur={cur} chain={} skip={skip}",
+                "relay 无下一项 cur={cur} chain={}",
                 chain.items.len()
             ));
             return false;
@@ -4052,10 +4379,24 @@ fn relay_dir(
                          */
                         if looks_like_trial(&p, item.duration) {
                             log_line(&format!(
-                                "relay 试听片段跳过 idx={} \"{}\" ({:.0}s/{:.0}s)",
+                                "relay 试听片段 idx={} \"{}\" ({:.0}s/{:.0}s)",
                                 item.index, item.title, p.duration, item.duration
                             ));
-                            relay_fail(sh2, tx2, gen, skip, dir, announce);
+                            /*
+                             * 这个源只给试听，不代表别的源也只给试听
+                             * （`spawn_ahead` 那边同一个结论）。换一个源再来一次，
+                             * 还不行才跳过这首。
+                             */
+                            if allow_rebind(&sh2, item.index)
+                                && rebind_same_track(&sh2, &tx2, item.index, Some(&url))
+                            {
+                                log_line(&format!(
+                                    "relay 试听片段 idx={} -> 同曲换源重取",
+                                    item.index
+                                ));
+                                return;
+                            }
+                            relay_fail(sh2, tx2, gen, tries, dir, announce, "试听片段");
                             return;
                         }
                         sh2.auto.store(-1, Ordering::SeqCst);
@@ -4095,17 +4436,54 @@ fn relay_dir(
                             "relay 探活太短 idx={} {} got={}B",
                             item.index, item.title, p.got
                         ));
-                        relay_fail(sh2, tx2, gen, skip, dir, announce);
+                        if allow_rebind(&sh2, item.index)
+                            && rebind_same_track(&sh2, &tx2, item.index, Some(&url))
+                        {
+                            log_line(&format!(
+                                "relay 探活太短 idx={} -> 同曲换源重取",
+                                item.index
+                            ));
+                            return;
+                        }
+                        relay_fail(
+                            sh2,
+                            tx2,
+                            gen,
+                            tries,
+                            dir,
+                            announce,
+                            &format!("探活太短 {}B", p.got),
+                        );
                     }
                     Err(e) => {
-                        log_line(&format!("relay 探活失败 idx={} {e}", item.index));
-                        relay_fail(sh2, tx2, gen, skip, dir, announce);
+                        /*
+                         * 这条日志一定要带地址：33 次失败里绝大多数是
+                         * 「直链返回的不是音频（text/html）」，而以前日志里
+                         * 看不到是哪条地址——分不清是平台回了一页 404 HTML
+                         * （网易那条免登录直链对会员歌就这样），还是 CDN 挂了。
+                         */
+                        log_line(&format!("relay 探活失败 idx={} {e} url={url}", item.index));
+                        /*
+                         * **不是音频 ≠ 这首歌没有。**同一个源给的这条地址对会员歌
+                         * 只会回一页 HTML，换别的源往往拿得到整曲——先换源重取，
+                         * 还不行才跳过这一首。
+                         */
+                        if allow_rebind(&sh2, item.index)
+                            && rebind_same_track(&sh2, &tx2, item.index, Some(&url))
+                        {
+                            log_line(&format!(
+                                "relay 探活失败 idx={} -> 同曲换源重取",
+                                item.index
+                            ));
+                            return;
+                        }
+                        relay_fail(sh2, tx2, gen, tries, dir, announce, &e.to_string());
                     }
                 }
             }
             Err(e) => {
                 log_line(&format!("relay 失败 idx={} {e}", item.index));
-                relay_fail(sh2, tx2, gen, skip, dir, announce);
+                relay_fail(sh2, tx2, gen, tries, dir, announce, &e);
             }
         }
     });
@@ -4116,19 +4494,40 @@ fn relay_dir(
 ///
 /// 抽出来是因为「取链失败」和「取到了但探活不过」走的是同一条退路，
 /// 早先只有前者会往后跳，后者会拿着一条废链硬播。
-fn relay_fail(sh: Arc<Shared>, tx: Sender<Cmd>, gen: u64, skip: usize, dir: Dir, announce: bool) {
+///
+/// `tries` = 这一轮已经试废了几首（0 = 第一次）。**只用来数次数，不能拿去跳步**：
+/// 起点一律是 `relay_target`（刚废掉的那一首），加一步就是下一首。
+/// 以前把这两个含义塞进同一个 `skip` 里，一步跨 1/2/3/4 首，中间整片歌从没播过。
+fn relay_fail(
+    sh: Arc<Shared>,
+    tx: Sender<Cmd>,
+    gen: u64,
+    tries: usize,
+    dir: Dir,
+    announce: bool,
+    err: &str,
+) {
     if sh.load_gen.load(Ordering::SeqCst) != gen {
         return;
     }
     /*
-     * 这一首废了不代表该停。往同一方向再跳一首试（最多三首），
-     * 全部失败才认命置 `ended` 等前端处理。
-     * `relay_dir` 里会自己换卡片、自己校验 load_gen。
+     * 连着几首都没出声、而且每一首都是网络错 = 不是歌坏了，是网断了。
      *
-     * 方向要跟着传：按「上一曲」时撞上一首没资源的，该继续往前找，
-     * 不能反手往后面跳——用户点的是 ⏮。
+     * `relay_fail` 每进来一次就代表「又一首放不出来」。断网的时候继续往后跳，
+     * 后台没人看着，整张歌单会被一路吃空（2026-12-09 一分多钟断网吃了五首）。
+     * 到这条线就**停在这儿等网**，重试也是重试同一首，不往后再挪一首。
+     *
+     * 歌真的没有（源明确回了空地址）不算断网——那种情况该跳过这一首，
+     * 停在原地反而会让后面的好歌全放不出来。
      */
-    if skip < RELAY_SKIP_MAX && relay_dir(&sh, &tx, skip + 1, dir, announce) {
+    let streak = sh.dead_streak.fetch_add(1, Ordering::SeqCst) + 1;
+    let net_storm = streak >= NET_STREAK_MAX && relay_net_fail(err);
+    if net_storm {
+        log_line(&format!(
+            "relay 连续 {streak} 首没出声（{err}）：按断网处理，停在原地不往后跳"
+        ));
+        /* 挂起的目标留着：重试的就是这一首 */
+    } else if tries < RELAY_SKIP_MAX && relay_dir(&sh, &tx, tries + 1, dir, announce, false) {
         return;
     }
     sh.ended.store(true, Ordering::SeqCst);
@@ -4148,8 +4547,14 @@ fn relay_fail(sh: Arc<Shared>, tx: Sender<Cmd>, gen: u64, skip: usize, dir: Dir,
          * 「点了一下下一首，播放被重置了」。换歌挂起记号也在这里解封。
          */
         crate::smtc::clear_pending();
-        /* 整轮全废：挂起的目标也作废，下一轮从引擎真实下标重新算 */
-        sh.relay_target.store(usize::MAX, Ordering::SeqCst);
+        /*
+         * 整轮全废：挂起的目标也作废，下一轮从引擎真实下标重新算。
+         * **断网那种情况例外**：目标留着，重试要重试的就是这一首
+         * （见下面 `relay_retry_later(..., true)`）。
+         */
+        if !net_storm {
+            sh.relay_target.store(usize::MAX, Ordering::SeqCst);
+        }
         let cur = sh.index.load(Ordering::SeqCst);
         let hit = sh
             .chain
@@ -4160,6 +4565,7 @@ fn relay_fail(sh: Arc<Shared>, tx: Sender<Cmd>, gen: u64, skip: usize, dir: Dir,
             let pos = current_position(&sh);
             let dur = *sh.duration.lock().unwrap_or_else(|e| e.into_inner());
             card_for_parts(
+                it.id.clone(),
                 it.title.clone(),
                 it.artist.clone(),
                 it.album.clone(),
@@ -4181,8 +4587,11 @@ fn relay_fail(sh: Arc<Shared>, tx: Sender<Cmd>, gen: u64, skip: usize, dir: Dir,
     /*
      * 后台没有前端来救，`ended` 就是**永久静音**。地铁 / 电梯断网几十秒回来，
      * 用户以为播放器挂了。这里挂一个有限次数的自愈重试：网回来了就接着放。
+     *
+     * 断网那种情况重试**同一首**（`net_storm`），别再往后挪——那几首一次都
+     * 没响过，挪过去就是永久跳过。
      */
-    relay_retry_later(sh.clone(), tx.clone());
+    relay_retry_later(sh.clone(), tx.clone(), net_storm);
 }
 
 /// 后台取链全失败之后的自愈重试。
@@ -4193,7 +4602,8 @@ fn relay_fail(sh: Arc<Shared>, tx: Sender<Cmd>, gen: u64, skip: usize, dir: Dir,
 ///
 /// 只在 `ended` 没被消费、当前也没有在播的时候试：用户自己点了别的歌
 /// （`load_gen` 变了 / 在播了）就不该再插一脚。
-fn relay_retry_later(sh: Arc<Shared>, tx: Sender<Cmd>) {
+/// `same` = 重试**当前这一首**（断网那种情况），而不是往后挪一首。
+fn relay_retry_later(sh: Arc<Shared>, tx: Sender<Cmd>, same: bool) {
     /* 已经有一轮在跑了：别叠成一堆线程对着同一个平台猛打 */
     if sh.relay_retrying.swap(true, Ordering::SeqCst) {
         return;
@@ -4207,7 +4617,11 @@ fn relay_retry_later(sh: Arc<Shared>, tx: Sender<Cmd>) {
             if sh.index.load(Ordering::SeqCst) == usize::MAX {
                 break; /* 用户停掉了 / 队列被清空 */
             }
-            if relay_from(&sh, &tx, 0) {
+            /*
+             * `same` = 排这一轮的时候判出来是断网（见 `relay_fail` 的
+             * `net_storm`）。断网就只重试当前这首，别每 15 秒吃掉一首。
+             */
+            if relay_dir(&sh, &tx, 0, Dir::Next, false, same) {
                 break; /* 安排上了（本地文件或新一轮取链） */
             }
         }
@@ -4248,14 +4662,22 @@ fn spawn_ahead(sh: &Arc<Shared>, tx: &Sender<Cmd>) {
          * 才认命：这是这首歌在这批脚本里的固有待遇，重试也不会变。
          */
         let mut trial_skips = 0u32;
+        /* 本首已经被探活判死的地址：下一轮取链不要再要它们 */
+        let mut dead: Vec<String> = Vec::new();
         /* 表里常备几首：曲终直接接第一首，第二首是「第一首取链失败还能接着接」的余量 */
         const AHEAD_TARGET: usize = 2;
         /*
-         * 6 轮（2026-12-04 从 10 轮改小）：srchost 并发 + 单请求 10s 之后，
-         * 一轮最坏 20s，10 轮就是 200 秒还在死磕——没必要。6 轮已经能覆盖
-         * 「网络抖一段」的场景，再长就是这首歌真取不到，交给 relay/前端。
+         * 3 轮（2026-12-09 从 6 轮再改小）。
+         *
+         * 8 小时日志里按轮次统计探活失败：第 1 轮 14 次、第 2~6 轮各 17 次——
+         * 也就是说有十几首歌是**六轮全部打完**才放弃的，每轮把四个脚本
+         * （最慢的那个 18 秒）整个跑一遍，一首歌烧掉一分半。
+         *
+         * 第 2 轮起本来就在换源（`dead` 列表把上一轮判死的地址排除掉），
+         * 再配上 `srchost::health` 的熔断，前两轮还拿不到就基本是这首歌
+         * 此刻真没资源了。剩下的交给 relay / 前端回前台时那条现场取链。
          */
-        for attempt in 0..6u32 {
+        for attempt in 0..3u32 {
             std::thread::sleep(Duration::from_millis(if attempt < 2 { 6_000 } else { 20_000 }));
             if sh2.index.load(Ordering::SeqCst) != cur {
                 return; // 换过歌，这份「下一首」已经不作数
@@ -4292,8 +4714,20 @@ fn spawn_ahead(sh: &Arc<Shared>, tx: &Sender<Cmd>) {
             }
             let Some(raw_text) = item.raw.clone() else { return };
             let Ok(raw) = serde_json::from_str::<serde_json::Value>(&raw_text) else { return };
+            /*
+             * 前面几轮探活判死的地址（通常是网易那条免登录直链：会员歌只回一页
+             * HTML）。不排除掉的话，下一轮还是同一个源、同一条地址，白重试。
+             */
             // ahead 是提前补表、不等曲终，给宽一点（20s）不伤体感
-            let url = match host.resolve(&scripts, &item.platform, &item.quality, &raw, &cookies, 20_000) {
+            let url = match host.resolve_excluding(
+                &scripts,
+                &item.platform,
+                &item.quality,
+                &raw,
+                &cookies,
+                20_000,
+                &dead,
+            ) {
                 Ok(u) => u,
                 Err(e) => {
                     log_line(&format!(
@@ -4344,7 +4778,7 @@ fn spawn_ahead(sh: &Arc<Shared>, tx: &Sender<Cmd>) {
                             return;
                         }
                         log_line(&format!(
-                            "ahead 试听片段 idx={} \"{}\" ({:.0}s/{:.0}s {}B) 换源重试({}/{})",
+                            "ahead 试听片段 idx={} \"{}\" ({:.0}s/{:.0}s {}B) 换源重试({}/{}) url={url}",
                             item.index,
                             item.title,
                             p.duration,
@@ -4353,12 +4787,20 @@ fn spawn_ahead(sh: &Arc<Shared>, tx: &Sender<Cmd>) {
                             trial_skips,
                             3
                         ));
+                        dead.push(url);
                         continue;
                     }
                     if p.duration > 0.0 { p.duration } else { item.duration }
                 }
                 _ => {
-                    log_line(&format!("ahead 探活失败(第{}轮) idx={} \"{}\"", attempt + 1, item.index, item.title));
+                    log_line(&format!(
+                        "ahead 探活失败(第{}轮) idx={} \"{}\" url={url}",
+                        attempt + 1,
+                        item.index,
+                        item.title
+                    ));
+                    /* 这条地址没有音频：下一轮别再要它，否则永远要到同一条 */
+                    dead.push(url);
                     continue;
                 }
             };
@@ -4369,6 +4811,7 @@ fn spawn_ahead(sh: &Arc<Shared>, tx: &Sender<Cmd>) {
             log_line(&format!("ahead -> idx={} \"{}\"", item.index, item.title));
             q.push_back(PrefetchItem {
                 index: item.index,
+                id: item.id.clone(),
                 path: None,
                 url: Some(url),
                 duration: dur,
@@ -4377,6 +4820,7 @@ fn spawn_ahead(sh: &Arc<Shared>, tx: &Sender<Cmd>) {
                 album: item.album.clone(),
                 cover: item.cover.clone(),
                 fav: item.fav,
+                at: Instant::now(),
             });
             drop(q);
             /* 补到 `AHEAD_TARGET` 首才收工：下一轮会取再往后一首 */
@@ -4800,6 +5244,7 @@ mod tests {
     fn pf(index: usize) -> PrefetchItem {
         PrefetchItem {
             index,
+            id: format!("online:test:{index}"),
             path: None,
             url: Some(format!("https://example.com/{index}.mp3")),
             duration: 200.0,
@@ -4808,6 +5253,7 @@ mod tests {
             album: String::new(),
             cover: String::new(),
             fav: false,
+            at: Instant::now(),
         }
     }
 
@@ -4922,5 +5368,73 @@ mod tests {
         assert!(!stream_err_transient("HTTP 403 Forbidden"));
         assert!(!stream_err_transient("解码失败（可能不是音频文件）：unsupported"));
         assert!(!stream_err_transient("拉流失败：HTTP 404 "));
+    }
+
+    /// 「地址过期」和「这首歌没有」要分开：前者同曲换源还能救回来。
+    ///
+    /// 2026-12-09 的日志里，`play 失败 idx=26..30 remote=true: HTTP 403` 一秒内
+    /// 连跳五首——五首**一次都没响过**，用户看到的就是「跳过歌曲」。
+    #[test]
+    fn expired_url_errors() {
+        assert!(url_expired("拉流失败：HTTP 403 "));
+        assert!(url_expired("拉流失败：HTTP 401 Unauthorized"));
+        assert!(url_expired("拉流失败：HTTP 410 Gone"));
+        assert!(!url_expired("拉流失败：HTTP 404 "));
+        assert!(!url_expired("解码失败（可能不是音频文件）"));
+        assert!(!url_expired("Socket is not connected (os error 57)"));
+    }
+
+    /// 「断网」和「这首歌没有」必须分开判：前者继续往后跳会把歌单吃空，
+    /// 后者停在原地会让后面的好歌全放不出来。
+    ///
+    /// 两条用例都取自 2026-12-09 的真实日志。
+    #[test]
+    fn net_fail_judgement() {
+        /* 断网：全都是网络错，没有任何一条源说「我没有这首歌」 */
+        assert!(relay_net_fail(
+            "轻量音源: 音质 320k: 网络请求失败；星海音乐源: 取链超时；星澜聚合音源: 取链超时"
+        ));
+        assert!(relay_net_fail(
+            "直链不可达（https://music.163.com/song/media/outer/url?id=1.mp3: Network Error: Socket is not connected (os error 57)）"
+        ));
+        assert!(relay_net_fail("网易云/星海音乐源: 冷却中（还剩 240s）"));
+        /* 歌真的没有：源明确答了「空地址 / 未找到可播链接」 */
+        assert!(!relay_net_fail(
+            "轻量音源: 音质 128k: 当前歌曲未找到可播链接：wwwweb:wy:128k: HTTP 404；星海音乐源: 取链超时"
+        ));
+        assert!(!relay_net_fail("星海音乐源: 音质 128k 返回了空地址"));
+        assert!(!relay_net_fail("音源未声明支持 wy"));
+        assert!(!relay_net_fail("试听片段"));
+        /* 探活拿到一页 HTML：这条链接没有音频，不是网断 */
+        assert!(!relay_net_fail("直链返回的不是音频（text/html;charset=utf8）"));
+    }
+
+    /// 预告表里的直链有保鲜期，本地路径没有。    #[test]
+    fn prefetch_url_expires() {
+        let fresh = pf(1);
+        assert!(fresh.fresh());
+        let mut old = pf(2);
+        old.at = Instant::now() - PF_URL_TTL - Duration::from_secs(1);
+        assert!(!old.fresh());
+        /* 本地文件永远是新鲜的：清过缓存才算死，那是另一条判据 */
+        let mut local = pf(3);
+        local.url = None;
+        local.path = Some("/tmp/x.mp3".into());
+        local.at = Instant::now() - PF_URL_TTL - Duration::from_secs(1);
+        assert!(local.fresh());
+    }
+
+    /// 过期的队头必须被丢掉，交给 relay 现场取链——
+    /// 拿它去接的结果是 403 + 整首跳过（2026-12-09 连跳五首）。
+    #[test]
+    fn prefetch_expired_skipped_and_dropped() {
+        let sh = Shared::default();
+        sh.index.store(5, Ordering::SeqCst);
+        let mut a = pf(6);
+        a.at = Instant::now() - PF_URL_TTL - Duration::from_secs(1);
+        seed(&sh, vec![a, pf(7)], 5);
+        /* 6 过期 → 丢掉；7 还热 → 用它 */
+        assert_eq!(take_next_prefetch(&sh).map(|i| i.index), Some(7));
+        assert_eq!(sh.prefetch.lock().unwrap().len(), 0);
     }
 }

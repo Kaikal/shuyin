@@ -289,6 +289,21 @@ export const bridge = {
     return invoke('set_ui_visible', { visible })
   },
 
+  /**
+   * 取走原生攒下的「后台播放」历史记录（读完即删）。
+   *
+   * iOS 把 WebView 冻住之后前端那条 `recordHistory` 根本不会跑，原生在
+   * 「真的出声」那一刻自己记了一份待办（`history-pending.jsonl`）。
+   * 启动和每次回到前台拉一次，并进正式历史（见 lib/history.ts）。
+   *
+   * 安卓没有这条命令（那边 JS 在后台照跑，记历史本来就是它的事），
+   * 失败一律当「没有待办」处理。
+   */
+  async historyTakePending(): Promise<Array<Record<string, unknown>>> {
+    if (!isTauri) return []
+    return invoke<Array<Record<string, unknown>>>('history_take_pending').catch(() => [])
+  },
+
   async playerState(): Promise<PlayerStateSnapshot> {
     /*
      * 字段名归一化。

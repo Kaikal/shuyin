@@ -67,9 +67,49 @@ function boot(): Promise<void> {
       if (l && typeof l === 'object') for (const [k, v] of Object.entries(l)) if (v) lyricFiles.set(k, v)
       /* 索引是异步载入的：载完通知一次订阅者，meta 推送才有机会把 CDN 换成本地路径 */
       emit()
+      void verifyCovers()
     })
   }
   return booted
+}
+
+/**
+ * 索引里记着的封面，文件还都在吗。
+ *
+ * 文件会比索引先没：`cv_*.jpg` 和音频在**同一个目录**，配额淘汰（`cache_prune`）
+ * 和用户清缓存都会把它们删掉，而索引在 settings.json 里——删文件那一步
+ * 不一定来得及顺手改索引（App 被杀、sweep 还没轮到）。
+ *
+ * 后果在启动那一刻最明显：首页「最近播放」六张图一起去请求六个已经不存在的
+ * 文件，`<img>` 全报 `resource.error`，然后才由 `<Cover>` 的 onError 回落到
+ * 远端地址（2026-12-09 日志启动 3 秒时 6 条 asset:// 报错）。断网时连回落
+ * 都没有，那六张就是空的。
+ *
+ * 所以在**渲染之前**先把死条目剔掉：查询一次 `cache_stat` 比等六次图片请求
+ * 失败再回退便宜得多。查不出来（安卓壳没这条命令 / 调用失败）就原样留着，
+ * 交给 onError 那条兜底。
+ */
+async function verifyCovers(): Promise<void> {
+  if (!covers.size) return
+  const pairs = [...covers]
+  let alive: boolean[] = []
+  try {
+    alive = await bridge.cacheStat(pairs.map(([, p]) => p))
+  } catch {
+    return
+  }
+  if (alive.length !== pairs.length) return
+  let dirty = false
+  pairs.forEach(([url], i) => {
+    if (!alive[i]) {
+      covers.delete(url)
+      dirty = true
+    }
+  })
+  if (dirty) {
+    persist()
+    emit()
+  }
 }
 void boot()
 

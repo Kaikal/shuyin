@@ -6,12 +6,14 @@
 //! 3. 歌单文件读取（供前端解析网易云、QQ 音乐等导出的歌单）
 
 pub mod db;
+/// 播放历史的原生兜底（iOS 后台 JS 被冻，前端那条记不了）
+pub mod history;
 pub mod hotkeys;
 /// 构建标识：真机 `app.log` 第一行会写出来。
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.4.batch1";
+pub const BUILD_TAG: &str = "1.0.4.batch2";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -386,6 +388,14 @@ fn diag_log(app: AppHandle, event: String, detail: Option<String>) {
     append_log(&app, &format!("{event} {}", detail.unwrap_or_default()));
 }
 
+/// 取走原生攒下的「后台播放」历史记录（读完即删，见 `history.rs`）。
+///
+/// 前端在启动、以及每次回到前台时拉一次，并进正式历史。没有待办就返回空数组。
+#[tauri::command]
+fn history_take_pending() -> Vec<serde_json::Value> {
+    crate::history::take_pending()
+}
+
 /// 前端完成首次绘制后调用：告诉后端"界面真出来了"，别触发白屏重试
 #[tauri::command]
 fn boot_ok(boot: State<'_, Boot>) {
@@ -663,6 +673,9 @@ fn play_url(
 #[serde(rename_all = "camelCase")]
 struct PrefetchIn {
     index: i64,
+    /// 曲目 id：原生换歌推卡时要用它读前端落盘的歌词（见 player::PrefetchItem.id）
+    #[serde(default)]
+    id: String,
     #[serde(default)]
     path: Option<String>,
     #[serde(default)]
@@ -684,11 +697,14 @@ struct PrefetchIn {
 
 #[tauri::command]
 fn next_prefetch(player: State<'_, Player>, items: Vec<PrefetchIn>, base: Option<i64>) {
+    /* 整张表同一时刻递到：保鲜期从这里起算（见 player::PrefetchItem::fresh） */
+    let now = std::time::Instant::now();
     let list: Vec<_> = items
         .into_iter()
         .filter(|i| i.index >= 0)
         .map(|i| player::PrefetchItem {
             index: i.index as usize,
+            id: i.id,
             path: i.path.filter(|p| !p.is_empty()),
             url: i.url.filter(|u| !u.is_empty()),
             duration: i.duration.max(0.0),
@@ -697,6 +713,7 @@ fn next_prefetch(player: State<'_, Player>, items: Vec<PrefetchIn>, base: Option
             album: i.album,
             cover: i.cover,
             fav: i.fav,
+            at: now,
         })
         .collect();
     /*
@@ -1098,15 +1115,32 @@ fn smtc_update(
      * 位置 / 时长仍用前端传的：前端拿到的是最近一次快照，拖动后也最接近用户预期；
      * 它们只影响进度条，不影响播放/暂停键的形态。
      */
-    let (playing, engine_pos) = {
+    let (playing, engine_pos, engine_dur) = {
         use tauri::Manager;
         match app.try_state::<Player>() {
             Some(p) => {
-                let (_, playing, pos, _) = p.state_lite();
-                (playing, pos)
+                let (_, playing, pos, dur) = p.state_lite();
+                (playing, pos, dur)
             }
-            None => (playing, 0.0),
+            None => (playing, 0.0, 0.0),
         }
+    };
+    /*
+     * 换队列那一刻，前端递上来的位置是**上一首**的。
+     *
+     * 2026-12-09 日志原样：
+     *   `smtc: apply "孤城" playing=true pos=11.7/214.0`   ← 歌名换了，位置和
+     *                                                        时长还是「相信自己」的
+     *   `smtc: apply "孤城" playing=true pos=0.4/248.0`    ← 一秒后才对
+     *
+     * 前端推这份状态时，React 里 `position` 还挂在旧队列的快照上（换队列是
+     * 先换 `queueState` 再重置进度）。拖进度条不会出现这个形状——拖动时引擎
+     * 早就不在 0 秒附近了，所以拿「引擎刚起播 + 前端说已经放了一会儿」来分辨
+     * 是安全的，不会误伤用户拖动。
+     */
+    let position = match position {
+        Some(p) if engine_pos < 3.0 && p > engine_pos + 10.0 => Some(engine_pos),
+        other => other,
     };
     /*
      * 缺省位置取引擎真值，不是 0。
@@ -1127,7 +1161,17 @@ fn smtc_update(
         playing,
         cover.unwrap_or_default(),
         position.unwrap_or(engine_pos),
-        duration.unwrap_or(0.0),
+        /*
+         * 时长以**引擎**为准，前端那份只当兜底。
+         *
+         * 同一首歌两张卡会给出两个数：原生接歌用链里平台标的（「生来倔强」
+         * 220 秒），前端用本地库的（197 秒），引擎解码出来是 214。分母来回变
+         * 只是表象，真正的坑是**谁最后写谁赢**——链里那个数偏大时，歌放完了
+         * 卡上的进度条还差一截，用户会以为「没播完就切歌了」。
+         *
+         * 引擎没 prepared 时它给 0，这时候才用前端传的（总比没有强）。
+         */
+        if engine_dur > 1.0 { engine_dur } else { duration.unwrap_or(0.0) },
         fav.unwrap_or(false),
     );
 }
@@ -1495,7 +1539,7 @@ fn migrate_legacy_cache(app: &AppHandle) {
 }
 
 /// 生效的缓存目录（自选 > 默认），顺手建好
-fn cache_audio_dir(app: &AppHandle) -> PathBuf {
+pub(crate) fn cache_audio_dir(app: &AppHandle) -> PathBuf {
     migrate_legacy_cache(app);
     let base = read_cache_override(app).unwrap_or_else(|| default_cache_dir(app));
     let _ = std::fs::create_dir_all(&base);
@@ -1633,10 +1677,54 @@ struct CacheDirSetInfo {
 }
 
 /// 缓存文件名：曲目 id 里可能带 `:` `/`，全部换成 `_`
-fn cache_name(key: &str, ext: &str) -> String {
+pub(crate) fn cache_name(key: &str, ext: &str) -> String {
     let safe = safe_key(key);
     let ext = if ext.starts_with('.') { ext.to_string() } else { format!(".{ext}") };
     format!("{}{}", safe, ext)
+}
+
+/// 36 进制、小写、无前导零——和 JS 的 `Number.prototype.toString(36)` 一致。
+pub(crate) fn base36(mut v: u64) -> String {
+    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    if v == 0 {
+        return "0".to_string();
+    }
+    let mut out = Vec::new();
+    while v > 0 {
+        out.push(DIGITS[(v % 36) as usize]);
+        v /= 36;
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// 前端 `mediaCache.ts` 里 `lrc_ + hash(trackId)` 的那个 `hash`。
+///
+/// **两边必须逐位一致**，否则原生算出来的文件名和前端写的对不上，读到的永远是
+/// 「文件不存在」。JS 那边是 FNV-1a 32 位 + `(h>>>0).toString(36) + '_' + s.length.toString(36)`：
+///   · 累加的是 **UTF-16 code unit**（`charCodeAt`），不是 UTF-8 字节；
+///   · `Math.imul` 就是 32 位回绕乘法，对应 `wrapping_mul`；
+///   · `s.length` 也是 code unit 个数。
+/// 单测里钉了三个样本值（由 node 跑同一段 JS 得到），改任何一边都会先撞测试。
+pub(crate) fn lyric_key(track_id: &str) -> String {
+    let mut h: u32 = 2_166_136_261;
+    let mut len: u64 = 0;
+    for u in track_id.encode_utf16() {
+        h ^= u as u32;
+        h = h.wrapping_mul(16_777_619);
+        len += 1;
+    }
+    format!("lrc_{}_{}", base36(h as u64), base36(len))
+}
+
+/// 这首歌的歌词缓存文件（前端 `rememberLyric` 落的那一份）。
+///
+/// 为什么原生要自己算路径：iOS 后台自动接歌时前端 JS 冻着，`lyric_timeline`
+/// 推不了；而这首歌在前台播过一次之后，前端已经把**平台精确取到的**那份词
+/// 写在盘上了。原生按 id 直接读，比自己去 lrclib 猜（中文歌几乎没有同步词）
+/// 准得多，也不用花任何网络。
+pub(crate) fn lyric_cache_path(app: &AppHandle, track_id: &str) -> std::path::PathBuf {
+    cache_audio_dir(app).join(cache_name(&lyric_key(track_id), ".lrc"))
 }
 
 /// 文件名里能出现的曲目 id（和 `cache_name` 同一套替换规则，改一个必须改另一个）
@@ -4165,6 +4253,8 @@ pub fn run() {
                 /* 老版本那份 app.log（iOS 上还在下载目录里）搬过来并删掉 */
                 migrate_legacy_logs(app.handle(), &dir);
                 crate::player::set_log_dir(dir);
+                /* 播放历史的待办文件放数据根：音频线程同样没有 AppHandle */
+                crate::history::set_dir(data_root(app.handle()));
                 /* 排障期：日志再实时镜像一份到「文件」App 能直接看到的地方 */
                 let mirror = init_log_mirror(app.handle());
                 let _ = LOG_MIRROR.set(mirror.clone());
@@ -4755,6 +4845,7 @@ pub fn run() {
             cover_abs_path,
             diag_log,
             logs_export,
+            history_take_pending,
             sleep_set,
             sleep_state,
             boot_ok,
