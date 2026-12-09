@@ -9,9 +9,7 @@
 
 <div align="center">
 
-[![GitHub release](https://img.shields.io/github/v/release/Kaikal/shuyin?label=release)](https://github.com/Kaikal/shuyin/releases)
-[![GitHub stars](https://img.shields.io/github/stars/Kaikal/shuyin?style=social)](https://github.com/Kaikal/shuyin/stargazers)
-[![Gitee stars](https://gitee.com/ghpgitee/shuyin/badge/star.svg?theme=blue)](https://gitee.com/ghpgitee/shuyin)
+[![Version](https://img.shields.io/badge/version-1.0.4-blue.svg)](https://shuyin.pages.dev/#download)
 [![License](https://img.shields.io/github/license/Kaikal/shuyin)](https://github.com/Kaikal/shuyin/blob/main/LICENSE)
 [![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB.svg)](https://tauri.app/)
 [![React](https://img.shields.io/badge/React-19-61DAFB.svg)](https://react.dev/)
@@ -24,7 +22,7 @@
 ·
 [核心能力](#核心能力)
 ·
-[在线开发](#本地开发)
+[本地开发](#本地开发)
 ·
 [反馈](https://github.com/Kaikal/shuyin/issues)
 
