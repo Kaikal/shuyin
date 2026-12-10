@@ -2457,6 +2457,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
   /* ---------------- 播放历史：真正出声了才记 ---------------- */
   /**
+   * **页面重载后先跟原生对表。**
+   *
+   * iOS 会把 WebView 整页重载（日志里 `boot.html` 会再打一遍，而原生 `boot` 只有
+   * 一条），前端的 `epochRef` 从 1 重新数，原生 `latest_epoch` 还停在旧值上。
+   * 不清零的话，重载后的前几次加载全被 `if epoch < latest` 挡掉——用户点了歌没
+   * 声音、索引又被兜底拉回旧曲，看着就是「点了没反应，还自己跳到别的歌」。
+   * 必须排在最前面：任何一次 `startLoad` 之前。
+   */
+  useEffect(() => { void bridge.playerEpochReset() }, [])
+  /**
    * 只在「这首真正开始播」时记一条：`playing` 来自事件流（不能拿意图充数），
    * 同一首歌只记第一次（暂停再续不算新的一次）。换歌必换 `currentId`，
    * 所以 ref 一比对就知道该不该记。

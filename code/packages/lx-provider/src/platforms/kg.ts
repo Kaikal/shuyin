@@ -470,7 +470,8 @@ export function createKgApi(client: HttpClient): PlatformApi {
       const n = Math.min(Math.max(limit || 24, 1), 30)
       const j = await getJson(client,
         `https://m.kugou.com/plist/index?json=true&page=${Math.max(1, page)}&pagesize=${n}`,
-        { headers: HEADERS })
+        /* 超时 15s、单次不重试：慢网时重试由页面按「条数减半」再发，见广场页 */
+        { headers: HEADERS, timeout: 15_000, retry: 0 })
       const box = j?.plist?.list ?? {}
       const list: HotPlaylistItem[] = (box.info ?? [])
         .filter((p: any) => p?.specialid)

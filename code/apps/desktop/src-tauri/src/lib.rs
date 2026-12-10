@@ -13,7 +13,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.4.batch2";
+pub const BUILD_TAG: &str = "1.0.4.batch3";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -394,6 +394,18 @@ fn diag_log(app: AppHandle, event: String, detail: Option<String>) {
 #[tauri::command]
 fn history_take_pending() -> Vec<serde_json::Value> {
     crate::history::take_pending()
+}
+
+/// 前端页面重载后调用：把原生记住的「最新代号」清零。
+///
+/// WebView 整页重载（iOS 后台回收、页面刷新）时 Rust 进程还活着，前端那个
+/// 自增计数从 1 重新开始，而原生停在旧值上——之后每一次点歌都会被当成过期
+/// 请求静默丢弃（2026-12-10：`play skipped idx=7 ep=4 < latest=6`，点两次才出声）。
+///
+/// 旧前端已随重载消失，不存在「它还有请求在路上」，所以这里无条件清零。
+#[tauri::command]
+fn player_epoch_reset(player: State<'_, Player>) {
+    player.reset_epoch();
 }
 
 /// 前端完成首次绘制后调用：告诉后端"界面真出来了"，别触发白屏重试
@@ -4846,6 +4858,7 @@ pub fn run() {
             diag_log,
             logs_export,
             history_take_pending,
+            player_epoch_reset,
             sleep_set,
             sleep_state,
             boot_ok,

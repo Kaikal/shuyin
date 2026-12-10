@@ -420,7 +420,8 @@ export function createTxApi(client: HttpClient): PlatformApi {
         + `&g_tk=5381&loginUin=0&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0`
         + `&platform=yqq.json&needNewCode=0&categoryId=10000000&sortId=5`
         + `&sin=${sin}&ein=${sin + n - 1}`,
-        { headers: HEADERS })
+        /* 超时 15s、单次不重试：慢网时重试由页面按「条数减半」再发，见广场页 */
+        { headers: HEADERS, timeout: 15_000, retry: 0 })
       const list: HotPlaylistItem[] = (j?.data?.list ?? []).map((p: any) => ({
         id: String(p.dissid ?? ''),
         source: 'tx' as const,

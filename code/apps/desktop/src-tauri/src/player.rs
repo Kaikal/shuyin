@@ -1146,6 +1146,17 @@ pub struct Shared {
     /// 前端早就在传 `epoch`（`bridge.playUrl` 的注释写着「原生拿它丢弃迟到的加载」），
     /// 只是这边一直没接。
     pub latest_epoch: AtomicU64,
+    /// 前端最近一次「重新开始计数」的时刻（墙钟毫秒，0 = 没重置过）。
+    ///
+    /// WebView 会自己重载（iOS 后台内存回收、页面刷新），而 Rust 进程一直活着。
+    /// 重载之后前端那个 `epochRef` 从 1 数起，原生的 `latest_epoch` 却还停在 6/26——
+    /// 于是**新会话的每一次加载都在它自己的 `if epoch < latest` 里被丢掉**：
+    /// 用户点了歌没声音、索引被「帧兜底」拉回旧曲，看着就是「点了没反应还自动跳歌」。
+    /// 2026-12-10 日志：`play skipped idx=7 ep=4 < latest=6`，13:03 点了两次才唱上。
+    ///
+    /// 重置之后留一个短窗（[`EPOCH_RESET_GRACE_MS`]）不做比较：前端先发的 `play`
+    /// 有可能比 `player_epoch_reset` 先到（两条命令走不同的 IPC 通道，顺序不保证）。
+    pub epoch_reset_at: AtomicU64,
     /// 原生现场取链接上的下标（一次性，前端对齐队列用；-1 = 没有）
     pub relayed: AtomicI64,
     /// 音频线程手里有没有播放器（`sink`）。
@@ -1337,6 +1348,7 @@ impl Default for Shared {
             chain: Mutex::new(crate::srchost::ChainPayload::default()),
             load_gen: AtomicU64::new(0),
             latest_epoch: AtomicU64::new(0),
+            epoch_reset_at: AtomicU64::new(0),
             relayed: AtomicI64::new(-1),
             has_sink: AtomicBool::new(false),
             relay_retrying: AtomicBool::new(false),
@@ -1423,6 +1435,20 @@ pub struct Player {
 }
 
 impl Player {
+    /// 前端（WebView）重载后重新开始计数：把「最新代号」清零。
+    ///
+    /// 为什么需要（2026-12-10 日志）：WebView 会在 iOS 后台被整页重载
+    /// （`boot.html` / `boot.js` 又打了一遍，而原生 `boot v…` 只有一条），
+    /// 前端的 `epochRef` 从 1 重新数，原生的 `latest_epoch` 还停在 6 / 26。
+    /// 接下来每一次 `play` 都满足 `epoch < latest` 被当成「迟到的旧请求」丢掉：
+    /// 用户点歌没声音、索引被兜底拉回旧曲——就是「点了没反应、还自己跳歌」。
+    ///
+    /// 旧前端已经随重载一起死了，**不可能**还有它在飞的请求，所以清零是安全的。
+    pub fn reset_epoch(&self) {
+        self.shared.latest_epoch.store(0, Ordering::SeqCst);
+        self.shared.epoch_reset_at.store(now_ms(), Ordering::SeqCst);
+    }
+
     pub fn new() -> Result<Player, String> {
         let shared = Arc::new(Shared::default());
         let (tx, rx) = mpsc::channel::<Cmd>();
@@ -1616,11 +1642,19 @@ impl Player {
                          */
                         if epoch > 0 {
                             let latest = sh.latest_epoch.load(Ordering::SeqCst);
-                            if epoch < latest {
+                            let reset_at = sh.epoch_reset_at.load(Ordering::SeqCst);
+                            let just_reset = reset_at > 0
+                                && now_ms().saturating_sub(reset_at) < EPOCH_RESET_GRACE_MS;
+                            if epoch < latest && !just_reset {
                                 log_line(&format!(
                                     "play skipped idx={index} ep={epoch} < latest={latest}"
                                 ));
                                 continue;
+                            }
+                            if just_reset {
+                                log_line(&format!(
+                                    "play ep={epoch} 接受（前端刚重载，latest={latest} 不算数）"
+                                ));
                             }
                         }
                         // 这一代作废所有在飞的「后台取链」结果（见 relay_next 的 gen 校验）
@@ -3878,6 +3912,26 @@ const RELAY_SKIP_MAX: usize = 3;
 /// 三首是权衡：一首两首还可能是「这两首恰好没资源」，三首连着废基本就是网的问题。
 /// 到了这条线还继续跳，后台没人看着，整张歌单会被一路吃空。
 const NET_STREAK_MAX: usize = 3;
+/// 「用户已经在等」那条路（锁屏切歌 / 曲终接歌 / 换源重取）的**音质封顶**。
+///
+/// 以前封在 `320k`，理由是把 9 秒预算留给「能最快出声音的档」。但 2026-12-10
+/// 的日志把这条否掉了：坏女孩、红装、友情出演连续三首后台全败，失败串清一色是
+/// 「音质 128k 返回了空地址」；而用户回到前台点同一首，**同一个聚合源用 flac
+/// 一秒就出链了**（`pick idx=78 <- 杰翔聚合音源 q=flac req=master`）。
+/// 也就是说：源在 320k/128k 上本来就没货，唯一有货的 flac 被我们自己封掉了——
+/// 越"保守"越放不出来，最后还背着一身「这首歌放不了」的骂名跳过一整首。
+///
+/// 封到 `flac` 而不是「不封」：母带 / 24bit / atmos 这些确实常年没货，
+/// 留在梯子里只会白等；flac 是绝大多数平台真能给的最高档。
+/// 降档（flac → 320k → 128k）仍然保留，`quality_ladder` 会按剩余预算均分。
+const LIVE_CAP: &str = "flac";
+/// 前端「重新开始计数」之后的宽限窗（见 `Shared::epoch_reset_at`）。
+///
+/// 之所以还要留窗，是因为 Adapter 的两条命令没有顺序保证：页面重载后前端立刻
+/// 发 `player_epoch_reset`，同时队列恢复那条路可能先发 `play`。窗口内一律不比较，
+/// 代价只是「重载后头 4 秒内一次迟到的旧请求也可能被执行」——旧前端已经死了，
+/// 不会真有迟到的请求。
+const EPOCH_RESET_GRACE_MS: u64 = 4_000;
 /// 全失败之后自愈重试：次数与间隔（6 次 × 15 秒 ≈ 一分半的断网容错）
 const RELAY_RETRY_MAX: usize = 6;
 const RELAY_RETRY_SECS: u64 = 15;
@@ -3950,7 +4004,7 @@ fn respawn_from_other_source(
     ));
     std::thread::spawn(move || {
         /* 现场要出声，按 320k 保「有声」；用户设的高音质留给预取 */
-        let q = crate::srchost::cap_quality(&item.quality, "320k");
+        let q = crate::srchost::cap_quality(&item.quality, LIVE_CAP);
         let r = host.resolve(&scripts, &item.platform, &q, &raw, &cookies, 9_000);
         /* 期间用户自己点了别的歌：这次结果作废，绝不能把新歌顶掉 */
         if sh2.load_gen.load(Ordering::SeqCst) != gen {
@@ -4043,7 +4097,7 @@ fn rebind_same_track(
     let gen = sh.load_gen.load(Ordering::SeqCst);
     let deny: Vec<String> = deny.filter(|d| !d.is_empty()).map(|d| vec![d.to_string()]).unwrap_or_default();
     std::thread::spawn(move || {
-        let q = crate::srchost::cap_quality(&item.quality, "320k");
+        let q = crate::srchost::cap_quality(&item.quality, LIVE_CAP);
         let r = host.resolve_excluding(&scripts, &item.platform, &q, &raw, &cookies, 9_000, &deny);
         /* 期间用户自己点了别的歌 / 前端接手了：这次结果作废 */
         if sh2.load_gen.load(Ordering::SeqCst) != gen {
@@ -4346,7 +4400,7 @@ fn relay_dir(
          * 主档位 + 降档都试一遍；再久就是这条链本身有问题，早点认输
          * 往后跳一首，比死磕一首强。
          */
-        let q = crate::srchost::cap_quality(&item.quality, "320k");
+        let q = crate::srchost::cap_quality(&item.quality, LIVE_CAP);
         log_line(&format!(
             "relay 取链 idx={} \"{}\" q={q}",
             item.index, item.title

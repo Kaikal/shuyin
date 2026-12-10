@@ -1064,6 +1064,7 @@ export function App() {
         <section className="page-slot" data-page="playlist" data-active={page === 'playlist' ? 'true' : undefined}>
           <div className="page-keep" hidden={plImport || !!squareDetail}>
             <PlaylistSquarePage
+              active={page === 'playlist'}
               onOpenPlaylist={r => setOnlinePl({ ...r, from: 'square' })}
               onImport={() => setPlImport(true)}
             />

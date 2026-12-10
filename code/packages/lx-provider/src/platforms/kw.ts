@@ -532,7 +532,8 @@ export function createKwApi(client: HttpClient): PlatformApi {
       const p = Math.max(1, page)
       const j = await getJson(client,
         `http://wapi.kuwo.cn/api/pc/classify/playlist/getRcmPlayList?pn=${p}&rn=${n}&order=hot`,
-        { headers: { ...HEADERS, Referer: 'https://www.kuwo.cn/' } })
+        /* 超时 15s、单次不重试：慢网时重试由页面按「条数减半」再发，见广场页 */
+        { headers: { ...HEADERS, Referer: 'https://www.kuwo.cn/' }, timeout: 15_000, retry: 0 })
       const box = j?.data ?? {}
       const list: HotPlaylistItem[] = (box.data ?? []).map((x: any) => ({
         id: String(x.id ?? ''),

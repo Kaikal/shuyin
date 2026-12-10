@@ -151,8 +151,11 @@
 .sq-sec-more:hover { color: var(--sy-accent-soft); }
 /* 热门歌单那一段和榜单一区之间留够呼吸，否则会看成一整片 */
 .sq-sec-head-pl { margin-top: 20px; }
-/* 榜单还没到 / 该平台没有榜时，这行就是第一行，顶部的空隙不要 */
-.sq-scroll > .sq-sec-head-pl:first-child { margin-top: 0; }
+/* 榜单还没到 / 该平台没有榜时，这行就是第一行，顶部的空隙不要。
+   下面那条 `+` 是给下拉刷新那个绝对定位的提示条让位：它成了结构上的第一个
+   子元素，`first-child` 就选不中示例里的那一行了。 */
+.sq-scroll > .sq-sec-head-pl:first-child,
+.sq-scroll > .sq-ptr + .sq-sec-head-pl { margin-top: 0; }
 
 /* ---------- 每日推荐 ----------
  * 通栏横带，和首页「为你推荐」同一套语言：左边 3px 强调色 + 强调色向左淡出。
@@ -333,7 +336,34 @@
   padding: 16px 0 26px;
   /* 滚动条和内容之间留一点，卡片贴边不好看 */
   scrollbar-gutter: stable;
+  /* 下拉刷新那条提示是绝对定位在这一层里的（见 .sq-ptr） */
+  position: relative;
 }
+
+/*
+ * 下拉刷新的提示条。
+ *
+ * 它本身**不占布局**（绝对定位、不撑高度），拉出来的那段空白是靠 `.sq-scroll`
+ * 的 `padding-top` 撑出来的：手指每动一下改一次 padding，比 setState 重渲染
+ * 24 张卡便宜得多（低端机上后者直接掉帧）。
+ */
+.sq-ptr {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 46px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--sy-text-3);
+  font-size: 12px;
+  letter-spacing: 0.02em;
+  opacity: 0;
+  transition: opacity 140ms var(--sy-ease-soft);
+  pointer-events: none;
+}
+.sq-ptr.on { opacity: 1; }
 .sq-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(164px, 1fr));

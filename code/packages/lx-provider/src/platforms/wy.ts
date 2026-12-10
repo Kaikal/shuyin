@@ -39,6 +39,19 @@ const cover = (u?: string) => {
 }
 
 /**
+ * 歌单简介的「一句话」版本。
+ *
+ * `playlist/list` 的 `description` 是整篇小作文（一堆空行 + 换行），
+ * 卡片上那层渐变只有一两行高，整篇塞进去就糊成一片。只取第一行有字的，
+ * 长过 30 字截断——和卡片 `.sq-intro` 的宽度对齐。
+ */
+const describe = (s: unknown): string | undefined => {
+  const line = clean(s).split(/[\n\r]+/).map(x => x.trim()).find(Boolean) ?? ''
+  if (!line) return undefined
+  return line.length > 30 ? `${line.slice(0, 30)}…` : line
+}
+
+/**
  * 这首歌真实可用的档位。
  *
  * cloudsearch 的每首歌都带 `l` / `m` / `h` / `sq` / `hr` 五个对象（128k / 192k /
@@ -218,30 +231,49 @@ export function createWyApi(client: HttpClient): PlatformApi {
     },
 
     /**
-     * 热门歌单：`api/personalized/playlist`（个性化推荐，匿名可用）。
+     * 热门歌单：`api/playlist/list?cat=全部&order=hot`（网易云网页「歌单广场」那一屏）。
      *
-     * 它和搜索接口不是一套：这里给的是「平台此刻正在推的歌单」，
-     * 字段也只有 `picUrl / playCount / trackCount`，没有作者——卡片上就不显示作者，
-     * 不去猜（`copywriter` 是推荐语不是作者，曾经被误当成作者名显示）。
+     * **不能再回到 `api/personalized/playlist`**（2026-12-10 实测）：它虽然叫
+     * 「个性化推荐、匿名可用」，但**完全不认 `offset`** —— offset 传 0 / 24 / 48，
+     * 三次回来的还是同一批 24 条、连顺序都一样。于是：
+     *   · 广场第一屏永远是那几张卡（「天天就显示那几个」）；
+     *   · 翻页拿到的全是重复条目，去重后一条也加不进来，`hasMore` 随即变 false；
+     *   · **杀掉 App 重进也一样**——固定的是平台那个池子，跟在不在前台无关。
+     * 用户为此专门报过两次（先说「不更新」，再说「划掉后台也没换」）。
+     *
+     * `playlist/list` 认 offset，`total` 实测 679（≈28 页），每页都不同；
+     * `description` / `tags` / `creator.nickname` 也都齐，卡片上能显示作者和标签。
+     * 排序只有 `order=hot` 有效（`order=new` 实测回 0 条，接口已经关了）。
+     *
+     * 登录账号的「每日推荐歌单」（30 张、天天变）是另一条路，在「我的」页，
+     * 不走这里。
      */
     async getHotPlaylists(page, limit): Promise<HotPlaylistResult> {
       const n = Math.min(Math.max(limit || 24, 1), 50)
       const offset = (Math.max(1, page) - 1) * n
       const j = await getJson(client,
-        `https://music.163.com/api/personalized/playlist?limit=${n}&offset=${offset}&total=true&n=1000`,
-        { headers: HEADERS })
-      const list: HotPlaylistItem[] = (j?.result ?? []).map((p: any) => ({
+        `https://music.163.com/api/playlist/list?cat=${encodeURIComponent('全部')}`
+        + `&order=hot&offset=${offset}&limit=${n}&total=true`,
+        /* 超时放宽到 15s、这里不再重试：重试交给广场页，它会**把条数减半**再试
+           （网络慢时一次少要点，比原样重发更容易拿到），见 PlaylistSquarePage */
+        { headers: HEADERS, timeout: 15_000, retry: 0 })
+      const list: HotPlaylistItem[] = (j?.playlists ?? []).map((p: any) => ({
         id: String(p.id),
         source: 'wy' as const,
         name: clean(p.name),
-        cover: cover(p.picUrl),
+        cover: cover(p.coverImgUrl),
+        creator: clean(p.creator?.nickname),
         songCount: Number(p.trackCount ?? 0),
         playCount: Number(p.playCount ?? 0),
         detailSupported: true,
-        intro: clean(p.copywriter) || undefined,
+        /* 简介是整篇小作文（带换行），卡片上那层渐变只有一两行高 —— 只取首行 */
+        intro: describe(p.description),
+        tag: (Array.isArray(p.tags) ? p.tags : [])
+          .map((t: any) => clean(t)).filter(Boolean).slice(0, 2).join(' '),
       }))
-      // 这个接口不回首屏总数，只能按「这一页给满了就还有」判断
-      return { list, hasMore: list.length >= n, source: 'wy' }
+      const total = Number(j?.total ?? 0)
+      /* total 是歌单条数（不是页数），offset 也认它，翻到尾巴就不再有 */
+      return { list, hasMore: total ? offset + list.length < total : list.length >= n, source: 'wy' }
     },
 
     /**

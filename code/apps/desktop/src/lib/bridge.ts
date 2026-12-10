@@ -304,6 +304,20 @@ export const bridge = {
     return invoke<Array<Record<string, unknown>>>('history_take_pending').catch(() => [])
   },
 
+  /**
+   * 页面重载后把原生的「最新代号」清零（见 PlayerProvider 里 `epochRef` 的注释）。
+   *
+   * iOS 会把整个 WebView 重载（`boot.html` 又打一遍），而 Rust 进程不动：
+   * 前端从 1 重新数，原生还停在 6/26，之后每一次点歌都被当成过期请求丢掉
+   * （2026-12-10：`play skipped idx=7 ep=4 < latest=6`，点了两次才出声）。
+   *
+   * 安卓没有这条命令（那边 WebView 不重载）；失败一律忽略。
+   */
+  async playerEpochReset(): Promise<void> {
+    if (!isTauri) return
+    await invoke('player_epoch_reset').catch(() => {})
+  },
+
   async playerState(): Promise<PlayerStateSnapshot> {
     /*
      * 字段名归一化。

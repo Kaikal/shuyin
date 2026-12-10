@@ -798,12 +798,13 @@ fn resolve_in(
 
 /// 把请求音质压到 `cap` 这一档（比它高的都换成它）。
 ///
-/// 「用户已经在等」的那条路（锁屏点下一曲 / 曲终接歌）用它：先按 320k 把
-/// 声音接上，别把 9 秒的等待预算耗在第一档 master 上。
+/// 「用户已经在等」的那条路（锁屏点下一曲 / 曲终接歌 / 断链重取）用它。
+/// 封顶值在 `player::LIVE_CAP`，现在是 `flac`——2026-12-10 的日志证明封在 320k
+/// 会把「只有 flac 有货」的那些源整个封死（后台全败、前台同源一秒出链）。
 ///
 /// 预取（`ahead`）**不用**它：那条路有 20 秒，按用户设的音质慢慢试。预取成功
 /// 之后接歌直接用现成的直链，音质照样是用户要的那档；只有预取没赶上、要现场
-/// 取链时，才退到 320k 保个「有声音」。
+/// 取链时，才退到 `LIVE_CAP` 保个「有声音」。
 pub fn cap_quality(wanted: &str, cap: &str) -> String {
     let rank = |q: &str| QUALITY_ORDER.iter().position(|x| *x == q);
     match (rank(wanted), rank(cap)) {
@@ -2173,6 +2174,13 @@ mod tests {
         assert_eq!(cap_quality("320k", "320k"), "320k");
         /* 用户本来就设了 128k：不许偷偷往上要 */
         assert_eq!(cap_quality("128k", "320k"), "128k");
+        /*
+         * 现场取链的封顶是 `flac`（2026-12-10）：320k 会把「只有 flac 有货」
+         * 的聚合源整首封死，日志里后台连败三首、前台同源 flac 秒出。
+         */
+        assert_eq!(cap_quality("master", "flac"), "flac");
+        assert_eq!(cap_quality("flac", "flac"), "flac");
+        assert_eq!(cap_quality("320k", "flac"), "320k");
     }
 
     /// 档位只留三档：请求档 → 320k → 128k（且只往下降，不往上要）。
