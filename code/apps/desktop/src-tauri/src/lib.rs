@@ -13,7 +13,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.4.batch3";
+pub const BUILD_TAG: &str = "1.0.4.batch4";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -28,6 +28,7 @@ pub mod net;
 #[cfg(desktop)]
 pub mod platform_login;
 pub mod player;
+pub mod resume;
 pub mod smtc;
 pub mod sleep;
 pub mod srchost;
@@ -394,6 +395,15 @@ fn diag_log(app: AppHandle, event: String, detail: Option<String>) {
 #[tauri::command]
 fn history_take_pending() -> Vec<serde_json::Value> {
     crate::history::take_pending()
+}
+
+/// 读原生落的断点快照（不删，下次被杀还要用）。
+///
+/// 进程被系统回收之后原生手里什么都没有，前端只能从 0 开始加载——
+/// 有了这份快照就能接着上次的位置（见 `resume.rs`）。
+#[tauri::command]
+fn resume_state() -> Option<serde_json::Value> {
+    crate::resume::peek()
 }
 
 /// 前端页面重载后调用：把原生记住的「最新代号」清零。
@@ -4267,6 +4277,8 @@ pub fn run() {
                 crate::player::set_log_dir(dir);
                 /* 播放历史的待办文件放数据根：音频线程同样没有 AppHandle */
                 crate::history::set_dir(data_root(app.handle()));
+                /* 断点存档：进程被 iOS 回收后，下次打开接着上次的位置 */
+                crate::resume::set_dir(data_root(app.handle()));
                 /* 排障期：日志再实时镜像一份到「文件」App 能直接看到的地方 */
                 let mirror = init_log_mirror(app.handle());
                 let _ = LOG_MIRROR.set(mirror.clone());
@@ -4858,6 +4870,7 @@ pub fn run() {
             diag_log,
             logs_export,
             history_take_pending,
+            resume_state,
             player_epoch_reset,
             sleep_set,
             sleep_state,

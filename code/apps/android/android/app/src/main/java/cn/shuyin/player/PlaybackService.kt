@@ -227,6 +227,20 @@ class PlaybackService : Service() {
     private val TRANSIENT_PROBE_MS = 8000L
     /** 探测节流：2 秒一次就够，`isMusicActive()` 是系统调用，别每 250ms 摸一次 */
     private var focusProbeAt = 0L
+    /**
+     * 「连续几次探活都确认没人在出声」。
+     *
+     * 只看单次 `isMusicActive()` 有个致命窗口：抖音 / 视频 App 刚点开、正在选片、
+     * 或者两段视频之间那一两秒是**没有声音**的，这时我们会以为「别人播完了」，
+     * 抢回焦点 —— 对方的播放器收到 LOSS 就停住，而且它被我们打断之后自己也不
+     * 再出声，`isMusicActive` 于是长期是 false，我们下一轮又抢一次。
+     *
+     * 用户看到的就是「打开抖音，抖音被疏音抢占、停掉，必须把疏音后台杀掉才行」
+     * （2026-12-11）。要求连续多次静默才动手，把这种「间隙」挡在外面。
+     */
+    private var focusQuietN = 0
+    /** 连续静默几次才允许接回焦点（× 2 秒探测间隔 ≈ 6 秒） */
+    private val FOCUS_QUIET_NEED = 3
     /** 被压低音量前的原始音量；-1 表示当前没有被压低 */
     private var duckedFrom: Float = -1f
 
@@ -2802,6 +2816,8 @@ class PlaybackService : Service() {
             focusLost = false
             lostPermanently = false
             focusLostAt = 0L
+            /* 拿到就重数：下次被抢是新一轮的「安静多久才准接回」 */
+            focusQuietN = 0
         }
         return result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
     }
@@ -2854,6 +2870,8 @@ class PlaybackService : Service() {
                  */
                 focusLost = true
                 lostPermanently = change == AudioManager.AUDIOFOCUS_LOSS
+                /* 新一轮抢夺：静默计数从现在开始数 */
+                focusQuietN = 0
                 val p = mp
                 val playing = try { p?.active == true } catch (_: Exception) { false }
                 if (!playing && !wantPlay) return
@@ -2888,6 +2906,7 @@ class PlaybackService : Service() {
         lostPermanently = false
         focusLostAt = 0L
         duckedFrom = -1f
+        focusQuietN = 0
         if (Build.VERSION.SDK_INT >= 26) focus?.let { am.abandonAudioFocusRequest(it) }
         else @Suppress("DEPRECATION") am.abandonAudioFocus(focusListener)
     }
@@ -2925,17 +2944,40 @@ class PlaybackService : Service() {
         focusProbeAt = now
         val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         if (am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_IN_COMMUNICATION) return
-        if (am.isMusicActive) return
+        /*
+         * **别家正在出声：一次都不许抢，而且要把静默计数清零。**
+         *
+         * 这是「打开抖音，抖音被我们抢占」那条反馈的核心：抖音被我们抢到焦点后
+         * 自己会停，`isMusicActive` 立刻回到 false —— 只看它的话，下一轮探活就会
+         * 判成「对方播完了」再抢一次，于是永远在互相打断，用户只能杀掉我们的后台。
+         */
+        if (am.isMusicActive) {
+            focusQuietN = 0
+            return
+        }
+        focusQuietN += 1
+        if (focusQuietN < FOCUS_QUIET_NEED) return
+        /*
+         * **永久丢失（另一个播放器抢走的）只在我们的窗口就在眼前时才接回。**
+         *
+         * 用户切去抖音看视频，我们被抢只是「让位」，不该在他看别的应用时把焦点
+         * 抢回来 —— 等他回到疏音的界面（`foregroundNow()`），才续播，符合直觉。
+         * 短暂丢失（来电、导航播报）不看这条：那种场合本来就该在后台自己续上。
+         */
+        if (lostPermanently && !MainActivity.foregroundNow()) return
         /*
          * 要不到就等下一轮：**没焦点绝不强行起播**，否则就是「和别人一起响」。
          * 成功时 `requestFocus` 自己会把 focusLost / lostPermanently / focusLostAt
          * 一起清掉，这里只需要把「因为被抢才暂停」这层意图收掉。
          */
+        /* 先记下这次的丢失性质：`requestFocus()` 成功会把 lostPermanently 清掉，
+           放在它后面取就永远是「短暂丢失」，日志一直是错的 */
+        val wasPermanent = lostPermanently
         if (!requestFocus()) return
-        val transient = !lostPermanently
+        focusQuietN = 0
         focusPaused = false
         LockScreen.trace(
-            if (transient) "focus probe → 短暂丢失等到头，接回焦点续播"
+            if (!wasPermanent) "focus probe → 短暂丢失等到头，接回焦点续播"
             else "focus probe → 别家播完，接回焦点续播",
         )
         if (mp != null) setPlayingInService(true, fromFocus = true) else push()

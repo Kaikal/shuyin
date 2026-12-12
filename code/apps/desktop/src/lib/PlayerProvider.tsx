@@ -1640,11 +1640,33 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
               let pos = typeof saved === 'number' && Number.isFinite(saved) && saved > 0 ? saved : 0
               // 上次是听着看着就退出的：进度停在结尾附近没有意义，下次从头开始
               if (dur > 0 && pos > dur - 3) pos = 0
+              /*
+               * **原生断点优先于前端存档。**
+               *
+               * 前端这条 `lastPosition` 只在它自己跑到的时候才写；进程被 iOS
+               * 回收那一瞬间它通常已经冻住了，留下的是几秒前、甚至上一首的旧值
+               * （用户报的「又重新加载这首歌，从头开始播放」）。原生音频线程每 3 秒
+               * 落一份快照（Rust `resume.rs`），正好是「被杀的最后一刻」。
+               *
+               * 只在三条都成立时采用：快照不旧（30 分钟内）、时长对得上同一首
+               * （±3 秒）、位置在这个曲目范围内。
+               */
+              const snap = await bridge.resumeState()
+              let snapPlaying = false
+              if (snap && Number.isFinite(snap.at) && Date.now() - snap.at < 30 * 60_000) {
+                const sameSong = Math.abs((snap.dur || 0) - dur) <= 3
+                const sane = snap.pos > 1 && (dur <= 0 || snap.pos < dur - 1)
+                if (sameSong && sane) {
+                  pos = snap.pos
+                  snapPlaying = !!snap.playing
+                }
+              }
               diag('player.resume.restore', {
                 index: idx, dur, hadNative: !!live && live.index >= 0,
                 nativeDur: live?.duration ?? 0, nativePlaying: !!live?.playing,
+                snapPos: snap?.pos ?? -1, snapAt: snap?.at ?? 0, snapPlaying,
               })
-              const wasPlaying = !!(await settings.get<boolean>(KEYS.wasPlaying))
+              const wasPlaying = snapPlaying || !!(await settings.get<boolean>(KEYS.wasPlaying))
               const autoResume = !!(await settings.get<boolean>(KEYS.autoResume))
               const autoplay = wasPlaying && autoResume
               restored.current = true
@@ -4263,6 +4285,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       window.clearTimeout(skipTimer.current)
       skipTimer.current = 0
       failRetry.current = null
+      /*
+       * **把转圈当场收掉。**
+       *
+       * 以前这里只发一条 `pause` 就返回，`loadingRef` / `loading` 原样挂着：
+       * 按钮继续转，用户看不到任何变化 —— 他说的「加载状态下点播放按钮，点了
+       * 什么反应都没有」就是这个（2026-12-11）。这一轮已经作废，转圈没有继续
+       * 存在的理由；取链落地时 `autoCancel` 会拦住 autoplay，不会再出声。
+       */
+      stopLoading()
+      pendingIndex.current = null
       snapRef.current = { ...snapRef.current, playing: false }
       setSnapshot(s => (s.playing ? { ...s, playing: false } : s))
       void bridge.pause(ep, 'toggle:cancel-loading')
@@ -4383,7 +4415,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       failRetry.current = null
       void bridge.pause(ep, 'toggle:pause')
     }
-  }, [snapshot.duration, queueState, bumpEpoch, resumeIntent])
+  }, [snapshot.duration, queueState, bumpEpoch, resumeIntent, stopLoading])
 
   /**
    * 明确「我要听」——媒体键 play / 锁屏卡 play 走这里，与 togglePlay 分开。

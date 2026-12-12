@@ -184,8 +184,13 @@ mod health {
     const FAILS_TO_TRIP: u32 = 3;
     /// 第一次熔断冷静 5 分钟
     const COOL_BASE_MS: u64 = 5 * 60_000;
-    /// 最长冷静半小时（真挂了的源，别整晚一直给它机会）
-    const COOL_MAX_MS: u64 = 30 * 60_000;
+    /// 最长冷静 10 分钟。
+    ///
+    /// 原来是半小时。2026-12-11 的日志里三个源一起冷到 1799 秒，而家里 WiFi
+    /// 抽风往往一两分钟就过去了——冷半小时的代价是「明明网回来了，还是连着
+    /// 几首放不出来」。真挂了的源靠「活着的全失败就清冷却再试一轮」兜底，
+    /// 不需要用半小时来保护。
+    const COOL_MAX_MS: u64 = 10 * 60_000;
 
     fn with<R>(f: impl FnOnce(&mut HashMap<String, St>) -> R) -> R {
         let mut g = TBL.lock().unwrap_or_else(|e| e.into_inner());
@@ -401,6 +406,25 @@ impl ScriptHost {
         budget_ms: u64,
         deny: &[String],
     ) -> Result<String, String> {
+        self.resolve_impl(scripts, platform, quality, raw, cookies, budget_ms, deny, true)
+    }
+
+    /// `allow_cold_retry`：这一轮全失败、而还有源在冷却时，是否清空冷却再试一轮。
+    ///
+    /// 外层入口一律 true；重试那一轮传 false，防止两个死源互相把对方"放出来"
+    /// 转成死循环。
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_impl(
+        &self,
+        scripts: &[ChainSource],
+        platform: &str,
+        quality: &str,
+        raw: &serde_json::Value,
+        cookies: &HashMap<String, String>,
+        budget_ms: u64,
+        deny: &[String],
+        allow_cold_retry: bool,
+    ) -> Result<String, String> {
         if scripts.is_empty() {
             return Err("没有可用音源脚本".into());
         }
@@ -458,6 +482,16 @@ impl ScriptHost {
             health::reset_all();
             live = std::mem::take(&mut cooled);
         }
+        /*
+         * 这一轮里有源在冷却，就记一笔：活着的那些**全都失败**时我们还要回头
+         * 找它们一次（见函数末尾）。
+         *
+         * 2026-12-11 的日志正是这个形状：星海 / 星澜 / 杰翔 三个源各被「128k
+         * 返回空地址」判了几次连败 → 一起冷到 30 分钟后；只剩「轻量音源」一个，
+         * 而它对酷狗只回 404 / 没有播放地址 → 连续 5 首一首都没放出来
+         * （16:20:58 到 16:21:16，用户说的「停了、不自己接了」）。
+         */
+        let had_cooled = !cooled.is_empty();
         for source in cooled {
             errs.push(format!(
                 "{}: 冷却中（还剩 {}s）",
@@ -625,6 +659,21 @@ impl ScriptHost {
                 let e = note_fail(key, "取链超时", true);
                 errs.push(format!("{label}: {e}"));
             }
+        }
+        /*
+         * **活着的源全灭了，而还有源在冷却：把冷却清掉，再试一轮。**
+         *
+         * 熔断的本意是「别在死源上白等」，但它的代价在 2026-12-11 暴露得很清楚：
+         * 家庭 WiFi 抽风那阵子三个能出链的源一起被熔断，只剩一个本来就不行的源，
+         * 于是每一首都要等它失败、然后跳走。用户听到的是「一连几首都没声音」。
+         *
+         * 只重试一轮（`allow_cold_retry` 传 false），不会在真断网时变成死循环；
+         * 真断网的情况下这一轮也是快速失败（host 级熔断会立刻回错）。
+         */
+        if allow_cold_retry && had_cooled {
+            (self.log)("[srchost] 活着的音源全失败、仍有源在冷却 -> 清空冷却，再试一轮");
+            health::reset_all();
+            return self.resolve_impl(scripts, platform, quality, raw, cookies, budget_ms, deny, false);
         }
         Err(errs.join("；"))
     }
@@ -2388,9 +2437,9 @@ mod tests {
         }
         assert_eq!(cools[0], 5 * 60_000);
         assert_eq!(cools[1], 10 * 60_000);
-        assert_eq!(cools[2], 20 * 60_000);
-        assert_eq!(cools[3], 30 * 60_000, "封顶半小时");
-        assert_eq!(cools[4], 30 * 60_000);
+        assert_eq!(cools[2], 10 * 60_000, "到顶就是 10 分钟，不再往上翻");
+        assert_eq!(cools[3], 10 * 60_000, "封顶 10 分钟");
+        assert_eq!(cools[4], 10 * 60_000);
     }
 
     /// 只有网络层错误算失败：空地址 / 不支持平台不该把源熔断。

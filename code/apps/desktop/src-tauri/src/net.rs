@@ -16,6 +16,150 @@ use std::time::Duration;
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
+/// 建连超时。
+///
+/// 原来是 10 秒。2026-12-11 的日志里 `api.chksz.top` 一整晚 298 次请求全部
+/// 卡到 10000ms 才失败、`103.79.184.97` 244 次卡 5 秒——家用 WiFi 上建连
+/// 超过四五秒，基本就是这条路走不通了，再等下去只是把整轮取链预算耗光。
+/// 手机流量下同样的源往往能通，用户感觉就是「连我家 WiFi 老失败」。
+///
+/// 4 秒而不是更低：域名常常解析出 IPv6 + IPv4 两个地址，ureq 会**逐个**建连，
+/// 每个都吃一个超时；4 秒 × 2 ≈ 8 秒，还在整轮预算之内。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+
+/* ------------------------------------------------------------------ */
+/* 主机级熔断                                                          */
+/* ------------------------------------------------------------------ */
+
+/// 同一个 host 连续连不上，就先别再等它。
+///
+/// 音源脚本那一层的熔断是按**脚本**记的（`srchost::health`），挡不住这种形状：
+/// 同一个脚本里别的 host 能出链，一次成功就把连败清零，于是那个必然超时的
+/// host 每一轮都还要被试一遍、每遍白等 5 秒（2026-12-11：`api.chksz.top`
+/// 298 次全超时、`api.canxiang.cn` 82 次全超时）。
+///
+/// 这里按 host 记：连续两次连接层失败就冷两分钟，冷却期内**直接返回错误**，
+/// 脚本拿到失败会立刻换路子，用户不必再等。冷却时间随连续熔断次数翻倍，
+/// 上限半小时；成功一次立刻复活。
+mod host_health {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[derive(Default, Clone, Copy)]
+    struct St {
+        /// 连续连接层失败次数
+        fails: u32,
+        /// 冷却到这个时刻（Unix 毫秒，0 = 没在冷却）
+        cool_until: u64,
+        /// 被熔断过几次（决定冷却时长）
+        trips: u32,
+    }
+
+    static TBL: Mutex<Option<HashMap<String, St>>> = Mutex::new(None);
+
+    /// 连续几次连不上就熔断
+    const FAILS_TO_TRIP: u32 = 2;
+    /// 第一次冷却 2 分钟
+    const COOL_BASE_MS: u64 = 2 * 60_000;
+    /// 最长冷却半小时
+    const COOL_MAX_MS: u64 = 30 * 60_000;
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    fn with<R>(f: impl FnOnce(&mut HashMap<String, St>) -> R) -> R {
+        let mut g = TBL.lock().unwrap_or_else(|e| e.into_inner());
+        f(g.get_or_insert_with(HashMap::new))
+    }
+
+    /// 冷却还剩多少毫秒（0 = 可以发）
+    pub fn cool_left(host: &str) -> u64 {
+        let now = now_ms();
+        with(|m| {
+            m.get(host)
+                .map(|s| s.cool_until.saturating_sub(now))
+                .unwrap_or(0)
+        })
+    }
+
+    /// 这个 host 通了：连败、冷却、熔断次数一起清
+    pub fn note_ok(host: &str) {
+        with(|m| {
+            if let Some(s) = m.get_mut(host) {
+                s.fails = 0;
+                s.cool_until = 0;
+                s.trips = 0;
+            }
+        })
+    }
+
+    /// 记一次连接层失败。返回 `Some(冷却毫秒)` = 这一下把它打进冷却了。
+    pub fn note_fail(host: &str) -> Option<u64> {
+        let now = now_ms();
+        with(|m| {
+            let s = m.entry(host.to_string()).or_default();
+            s.fails = s.fails.saturating_add(1);
+            if s.fails < FAILS_TO_TRIP {
+                return None;
+            }
+            s.fails = 0;
+            s.trips = s.trips.saturating_add(1);
+            let cool = COOL_BASE_MS
+                .saturating_mul(1u64 << (s.trips.saturating_sub(1)).min(4))
+                .min(COOL_MAX_MS);
+            s.cool_until = now + cool;
+            Some(cool)
+        })
+    }
+
+    /// 全部放行：网络刚恢复（换 WiFi、飞行模式关掉）时所有 host 都在冷却，
+    /// 抱着冷却不放就是「一首也放不了」。
+    pub fn reset_all() {
+        with(|m| {
+            for s in m.values_mut() {
+                s.cool_until = 0;
+                s.fails = 0;
+            }
+        });
+    }
+}
+
+/// `https://a.b.c:8443/x` → `a.b.c`
+pub(crate) fn host_of(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map(|(_, r)| r)?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    /* 去掉 user:pass@ */
+    let authority = authority.rsplit('@').next()?;
+    /* 去掉端口。IPv6 字面量（[::1]:443）这里按最后一个冒号切也够用 */
+    let host = authority.rsplit_once(':').map(|(h, _)| h).unwrap_or(authority);
+    let host = host.trim();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_ascii_lowercase())
+    }
+}
+
+/// 这条错误像不像「地址/链路不可用」——只有这种才进 host 熔断。
+///
+/// 业务错误（401 / 空 body / JSON 解析失败）必须放过：那说明 host 是通的。
+fn link_error(e: &str) -> bool {
+    const NEEDLES: [&str; 6] = [
+        "Connect error",
+        "Connection Failed",
+        "Dns Failed",
+        "timed out",
+        "timeout",
+        "connection refused",
+    ];
+    NEEDLES.iter().any(|n| e.contains(n))
+}
+
 /* 分片大小见下方 SEG_BYTES：单连接按需拉的旧做法已由分段并发取代 */
 
 pub(crate) fn agent() -> &'static ureq::Agent {
@@ -23,7 +167,7 @@ pub(crate) fn agent() -> &'static ureq::Agent {
     A.get_or_init(|| {
         let mut b = ureq::AgentBuilder::new()
             .user_agent(UA)
-            .timeout_connect(Duration::from_secs(10))
+            .timeout_connect(CONNECT_TIMEOUT)
             .redirects(6);
         // ureq 只在启用 rustls 时才自带默认 TLS；这里显式接系统 TLS（Windows=schannel），
         // 证书走系统store，不用打包根证书
@@ -138,6 +282,24 @@ pub fn request(
 ) -> Result<NetResponse, String> {
     let a = agent();
     let verb = method.trim().to_ascii_uppercase();
+    /*
+     * 先看这个 host 是不是刚连续连不上：冷却期内**连试都不试**。
+     *
+     * 这一句省下的是整首的等待预算。日志（2026-12-11）里 `api.chksz.top`
+     * 298 次请求全部等满 10 秒才失败，而它所在的音源脚本因为别的 host 能出链
+     * 一直没被脚本级熔断拦住。按 host 短路之后，这些请求 0 毫秒就返回失败，
+     * 脚本立刻换源。
+     */
+    let host = host_of(url);
+    if let Some(h) = &host {
+        let left = host_health::cool_left(h);
+        if left > 0 {
+            return Err(format!(
+                "{h} 连续连不上，冷却中（还剩 {}s）",
+                (left + 999) / 1000
+            ));
+        }
+    }
     let has_body = !matches!(verb.as_str(), "GET" | "HEAD");
     let mut req = a.request(&verb, url);
     for (k, v) in headers {
@@ -159,10 +321,31 @@ pub fn request(
         _ => req.call(),
     };
     match out {
-        Ok(r) => collect(r, want_b64),
+        Ok(r) => {
+            if let Some(h) = &host {
+                host_health::note_ok(h);
+            }
+            collect(r, want_b64)
+        }
         // 有状态码的失败也把响应读出来（body 里往往是业务错误信息）
-        Err(ureq::Error::Status(_, r)) => collect(r, want_b64),
-        Err(e) => Err(e.to_string()),
+        Err(ureq::Error::Status(_, r)) => {
+            /* 有状态码 = 链路是通的，这个 host 没问题 */
+            if let Some(h) = &host {
+                host_health::note_ok(h);
+            }
+            collect(r, want_b64)
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if let Some(h) = &host {
+                if link_error(&msg) {
+                    if let Some(ms) = host_health::note_fail(h) {
+                        return Err(format!("{msg}（该地址连续连不上，冷却 {} 分钟）", ms / 60_000));
+                    }
+                }
+            }
+            Err(msg)
+        }
     }
 }
 
@@ -1295,6 +1478,43 @@ mod tests {
 
     fn enabled() -> bool {
         std::env::var("SHUYIN_NET_TEST").map(|v| v == "1").unwrap_or(false)
+    }
+
+    /// 从 URL 里取主机：熔断按它记账，取错了就整片误伤 / 整片漏判。
+    #[test]
+    fn host_of_extracts_authority() {
+        assert_eq!(host_of("https://api.chksz.top/api/163_music?id=1").as_deref(), Some("api.chksz.top"));
+        assert_eq!(host_of("http://a.b.c:8080/x?y=1").as_deref(), Some("a.b.c"));
+        assert_eq!(host_of("https://user:pw@music.163.com/path").as_deref(), Some("music.163.com"));
+        assert_eq!(host_of("https://103.79.184.97/lx/api/").as_deref(), Some("103.79.184.97"));
+        assert_eq!(host_of("not a url"), None);
+        assert_eq!(host_of("file:///x"), None, "没有主机名就不进熔断");
+    }
+
+    /// 只有链路类错误才进熔断；业务错误（401/JSON）不能把 host 拉黑。
+    #[test]
+    fn link_error_only_matches_transport_failures() {
+        assert!(link_error("Connection Failed: Connect error: connection timed out"));
+        assert!(link_error("Dns Failed: resolve dns name 'yy.zddyr.top:443'"));
+        assert!(link_error("Network Error: Error encountered in the status line: timed out reading response"));
+        assert!(link_error("connection refused"));
+        assert!(!link_error("HTTP status 401"), "密码错不是链路问题");
+        assert!(!link_error("invalid json"), "解析失败说明 host 是通的");
+    }
+
+    /// 连续两次连不上就冷，成功一次立刻复活。
+    #[test]
+    fn host_health_cools_after_two_link_failures() {
+        let h = "冷却测试#host";
+        host_health::reset_all();
+        assert_eq!(host_health::cool_left(h), 0);
+        assert_eq!(host_health::note_fail(h), None, "第一次只记账");
+        assert_eq!(host_health::cool_left(h), 0, "一次失败还不该冷");
+        let ms = host_health::note_fail(h).expect("第二次该冷");
+        assert!(ms >= 60_000, "至少冷一分钟，实际 {ms}");
+        assert!(host_health::cool_left(h) > 0, "冷却期内会被短路");
+        host_health::note_ok(h);
+        assert_eq!(host_health::cool_left(h), 0, "成功一次就复活");
     }
 
     #[test]

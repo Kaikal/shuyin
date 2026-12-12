@@ -318,6 +318,21 @@ export const bridge = {
     await invoke('player_epoch_reset').catch(() => {})
   },
 
+  /**
+   * 原生落的断点快照（见 Rust `resume.rs`）：`{index, pos, dur, playing, at}`。
+   *
+   * 进程被 iOS 回收之后原生手里什么都没有，前端只能从 0 开始加载——用户看到的
+   * 就是「打开应用又重新加载这首歌，从头开始播放」。这份快照由音频线程每 3 秒
+   * 写一次，正好覆盖「被杀那一刻」。
+   *
+   * 安卓没有这条命令；读不到就返回 null，恢复逻辑按原来的走。
+   */
+  async resumeState(): Promise<{ index: number; pos: number; dur: number; playing: boolean; at: number } | null> {
+    if (!isTauri) return null
+    return invoke<{ index: number; pos: number; dur: number; playing: boolean; at: number } | null>('resume_state')
+      .catch(() => null)
+  },
+
   async playerState(): Promise<PlayerStateSnapshot> {
     /*
      * 字段名归一化。

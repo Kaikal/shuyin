@@ -2631,6 +2631,17 @@ impl Player {
                         let (p, _) = *sh.played.lock().unwrap_or_else(|e| e.into_inner());
                         log_line(&format!("pos played={p:.3} wall={wall:.3} diff={:.3}", p - wall));
                     }
+                    /*
+                     * 断点存档：进程被 iOS 回收之后，下次打开靠它接着上次的位置。
+                     *
+                     * 必须在音频线程里写——前端 JS 后台冻着的时候它那条根本跑不到，
+                     * 而「被杀前最后几秒」恰恰只有这里在跑（内部按 3 秒节流）。
+                     */
+                    {
+                        let (p, _) = *sh.played.lock().unwrap_or_else(|e| e.into_inner());
+                        let dur_s = *sh.duration.lock().unwrap_or_else(|e| e.into_inner());
+                        crate::resume::note(sh.index.load(Ordering::SeqCst), p, dur_s, playing);
+                    }
                     let empty = sink.as_ref().map(|s| s.empty()).unwrap_or(true);
                     /*
                      * 卡死检测（见上面 stall_* 的说明）。
@@ -3990,10 +4001,7 @@ fn respawn_from_other_source(
     if scripts.is_empty() {
         return false;
     }
-    let Some(raw_text) = item.raw.clone() else {
-        return false;
-    };
-    let Ok(raw) = serde_json::from_str::<serde_json::Value>(&raw_text) else {
+    let Some(raw) = raw_for(&item) else {
         return false;
     };
     let sh2 = sh.clone();
@@ -4057,6 +4065,81 @@ fn allow_rebind(sh: &Shared, index: usize) -> bool {
     true
 }
 
+/// 探活一次可能死在「连接复用失效」上，这种**必须重试**。
+///
+/// 2026-12-11 的日志里有一整条链路是这样的：
+/// `play 失败 idx=24 同曲换源探活失败 直链不可达（... Socket is not connected
+/// (os error 57)） -> 往下接`，于是这首歌被判死、直接跳走。
+/// 而 os error 57 的含义只是「这条 keep-alive 连接已经被对端关了」——
+/// 拿着同一条 URL 重开一次几乎必成，跟「这首歌没有」完全是两件事。
+///
+/// 只对链路类错误重试：`403` / `不是音频` / `试听片段` 重试多少次都是同一个结果，
+/// 那些交给上层换源。
+fn probe_audio_retry(url: &str, tries: usize) -> Result<crate::net::ProbeAudio, String> {
+    let mut last = String::new();
+    for i in 0..tries.max(1) {
+        match crate::net::probe_audio(url) {
+            Ok(p) => return Ok(p),
+            Err(e) => {
+                let retry = link_retryable(&e);
+                last = e;
+                if !retry || i + 1 >= tries {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+    Err(last)
+}
+
+/// 这个探活失败是不是「重开一次就好」。
+fn link_retryable(e: &str) -> bool {
+    const NEEDLES: [&str; 7] = [
+        "os error 57",
+        "Socket is not connected",
+        "Connection reset",
+        "connection reset",
+        "timed out",
+        "Connect error",
+        "Connection Failed",
+    ];
+    NEEDLES.iter().any(|n| e.contains(n))
+}
+
+/// 取链原料：`item.raw` 那一份原始 JSON，但**把歌名/歌手补齐**。
+///
+/// 洛雪给的 `musicInfo` 不一定带 `name` / `singer`，而好几个脚本的「同曲换源」
+/// 兜底正是靠这两个字段去别的平台找。2026-12-11 的日志里到处都是
+/// `...&name=%20`（空格）和 `same-song:wwwweb:128k: 缺少歌名或歌手，未启用同曲换源`——
+/// 明明曲目自己有标题和歌手（卡片、歌词都在用），原料里却是空。
+///
+/// 只在原字段**为空或缺失**时才补，不覆盖脚本/平台原本给的值。
+fn raw_for(item: &crate::srchost::ChainItem) -> Option<serde_json::Value> {
+    let text = item.raw.as_deref()?;
+    let mut v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let Some(o) = v.as_object_mut() else {
+        return Some(v);
+    };
+    let blank = |o: &serde_json::Map<String, serde_json::Value>, k: &str| -> bool {
+        o.get(k)
+            .and_then(|x| x.as_str())
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+    };
+    if blank(o, "name") && !item.title.trim().is_empty() {
+        o.insert("name".to_string(), serde_json::json!(item.title));
+    }
+    if blank(o, "singer") && !item.artist.trim().is_empty() {
+        o.insert("singer".to_string(), serde_json::json!(item.artist));
+    }
+    /* 有的脚本读 artist，有的读 singer：两边都给，互不影响 */
+    if blank(o, "artist") && !item.artist.trim().is_empty() {
+        o.insert("artist".to_string(), serde_json::json!(item.artist));
+    }
+    Some(v)
+}
+
 /// 同曲换源重取：这条地址死了（403 / 探活不是音频）之后，问平台要一条新的，
 /// 从 0 秒接着放。
 ///
@@ -4086,10 +4169,7 @@ fn rebind_same_track(
     if scripts.is_empty() {
         return false;
     }
-    let Some(raw_text) = item.raw.clone() else {
-        return false;
-    };
-    let Ok(raw) = serde_json::from_str::<serde_json::Value>(&raw_text) else {
+    let Some(raw) = raw_for(&item) else {
         return false;
     };
     let sh2 = sh.clone();
@@ -4123,7 +4203,7 @@ fn rebind_same_track(
          * 取到链 ≠ 能播：这条新地址照样可能是 404 / 一页 HTML / 试听片段。
          * 探活一次（16KB / 4 秒），过了才喂给播放器。
          */
-        match crate::net::probe_audio(&url) {
+        match probe_audio_retry(&url, 2) {
             Ok(p) if p.got >= 8 * 1024 && !looks_like_trial(&p, item.duration) => {
                 log_line(&format!(
                     "play 失败 idx={index} 同曲换源成功（{}/{}B）",
@@ -4347,8 +4427,7 @@ fn relay_dir(
      * 平台原始对象存的是「原样 JSON 文本」（`RawValue`），这里只解析这一首。
      * 整张歌单几千首要是都展开成 Value 树，内存能吃掉几十 MB。
      */
-    let Some(raw_text) = item.raw.clone() else { return false };
-    let Ok(raw) = serde_json::from_str::<serde_json::Value>(&raw_text) else {
+    let Some(raw) = raw_for(&item) else {
         log_line(&format!("relay 原料解析失败 idx={}", item.index));
         return false;
     };
@@ -4423,7 +4502,7 @@ fn relay_dir(
                  * 探活只要 16KB / 4 秒，探不过就按失败处理（往后跳一首），
                  * 比卡在一首废歌上强。
                  */
-                match crate::net::probe_audio(&url) {
+                match probe_audio_retry(&url, 2) {
                     Ok(p) if p.got >= 8 * 1024 => {
                         /*
                          * 试听片段挡在这里：探活读出的真实时长远短于队列声明的
@@ -4766,8 +4845,7 @@ fn spawn_ahead(sh: &Arc<Shared>, tx: &Sender<Cmd>) {
             if item.path.is_some() || item.raw.is_none() || scripts.is_empty() {
                 return;
             }
-            let Some(raw_text) = item.raw.clone() else { return };
-            let Ok(raw) = serde_json::from_str::<serde_json::Value>(&raw_text) else { return };
+            let Some(raw) = raw_for(&item) else { return };
             /*
              * 前面几轮探活判死的地址（通常是网易那条免登录直链：会员歌只回一页
              * HTML）。不排除掉的话，下一轮还是同一个源、同一条地址，白重试。
@@ -4805,7 +4883,7 @@ fn spawn_ahead(sh: &Arc<Shared>, tx: &Sender<Cmd>) {
              * **下一轮再来**（网络抖动几十秒就过去）；试听片段是这首歌的
              * 固有属性，重试也不会变，直接放弃。
              */
-            let dur = match crate::net::probe_audio(&url) {
+            let dur = match probe_audio_retry(&url, 2) {
                 Ok(p) if p.got >= 8 * 1024 => {
                     /*
                      * 试听片段不进预告表（后台曲终直接接它、没人再校正）；
