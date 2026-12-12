@@ -42,6 +42,8 @@ object LockScreen {
     private const val K_GUIDE_AT = "guide_at"
     /** 上一次「把窗口拉回来」是不是被系统拦了（设置页据此给「后台启动」的引导） */
     private const val K_BG_BLOCKED = "bg_blocked"
+    /** 「后台弹出界面」这一项已经提示过一次了（只打扰一次，见 [hintBgPopupOnce]） */
+    private const val K_BG_HINT = "bg_hint_done"
     private const val CH_LOCK = "lock_screen"
 
     /** MIUI 的「锁屏显示」appop（AGP 里没有这个名字，只能按数字用） */
@@ -104,35 +106,55 @@ object LockScreen {
         false
     }
 
-    /** MIUI 的「锁屏显示」现在允不允许（null = 问不出来，比如非 MIUI） */
-    private fun miuiShowWhenLocked(): Boolean? = try {
+    /**
+     * 读一个 appop 的原始返回值：`0`=ALLOWED `1`=IGNORED `2`=ERRORED `3`=DEFAULT，
+     * `-1`=读不到（方法被裁 / 反射被拦 / op 号非法）。
+     *
+     * 保留原始值是为了能回答「到底读到了什么」——压成 true/false 会丢掉排查
+     * 「明明没开却显示已开」时最要紧的那一半信息。
+     */
+    private fun readOp(op: Int): Int = try {
         val am = Sy.app.getSystemService(Context.APP_OPS_SERVICE) as android.app.AppOpsManager
         val m = android.app.AppOpsManager::class.java.getDeclaredMethod(
             "checkOpNoThrow",
             Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, String::class.java,
         )
-        val r = m.invoke(am, MIUI_OP_SHOW_WHEN_LOCKED, android.os.Process.myUid(), Sy.app.packageName) as Int
-        r == android.app.AppOpsManager.MODE_ALLOWED
+        m.isAccessible = true
+        m.invoke(am, op, android.os.Process.myUid(), Sy.app.packageName) as Int
     } catch (_: Throwable) {
-        null
+        -1
+    }
+
+    /** MIUI 的「锁屏显示」现在允不允许（null = 问不出来，比如非 MIUI） */
+    private fun miuiShowWhenLocked(): Boolean? {
+        if (!isMiui()) return null
+        return when (readOp(MIUI_OP_SHOW_WHEN_LOCKED)) {
+            android.app.AppOpsManager.MODE_ALLOWED -> true
+            -1 -> null
+            else -> false
+        }
     }
 
     /**
-     * MIUI 的「后台弹出界面」现在允不允许（null = 问不出来：非 MIUI / op 不在公开表里）。
+     * MIUI 的「后台弹出界面」现在允不允许（null = 问不出来 / 这台机器没有这个 op）。
      *
      * 用户 2026-11-29 定案：锁屏跨应用拉起的两项前置 = 「显示在其他应用上层」+
      * 「后台弹出界面」——第二项以前只能靠 [K_BG_BLOCKED] 事后实锤，MIUI 上其实读得到。
+     *
+     * **必须限定小米系（2026-12-12 修正）**。10020 / 10021 是 MIUI 自己塞进 AppOps
+     * 的号，AOSP 和别家 ROM 上根本没有这两个 op：`checkOpNoThrow` 对不存在的 op
+     * 要么抛异常、要么直接返回 **MODE_ALLOWED（默认放行）**。后者正是用户报的
+     * 「明明没开，却检测成已开」——一旦读成 allow，设置页那一行连同「去开启」
+     * 入口整个消失，用户再也没地方开它。不是小米就老实报 null（读不到），
+     * 由界面写成「无法自动检测」并始终留着入口。
      */
-    private fun miuiBgPopup(): Boolean? = try {
-        val am = Sy.app.getSystemService(Context.APP_OPS_SERVICE) as android.app.AppOpsManager
-        val m = android.app.AppOpsManager::class.java.getDeclaredMethod(
-            "checkOpNoThrow",
-            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, String::class.java,
-        )
-        val r = m.invoke(am, MIUI_OP_BG_START, android.os.Process.myUid(), Sy.app.packageName) as Int
-        r == android.app.AppOpsManager.MODE_ALLOWED
-    } catch (_: Throwable) {
-        null
+    private fun miuiBgPopup(): Boolean? {
+        if (!isMiui()) return null
+        return when (readOp(MIUI_OP_BG_START)) {
+            android.app.AppOpsManager.MODE_ALLOWED -> true
+            -1 -> null
+            else -> false
+        }
     }
 
     /** 华为/荣耀系（它们的「后台弹窗」藏在系统管家的「应用启动管理」里，默认拦后台弹窗） */
@@ -167,22 +189,47 @@ object LockScreen {
     /**
      * 设置页该不该摆「后台弹出界面」那一行。
      *
-     * 三种情况要摆：MIUI 明确 deny；华为/荣耀读不到（它们默认拦，给个入口）；
-     * 以及上一次拉起真被系统拦过（bgBlocked，事后实锤）。其他系统没有这个
-     * 独立开关（悬浮窗权限本身就豁免 BAL），别让用户白找。
+     * 只要状态不是**明确的 allow** 就要摆：deny 要入口去开，读不到（华为/荣耀、
+     * 以及任何非小米 ROM）也要给入口——现在读不到不再等于「有这开关」，
+     * 更不等于「已开」。上一次拉起真被拦过（bgBlocked）同样摆。
      *
      * 注意「摆行」不等于「挡开关」：挡开关只看 [bgPopupMissing]。
      */
     fun bgPopupNeed(ctx: Context): Boolean {
         if (try { prefs(ctx).getBoolean(K_BG_BLOCKED, false) } catch (_: Exception) { false }) return true
-        if (miuiBgPopup() == false) return true
-        /* 华为/荣耀：读不到，但这项确实存在（应用启动管理里），给入口不给拦 */
-        return isHuaweiish()
+        return miuiBgPopup() != true
     }
 
-    /** 这项权限问不出来（华为/荣耀）——前端据此把提示写成「建议检查」而不是「缺少」 */
+    /** 这项权限问不出来（非 MIUI 一律问不出来）——前端据此把提示写成「无法自动检测」 */
     fun bgPopupUnknown(ctx: Context): Boolean =
-        try { miuiBgPopup() == null && isHuaweiish() } catch (_: Throwable) { false }
+        try { miuiBgPopup() == null } catch (_: Throwable) { true }
+
+    /**
+     * 打开锁屏开关时，要不要顺便把「后台弹出界面」这一项摆给用户看一次。
+     *
+     * 用户 2026-12-12：「明明没开，但是还是没检测到后台弹窗权限」——根因有两层：
+     * ① 非小米 ROM 上那个 op 号不存在，读出来是「默认放行」（已修，见 [miuiBgPopup]）；
+     * ② 就算读成 unknown，**开关也不会被拦住**（读不到不等于缺，否则会死锁），
+     *    于是权限弹窗根本不开，用户永远见不到这一项的入口。
+     *
+     * 所以：开关照常打开（不阻断），但只要这一项不是「确认已开」，就弹一次窗把
+     * 入口列出来。只弹一次（记在 prefs 里），不然每次开开关都被烦；
+     * 之后真被系统拦过（[markBgBlocked]）会把标记清掉，再弹一次。
+     */
+    fun hintBgPopupOnce(ctx: Context): Boolean {
+        if (miuiBgPopup() == true) return false
+        return try {
+            val p = prefs(ctx)
+            if (p.getBoolean(K_BG_HINT, false)) {
+                false
+            } else {
+                p.edit().putBoolean(K_BG_HINT, true).apply()
+                true
+            }
+        } catch (_: Exception) {
+            true /* 存不下就每次都提示（总比永远不提示强） */
+        }
+    }
 
     /** MIUI 的 Intent 偷渡旗（10020/10021 两道 appop 一起绕）。服务拉起 LockActivity 前也要打 */
     fun addMiuiFlags(intent: Intent) {
@@ -246,7 +293,13 @@ object LockScreen {
 
     /** 跨应用锁屏拉起被 ROM 的「后台弹出界面」appop 静默拦了（设置页据此给引导） */
     fun markBgBlocked(ctx: Context) {
-        try { prefs(ctx).edit().putBoolean(K_BG_BLOCKED, true).apply() } catch (_: Exception) {}
+        try {
+            prefs(ctx).edit()
+                .putBoolean(K_BG_BLOCKED, true)
+                /* 真被拦过 = 之前那次「提示过一次」不算数，下次开开关要再摆一次 */
+                .putBoolean(K_BG_HINT, false)
+                .apply()
+        } catch (_: Exception) { /* 存不下就靠这次的面板提示 */ }
     }
 
     /**
@@ -309,12 +362,19 @@ object LockScreen {
         try { o.put("saw", saw) } catch (_: Throwable) {}
         /*
          * 「后台弹出界面」（用户 2026-11-29 定案的锁屏第二道闸）。
-         * bgPopup = MIUI 上读到的原始态（问不出来是 unknown）；bgPopupNeed =
-         * 设置页要不要摆那一行（华为读不到也摆——它们默认拦）。
+         * bgPopup = 读到的态（非小米一律 unknown——那两个 op 号只有 MIUI 有，
+         * 别家读出来是「默认放行」，会把未授权说成已授权）；bgPopupNeed =
+         * 设置页要不要摆那一行（不是明确 allow 就摆）。
+         * bgPopupRaw = appop 原始返回值，排查「读成什么了」时一行就够。
          */
         val bp = try { miuiBgPopup() } catch (_: Throwable) { null }
         try {
             o.put("bgPopup", when (bp) { true -> "allow"; false -> "deny"; else -> "unknown" })
+        } catch (_: Throwable) {}
+        try { o.put("bgPopupRaw", readOp(MIUI_OP_BG_START)) } catch (_: Throwable) {}
+        /* 这台机器是哪家的：前端据此写「后台弹窗在哪儿」，不用猜 */
+        try {
+            o.put("rom", if (isMiui()) "miui" else if (isHuaweiish()) "huawei" else "other")
         } catch (_: Throwable) {}
         try { o.put("bgPopupNeed", bgPopupNeed(ctx)) } catch (_: Throwable) {}
         /*
@@ -556,55 +616,86 @@ object LockScreen {
     }
 
     /**
-     * 打开系统的权限页。
+     * 挨个试候选页面，返回真正打开的那个（类名 / action；`""` = 全灭）。
      *
-     * 小米的「锁屏显示」只在它自己的权限编辑器里；其他系统退到应用详情页
-     * （华为的「允许后台活动」在「应用启动管理」里，从这里也能找到入口）。
+     * 一律**显式组件**优先：`miui.intent.action.APP_PERM_EDITOR` 这类 action 在
+     * 新系统上会被安全中心按「通用入口」接住，跳过去停在应用详情页，用户在那一页
+     * 找不到「后台弹出界面」，观感就是「跳了，但没有这一项」。显式类名要么落到
+     * 正确那页，要么直接 `ActivityNotFoundException`，不会假装成功。
+     *
+     * 不用 `resolveActivity` 预检：Android 11+ 的包可见性会把它过滤成 null，
+     * 而 `startActivity` 本身不受可见性限制——拿它判断会把能开的页面判死。
+     */
+    private fun tryOpenAll(ctx: Context, cands: List<Intent>): String {
+        for (i in cands) {
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            try {
+                ctx.startActivity(i)
+                val c = i.component
+                return c?.className ?: i.action ?: "?"
+            } catch (_: Throwable) { /* 这台机器没有这一页，换下一个 */ }
+        }
+        return ""
+    }
+
+    /** 小米系安全中心的权限页候选（`extra_pkgname` 让页面直接停在本应用上） */
+    private fun miuiPermIntents(ctx: Context): List<Intent> {
+        val pkgExtra = ctx.packageName
+        fun cls(p: String, c: String) = Intent()
+            .setClassName(p, c)
+            .putExtra("extra_pkgname", pkgExtra)
+        return listOf(
+            cls("com.miui.securitycenter", "com.miui.permcenter.permissions.PermissionsEditorActivity"),
+            cls("com.miui.securitycenter", "com.miui.permcenter.permissions.AppPermissionsEditorActivity"),
+            Intent("miui.intent.action.APP_PERM_EDITOR")
+                .addCategory(Intent.CATEGORY_DEFAULT)
+                .putExtra("extra_pkgname", pkgExtra),
+            /* HyperOS 上「后台弹出界面」也在「自启动」那一页旁边，给它留个位置 */
+            Intent().setClassName(
+                "com.miui.securitycenter",
+                "com.miui.permcenter.autostart.AutoStartManagementActivity",
+            ),
+        )
+    }
+
+    /**
+     * 打开系统的权限页（小米「显示在锁屏上」用）。
+     *
+     * 小米的「锁屏显示」只在它自己的权限编辑器里；其他系统退到应用详情页。
+     * 返回**真的发出去了没有**：命令要给前端一个 `ok`，点了没反应时能说清。
      */
     fun openPermissionEditor(ctx: Context): Boolean {
         if (isMiui()) {
-            val tries = listOf(
-                Intent("miui.intent.action.APP_PERM_EDITOR").addCategory(Intent.CATEGORY_DEFAULT),
-                Intent("miui.intent.action.APP_PERM_EDITOR")
-                    .addCategory(Intent.CATEGORY_DEFAULT)
-                    .setClassName(
-                        "com.miui.securitycenter",
-                        "com.miui.permcenter.permissions.PermissionsEditorActivity",
-                    ),
-            )
-            for (i in tries) {
-                i.putExtra("extra_pkgname", ctx.packageName)
-                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                try {
-                    ctx.startActivity(i)
-                    return true
-                } catch (_: Exception) { /* 换下一种写法 */ }
+            val hit = tryOpenAll(ctx, miuiPermIntents(ctx))
+            trace("lock.perm.editor miui hit=$hit")
+            if (hit.isNotEmpty()) {
+                toast(ctx, "在「其他权限」里允许「显示在锁屏上」")
+                return true
             }
         }
-        val d = Intent(
-            android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-            android.net.Uri.parse("package:${ctx.packageName}"),
-        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        return try {
-            ctx.startActivity(d)
-            true
-        } catch (_: Exception) {
-            false
-        }
+        return openAppDetails(ctx)
     }
 
     /**
      * 打开「后台弹出界面」的权限页（用户 2026-11-29：锁屏要的第二项是它，
      * 不是电池优化——设置页锁屏区据此改排）。
      *
-     * · MIUI：权限编辑器那一页（后台弹出界面就在里面），复用 [openPermissionEditor]。
-     * · 华为/荣耀：系统管家的「应用启动管理」——要先把「自动管理」关成手动，
-     *   再勾「允许后台弹出」；EMUI 各版本类名不一样，挨个试，全灭退应用详情页。
-     * · 其他：应用详情页兜底。
+     * 用户 2026-12-12：「不能直接跳转到后台弹窗权限页面去吗」——所以这里不再只给
+     * 「应用详情页」糊弄，而是按 ROM 逐个点名到**能看见这个开关的那一页**：
+     *
+     * · 小米 / Redmi / POCO（MIUI、HyperOS）：权限编辑器 →「其他权限」→ 后台弹出界面；
+     * · 华为 / 荣耀：权限管理页（华为没有独立开关，能力在「应用启动管理」里）；
+     * · OPPO / realme / 一加（ColorOS）：自启动管理 / 权限管理；
+     * · vivo / iQOO（OriginOS）：自启动管理（`BgStartUpManagerActivity`）；
+     * · 其他：应用详情页兜底（所有 ROM 都有）。
+     *
+     * 一条都打不开时返回 false，前端据此提示手动路径，别让用户以为点了没反应。
      */
     fun openBgPopupEditor(ctx: Context): Boolean {
-        if (isMiui()) return openPermissionEditor(ctx)
-        if (isHuaweiish()) {
+        val cands = ArrayList<Intent>()
+        if (isMiui()) {
+            cands += miuiPermIntents(ctx)
+        } else if (isHuaweiish()) {
             val mf = (Build.MANUFACTURER ?: "").lowercase()
             val brand = (Build.BRAND ?: "").lowercase()
             val pkg =
@@ -616,24 +707,59 @@ object LockScreen {
              *     `com.huawei.security.privacycenter` 的权限管理页）；
              *   · 三个 `startupmgr / appcontrol / ProtectActivity` 在这台上
              *     **全部 ActivityNotFound**（以前排在前面，等于每次都白试一轮）。
-             * 华为没有独立的「后台弹出界面」开关，相关能力在「应用启动管理」里，
-             * 权限管理页是能稳定到达的最近入口。
              */
-            val tries = listOf(
-                "com.huawei.permissionmanager.ui.MainActivity",
-                "$pkg.startupmgr.ui.StartupNormalAppListActivity",
-                "$pkg.appcontrol.activity.StartupAppControlActivity",
-                "$pkg.optimize.process.ProtectActivity",
+            cands += listOf(
+                Intent().setClassName("com.huawei.systemmanager", "com.huawei.permissionmanager.ui.MainActivity"),
+                Intent().setClassName(pkg, "com.huawei.permissionmanager.ui.MainActivity"),
+                Intent().setClassName(pkg, "$pkg.startupmgr.ui.StartupNormalAppListActivity"),
+                Intent().setClassName(pkg, "$pkg.appcontrol.activity.StartupAppControlActivity"),
+                Intent().setClassName(pkg, "$pkg.optimize.process.ProtectActivity"),
             )
-            for (cls in tries) {
-                try {
-                    val i = Intent().setClassName(pkg, cls)
-                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    ctx.startActivity(i)
-                    toast(ctx, "在「应用启动管理」里把疏音设为手动管理并允许后台活动")
-                    return true
-                } catch (_: Exception) { /* 这个版本没有这个页面，换下一个类名 */ }
-            }
+        } else {
+            /* ColorOS（OPPO / realme / 一加）：自启动管理在最前，权限管理其次 */
+            cands += listOf(
+                Intent().setClassName(
+                    "com.coloros.safecenter",
+                    "com.coloros.safecenter.permission.startup.StartupAppListActivity",
+                ),
+                Intent().setClassName(
+                    "com.coloros.safecenter",
+                    "com.coloros.safecenter.startupapp.StartupAppListActivity",
+                ),
+                Intent().setClassName(
+                    "com.oppo.safe",
+                    "com.oppo.safe.permission.startup.StartupAppListActivity",
+                ),
+                Intent().setClassName(
+                    "com.coloros.safecenter",
+                    "com.coloros.safecenter.permission.PermissionManagerActivity",
+                ),
+                /* OriginOS（vivo / iQOO）：后台启动管理 */
+                Intent().setClassName(
+                    "com.vivo.permissionmanager",
+                    "com.vivo.permissionmanager.activity.BgStartUpManagerActivity",
+                ),
+                Intent().setClassName(
+                    "com.iqoo.secure",
+                    "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity",
+                ),
+            )
+        }
+
+        val hit = tryOpenAll(ctx, cands)
+        trace("lock.perm.bgpopup rom=${if (isMiui()) "miui" else if (isHuaweiish()) "huawei" else "other"} hit=$hit")
+        if (hit.isNotEmpty()) {
+            toast(
+                ctx,
+                when {
+                    isMiui() -> "在「其他权限」里打开「后台弹出界面」"
+                    isHuaweiish() -> "在「应用启动管理」里把疏音设为手动管理并允许后台活动"
+                    hit.contains("Startup", true) || hit.contains("startup", true) ->
+                        "把疏音的「自启动 / 后台启动」打开"
+                    else -> "允许疏音「后台弹出界面 / 后台启动」"
+                },
+            )
+            return true
         }
         return openAppDetails(ctx)
     }

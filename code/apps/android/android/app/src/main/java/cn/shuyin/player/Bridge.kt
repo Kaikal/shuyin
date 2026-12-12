@@ -615,7 +615,19 @@ class Bridge(private val web: WebView) {
                 LockScreen.setEnabled(Sy.app, wantOn)
                 /* 关掉的那一刻用户不该还留在这一屏上（他刚说了不要） */
                 if (!wantOn) MainActivity.inst?.hideLockPanel(false)
-                LockScreen.stateJson(Sy.app)
+                val st = LockScreen.stateJson(Sy.app)
+                /*
+                 * 开关**照开**，但「后台弹出界面」这一项读不到 / 没确认时，
+                 * 把权限窗摆一次（前端 permHint → permDone 态：已开启 + 列出待确认项）。
+                 *
+                 * 以前这里只在「缺」的时候弹，非小米 ROM 上这项永远读不到、
+                 * 永远不算缺，于是那个入口一辈子没出现过（用户 2026-12-12 报的正是这个）。
+                 * 只弹一次，见 LockScreen.hintBgPopupOnce。
+                 */
+                if (wantOn) {
+                    try { if (LockScreen.hintBgPopupOnce(Sy.app)) st.put("permHint", true) } catch (_: Exception) {}
+                }
+                st
             }
         }
         // 跳系统「显示在其他应用上层」授权页（锁屏页跨应用拉起的前置条件）
@@ -835,6 +847,63 @@ class Bridge(private val web: WebView) {
             true
         }
 
+        /*
+         * 分享一张图（卡片图，前端 canvas 画的 base64 PNG）。
+         *
+         * 走的还是系统分享面板，但附件必须是一个**别的应用能读到的 uri**：
+         * 直接给 `file://` 路径在 Android 7 以上会抛 FileUriExposedException，
+         * 所以先落到 `cacheDir/share/`，再用 FileProvider 换成 content:// 并
+         * 授予临时读权限。`file_paths.xml` 里必须登记这个目录，缺了就
+         * IllegalArgumentException（failed to find configured root）。
+         *
+         * 微信收到带附件的 ACTION_SEND 时只认附图，EXTRA_TEXT 会被忽略——
+         * 所以文字说明只是尽量给，不能指望它显示。
+         */
+        "share_image" -> {
+            val b64 = a.optString("b64")
+            if (b64.isBlank()) throw IllegalStateException("没有可分享的图片")
+            val bytes = try {
+                Base64.decode(b64, Base64.NO_WRAP)
+            } catch (e: IllegalArgumentException) {
+                throw IllegalStateException("图片数据坏了")
+            }
+            val dir = File(Sy.app.cacheDir, "share").apply { mkdirs() }
+            /* 每次清一遍：上一张图分享完就没用了，攒着白占空间。
+               只删一分钟以前的——正在被分享面板引用的那张还在读，删了对方就裂。 */
+            dir.listFiles()?.forEach { if (System.currentTimeMillis() - it.lastModified() > 60_000) it.delete() }
+            /* 文件名带时间戳：同一个路径反复覆盖时，有的目标 App 会缓存上一次的图，
+               分享出去就是上一首歌的封面 */
+            val stamp = System.currentTimeMillis()
+            val f = File(dir, "share-$stamp.png")
+            f.writeBytes(bytes)
+            val uri = androidx.core.content.FileProvider.getUriForFile(Sy.app, "${Sy.app.packageName}.fileprovider", f)
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "image/png"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                val text = a.optString("text")
+                if (text.isNotBlank()) putExtra(Intent.EXTRA_TEXT, text)
+            }
+            val chooser = Intent.createChooser(send, "分享歌曲").apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val latch = java.util.concurrent.CountDownLatch(1)
+            var err: String? = null
+            web.post {
+                try {
+                    chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    Sy.app.startActivity(chooser)
+                } catch (e: Exception) {
+                    err = e.message ?: "打不开分享面板"
+                } finally {
+                    latch.countDown()
+                }
+            }
+            latch.await(4, java.util.concurrent.TimeUnit.SECONDS)
+            err?.let { throw IllegalStateException("分享失败：$it") }
+            true
+        }
+
         /* ---- 其他应用「打开方式」送进来的音源脚本 ---- */
         /* 启动时那一次（进程还没起来的 intent）由 MainActivity 存在这里，取走即清空 */
         "take_open_file" -> MainActivity.takePendingOpen()?.let { JSONObject(it) }
@@ -1024,6 +1093,11 @@ class Bridge(private val web: WebView) {
         "read_text_abs" -> readAnyText(a.optString("path"))
         /* 字节太大会把 JSON 撑爆（还得转义），按 base64 文本回；前端 atob 回字节 */
         "read_bin_abs" -> android.util.Base64.encodeToString(
+            readAnyBytes(a.optString("path")), android.util.Base64.NO_WRAP,
+        )
+        /* 与 read_bin_abs 同一份字节，命名对齐桌面那条 `read_b64_abs`：
+           分享卡片要把封面塞进 data: URL 喂 canvas，只要 base64 这一种形状 */
+        "read_b64_abs" -> android.util.Base64.encodeToString(
             readAnyBytes(a.optString("path")), android.util.Base64.NO_WRAP,
         )
         "write_text_abs" -> { File(a.optString("path")).writeText(a.optString("text")); null }

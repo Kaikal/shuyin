@@ -699,6 +699,24 @@ html:not([data-shell='phone']) .page-slot[data-active='true'] > .page:not([hidde
 .set-label { font-size: 12.5px; color: var(--sy-text-2); display: flex; flex-direction: column; gap: 3px; }
 .set-sub { font-size: 10.5px; color: var(--sy-text-3); }
 /*
+ * 开关旁边那颗极轻的文字入口（「权限检查」）。
+ *
+ * 用 text-3 + 点线而不是强调色：它是一条**可选**入口，不是警告；
+ * 常驻的「缺少权限」行用户明确不要（2026-12-02），但弹窗只自动弹一次，
+ * 关掉之后总得留个地方能再进去看状态、直达系统页。
+ */
+.set-link {
+  align-self: flex-start;
+  margin: 0; padding: 0;
+  font: inherit; font-size: 10.5px;
+  color: var(--sy-text-3);
+  background: none; border: 0;
+  border-bottom: 1px dotted currentColor;
+  cursor: pointer;
+  line-height: 1.4;
+}
+.set-link:hover { color: var(--sy-text-2); }
+/*
  * 锁屏权限弹窗（点开关才弹，用户 2026-12-02：常驻行没人点）。
  * 一行一项：左边名字 + 一句解释，右边「去开启 / 已开启」。
  */

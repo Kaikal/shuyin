@@ -194,9 +194,9 @@ pub struct NetResponse {
     pub body_b64: String,
 }
 
-/// 标准 base64。手写这两段不引 crate：只有云同步的请求/响应各一处要用，
-/// 拉一个依赖进 Cargo.lock 不划算。
-fn b64_encode(bytes: &[u8]) -> String {
+/// 标准 base64。手写这两段不引 crate：只有云同步的请求/响应和「分享卡片的封面
+/// 字节」几处要用，拉一个依赖进 Cargo.lock 不划算。
+pub(crate) fn b64_encode(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut s = String::with_capacity((bytes.len() + 2) / 3 * 4);
     for c in bytes.chunks(3) {

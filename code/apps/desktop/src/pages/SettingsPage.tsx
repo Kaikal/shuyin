@@ -13,6 +13,7 @@ import {
   IconCheck, IconDownload, IconFolder, IconGitee, IconGithub, IconGlobe, IconMusicNote, IconTrash, IconUpload,
 } from '../components/icons'
 import { bridge } from '../lib/bridge'
+import { SITE_HOST, SITE_URL } from '../lib/site'
 import { onNative } from '../lib/native/android'
 import { useShell, isIOS } from '../lib/shellMode'
 import { SPECTRUM_STYLES, useSpectrumStyle, type SpectrumStyle } from '../lib/spectrumStyle'
@@ -89,7 +90,7 @@ const PROJECT_LINKS: Array<{
    * 官网放最前：这是唯一一个「既能看介绍又能下载各平台安装包」的地址，
    * 别人问「去哪下」直接给这条就够了。`id` 用 site，底色走强调色（见 pages.css）。
    */
-  { id: 'site', name: '官网', sub: 'shuyin.pages.dev', url: 'https://shuyin.pages.dev/', Icon: IconGlobe },
+  { id: 'site', name: '官网', sub: SITE_HOST, url: SITE_URL, Icon: IconGlobe },
   { id: 'github', name: 'GitHub', sub: 'github.com/Kaikal/shuyin', url: 'https://github.com/Kaikal/shuyin', Icon: IconGithub },
   /*
    * Gitee 主仓（ghpgitee/shuyin）是**私有**的：浏览器直接打开就是 403「访问受限」，
@@ -121,8 +122,14 @@ interface LockState {
   bgBlocked?: boolean
   /** 悬浮窗（SAW）：跨应用熄屏拉起的前置条件，没给时开关锁死 */
   saw?: boolean
-  /** 「后台弹出界面」（MIUI 读到的原始态；问不出来 = unknown） */
+  /** 「后台弹出界面」（MIUI 读到的原始态；问不出来 = unknown——非小米一律问不出来） */
   bgPopup?: 'allow' | 'deny' | 'unknown'
+  /** appop 原始返回值（0=allow 1=ignore 2=error 3=default -1=读不到）。排查「读成什么了」用 */
+  bgPopupRaw?: number
+  /** 这台机器哪家：决定「后台弹窗」在系统里的位置文案 */
+  rom?: 'miui' | 'huawei' | 'other'
+  /** 这次开开关要不要顺便把「后台弹出界面」这一项摆出来（原生只给一次） */
+  permHint?: boolean
   /** 设置页该不该摆「缺少权限：后台弹出界面」行（MIUI deny / 华为读不到 / 上次真被拦） */
   bgPopupNeed?: boolean
   /** 这项权限**本身**缺着（不含「上次被拦」的旧账）——只有它为真才挡开关 */
@@ -293,6 +300,12 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
       setLockState(r)
       /* 缺权限：弹窗列清楚，别在设置页里常驻（用户 2026-12-02） */
       if (r?.needPermission) { setPermDone(false); setPermDialog(true) }
+      /*
+       * 开关开了，但「后台弹出界面」这一项系统读不到（非小米 ROM 常态）：
+       * 原生只提示一次，把窗摆成「已开启 + 还剩一项要确认」，免得那项入口
+       * 一辈子不出现（用户 2026-12-12「明明没开，却检测不到」）。
+       */
+      else if (r?.permHint) { setPermDone(true); setPermDialog(true) }
     } catch { /* 命令不存在：保持不变 */ }
   }
   /** 弹窗里的「重新检测」：权限补齐就开，没补齐就留着弹窗把缺项标出来 */
@@ -664,7 +677,23 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
         <section className="set-group" data-pane="shell" data-sec="lock">
           <h3>锁屏</h3>
           <div className="set-row">
-            <span className="set-label">锁屏播放页</span>
+            <span className="set-label">
+              锁屏播放页
+              {/*
+               * 权限弹窗的**常驻入口**。
+               *
+               * 用户 2026-12-02 明确不要常驻的「缺少权限」警告行，也不要点开关
+               * 才弹的那一次之后就再也进不去（提示只弹一次的话，用户关了窗就
+               * 永远找不到「后台弹出界面」在哪儿）。留一颗极轻的小字按钮：
+               * 点开就是同一张弹窗，状态写实 + 每项都能直达系统页。
+               */}
+              <button
+                className="set-link"
+                onClick={() => { setPermDone(!!lockState?.on); setPermDialog(true) }}
+              >
+                权限检查
+              </button>
+            </span>
             <button
               className={'toggle' + (lockBlocked ? ' is-locked' : '')}
               role="switch"
@@ -719,31 +748,46 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
                 : <button className="ghost-btn" onClick={() => void openOverlayPerm()}>去开启</button>}
             </div>
             {/*
-             * 「后台弹出界面」这一行**始终列出来**（只要没确认已开启）。
+             * 「后台弹出界面」——**始终列出来**，不问状态、不看标志位。
              *
-             * 以前这里按 `bgPopupMissing` / `bgPopupUnknown` 判：在既不是 MIUI
-             * 也不是华为的机器上，这项权限读不到 → 两个标志都是 false →
-             * 整行被当成「已开启」**消失掉**，用户永远拿不到那个入口
-             * （2026-12-05 实报：「我就开了其他应用上层，开关就打开了，
-             * 然后后台弹窗权限永远也不会申请了」）。
+             * 走过两次弯路：
+             * ① 以前按 `bgPopupMissing` / `bgPopupUnknown` 判，在既不是 MIUI 也
+             *    不是华为的机器上两个标志都是 false → 整行当成「已开启」消失掉；
+             * ② 后来改成 `bgPopup !== 'allow'` 才显示，可非小米 ROM 读出来是
+             *    「默认放行」（那个 op 号只有 MIUI 有）→ 又变成 allow → 行没了。
+             *    用户 2026-12-12：「明明没开，但是还是没检测到后台弹窗权限」。
              *
-             * 现在只认原生给的真值 `bgPopup`：allow 才算已开启，deny 是缺，
-             * unknown 是「读不到、但系统里多半有这个开关」→ 给入口，不假装已开。
+             * 结论：这一项**没有任何可靠办法自动读**，就别拿检测结果决定要不要
+             * 给入口。一直摆着，状态写实（未开启 / 已允许 / 无法自动检测），
+             * 旁边永远有一颗能直达系统那一页的按钮。
              */}
-            {lockState?.bgPopup !== 'allow' && (
-              <div className="lock-perm-row">
-                <div className="lock-perm-txt">
-                  <b>后台弹出界面</b>
-                  <span>
-                    允许熄屏时从后台把锁屏页拉起来（国产系统多在「应用权限」里，
-                    华为 / 荣耀在「应用启动管理」里）
-                  </span>
+            {(() => {
+              const bp = lockState?.bgPopup
+              const where =
+                lockState?.rom === 'miui'
+                  ? '位置：应用权限 → 其他权限 → 后台弹出界面'
+                  : lockState?.rom === 'huawei'
+                    ? '位置：应用启动管理 → 疏音 → 允许后台活动'
+                    : '位置：系统设置 → 应用 → 疏音 → 权限（部分系统在「自启动 / 后台管理」里）'
+              return (
+                <div className="lock-perm-row">
+                  <div className="lock-perm-txt">
+                    <b>后台弹出界面</b>
+                    <span>
+                      {bp === 'deny'
+                        ? '未开启 —— 熄屏时锁屏页会被系统挡住，得先允许这一项。'
+                        : bp === 'allow'
+                          ? '系统报告已允许；个别机型读不到真实状态，可以再确认一次。'
+                          : '这项系统不对外开放查询，无法自动检测，请手动确认一次。'}
+                    </span>
+                    <span>{where}</span>
+                  </div>
+                  <button className="ghost-btn" onClick={() => void openBgPopupPerm()}>
+                    {bp === 'deny' ? '去开启' : bp === 'allow' ? '去确认' : '去设置'}
+                  </button>
                 </div>
-                <button className="ghost-btn" onClick={() => void openBgPopupPerm()}>
-                  {lockState?.bgPopup === 'deny' ? '去开启' : '去查看'}
-                </button>
-              </div>
-            )}
+              )
+            })()}
             {/* 小米自己那道「显示在锁屏上」（10020）：原生绕不过去时才需要用户动手 */}
             {lockState?.miui && !lockState.bypass && lockState.allowed !== 'allow' && (
               <div className="lock-perm-row">

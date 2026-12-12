@@ -651,6 +651,24 @@ export const bridge = {
   },
 
   /**
+   * 读任意本地文件为 **base64**。
+   *
+   * 单独一条、不合并进 `read_bin_abs`：后者三端返回形状不同（桌面是数字数组、
+   * 安卓是 base64），而这里只要 base64 —— 分享卡片要把封面塞进 `data:` URL
+   * 喂给 canvas（跨源图片直接画会污染画布，`toDataURL()` 当场抛异常）。
+   * 一张 500KB 的封面转成数字数组就是几 MB 的 JSON，纯浪费。
+   */
+  async readB64Abs(path: string): Promise<string | null> {
+    if (!isNative || !path) return null
+    try {
+      const s = await invoke<string | null>('read_b64_abs', { path })
+      return s || null
+    } catch {
+      return null
+    }
+  },
+
+  /**
    * 写 .lrc。返回**实际写到的路径**（安卓上歌词落在「下载/疏音」，
    * 和歌曲不在同一个目录，见 `DownloadStore.textDir`；桌面端就写 `dest`）。
    */
@@ -794,7 +812,7 @@ export const bridge = {
     return () => { disposed = true; unlisten?.() }
   },
 
-  /* ---- 系统分享（安卓）---- */
+  /* ---- 系统分享（安卓 / iOS）---- */
 
   /**
    * 拉起系统分享面板。
@@ -802,16 +820,40 @@ export const bridge = {
    * 以前前端直接 `navigator.share(...)`：那是 **Google Chrome 浏览器**的 API，
    * WebView 里根本没有这个对象，于是每次都掉到「复制文本」的兜底上——
    * 用户点了分享，界面一动不动，看起来就是「按钮点不了」。
-   * 这里改成走原生的 `Intent.ACTION_SEND` + 选择器，微信 / QQ / 短信都在里面。
+   * 安卓走 `Intent.ACTION_SEND` + 选择器（`Bridge.kt`）。
+   *
+   * iOS 以前一直没接：iPhone 上点分享只是静默复制一句文本，微信/备忘录都进不去。
+   * 现在同名命令 `share_text` 由 Rust 侧实现（`ios_share.rs`，
+   * `UIActivityViewController`），两端参数表一致。
    *
    * 返回 false 表示这个宿主没有系统分享（桌面），调用方自己退回复制文本。
    */
   async shareText(opts: { text: string; title?: string; chooser?: string }): Promise<boolean> {
-    if (!isAndroid) return false
-    await invoke<boolean>('share_text', {
+    if (!isAndroid && !isIOS) return false
+    /* iOS 的 Rust 命令返回 `Result<(), String>`，没有值可取；安卓那边返回 true。 */
+    await invoke<unknown>('share_text', {
       text: opts.text,
       title: opts.title ?? '',
       chooser: opts.chooser ?? '分享到',
+    })
+    return true
+  },
+
+  /**
+   * 拉起系统分享面板，内容是**一张图**（base64 PNG）。
+   *
+   * 为什么不做成「文本 + 图片」一条：微信收到带附件的 `ACTION_SEND` 时只认附件，
+   * 文字会被丢掉；真要两句说明就随附 `text`（安卓放 `EXTRA_TEXT`，iOS 作为
+   * 第二个 activity item），由目标 App 自己决定要不要。
+   *
+   * 桌面没有系统分享面板，返回 false（调用方退回复制文本）。
+   */
+  async shareImage(opts: { b64: string; text?: string; filename?: string }): Promise<boolean> {
+    if (!isAndroid && !isIOS) return false
+    await invoke<unknown>('share_image', {
+      b64: opts.b64,
+      text: opts.text ?? '',
+      filename: opts.filename ?? 'shuyin-share.png',
     })
     return true
   },

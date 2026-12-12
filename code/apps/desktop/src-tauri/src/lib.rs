@@ -13,7 +13,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.4.batch4";
+pub const BUILD_TAG: &str = "1.0.4.batch5";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -22,6 +22,7 @@ pub mod ios_openurl;
 #[cfg(target_os = "ios")]
 pub mod ios_platform_login;
 pub mod ios_media;
+pub mod ios_share;
 pub mod lyrics_pip;
 pub mod island;
 pub mod net;
@@ -552,6 +553,23 @@ fn read_bin_abs(app: AppHandle, path: String) -> Result<Vec<u8>, String> {
         return Err("文件超过 16MB，疑似不是歌单文件".to_string());
     }
     Ok(bytes)
+}
+
+/// 读任意文件成 **base64**。
+///
+/// 分享卡片要把封面画进 canvas：`<img src>` 直接指向本地文件或图床都是跨源的，
+/// 画上去会污染画布，`toDataURL()` 当场抛 SecurityError。先把字节转成 `data:` URL
+/// 再画，画布就是干净的（连取主色都能做）。
+///
+/// 不复用 `read_bin_abs`：它回的是 `Vec<u8>`，走 JSON 数组——一张 500KB 的封面
+/// 变成几十万个数字，光序列化就够卡一帧。
+#[tauri::command]
+fn read_b64_abs(app: AppHandle, path: String) -> Result<String, String> {
+    let bytes = read_any(&app, &path)?;
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err("文件超过 16MB".to_string());
+    }
+    Ok(net::b64_encode(&bytes))
 }
 
 /// 读取任意路径的文本：UTF-8 优先，失败回落 GB18030（大量国产 APP 导出的 txt 是 GBK）
@@ -4812,6 +4830,7 @@ pub fn run() {
             pick_playlist_file,
             read_text_abs,
             read_bin_abs,
+            read_b64_abs,
             write_text_abs,
             pick_save_file,
             hotkeys_apply,
@@ -4831,6 +4850,8 @@ pub fn run() {
             island_state,
             ios_media::lyric_timeline,
             ios_media::lyric_prefetch,
+            ios_share::share_text,
+            ios_share::share_image,
             update_dmg_install,
             probe_audio_url,
             local_audio_duration,
