@@ -64,6 +64,12 @@ mod host_health {
     const COOL_BASE_MS: u64 = 2 * 60_000;
     /// 最长冷却半小时
     const COOL_MAX_MS: u64 = 30 * 60_000;
+    /// 域名解析不到的冷却：6 小时
+    ///
+    /// 比 30 分钟上限还长是有意的：解析不到意味着域名不存在 / 被墙 / DNS 换掉了，
+    /// 这不是「等一会儿会好」的那类故障，而每次重试要白等系统 resolver 的
+    /// 30 秒（2026-12-13 `api.liuyunidc.cn` 两次 30002ms）。
+    const DNS_COOL_MS: u64 = 6 * 60 * 60_000;
 
     fn now_ms() -> u64 {
         SystemTime::now()
@@ -100,6 +106,31 @@ mod host_health {
 
     /// 记一次连接层失败。返回 `Some(冷却毫秒)` = 这一下把它打进冷却了。
     pub fn note_fail(host: &str) -> Option<u64> {
+        note_fail_kind(host, "")
+    }
+
+    /// 记一次连接层失败，**按错误类型**决定冷却。
+    ///
+    /// `Dns Failed` 单独走一条路：域名解析不到不是「网络抖了一下」，而是这个
+    /// 域名已经没了（2026-12-13 日志：`yy.zddyr.top` / `api.liuyunidc.cn` 全量
+    /// `Dns Failed`，后者每次卡 **30 秒**才失败——系统 resolver 的超时不受
+    /// `CONNECT_TIMEOUT` 约束）。这种地址只需要试一次：立刻冷 6 小时，
+    /// 不再让每轮取链都为它白等半分钟。
+    ///
+    /// 误伤风险可控：`reset_all()`（换网 / 飞行模式恢复）会把所有冷却清掉，
+    /// 域名真复活了也不会被这条规则锁死。
+    pub fn note_fail_kind(host: &str, err: &str) -> Option<u64> {
+        if err.contains("Dns Failed") {
+            let now = now_ms();
+            return with(|m| {
+                let s = m.entry(host.to_string()).or_default();
+                s.fails = 0;
+                s.trips = s.trips.saturating_add(1);
+                let cool = DNS_COOL_MS;
+                s.cool_until = now + cool;
+                Some(cool)
+            });
+        }
         let now = now_ms();
         with(|m| {
             let s = m.entry(host.to_string()).or_default();
@@ -339,7 +370,7 @@ pub fn request(
             let msg = e.to_string();
             if let Some(h) = &host {
                 if link_error(&msg) {
-                    if let Some(ms) = host_health::note_fail(h) {
+                    if let Some(ms) = host_health::note_fail_kind(h, &msg) {
                         return Err(format!("{msg}（该地址连续连不上，冷却 {} 分钟）", ms / 60_000));
                     }
                 }
@@ -1515,6 +1546,28 @@ mod tests {
         assert!(host_health::cool_left(h) > 0, "冷却期内会被短路");
         host_health::note_ok(h);
         assert_eq!(host_health::cool_left(h), 0, "成功一次就复活");
+    }
+
+    /// DNS 解析不到：**第一次就冷**，而且冷得久（域名没了就是没了）。
+    ///
+    /// 2026-12-13 日志里 `api.liuyunidc.cn` 两次 `Dns Failed` 各耗 30002ms ——
+    /// 系统 resolver 的超时不吃 `CONNECT_TIMEOUT`，只能靠「试过就不再试」省掉。
+    #[test]
+    fn dns_failure_cools_immediately_and_long() {
+        let h = "dns-dead.example";
+        host_health::reset_all();
+        let ms = host_health::note_fail_kind(
+            h,
+            "Dns Failed: resolve dns name 'yy.zddyr.top:443': failed to lookup address information",
+        )
+        .expect("DNS 失败第一次就该冷");
+        assert!(ms >= 60 * 60_000, "至少冷一小时，实际 {} 分钟", ms / 60_000);
+        assert!(host_health::cool_left(h) > 0);
+        /* 普通超时第一次仍然只记账，不冷 */
+        assert_eq!(
+            host_health::note_fail_kind("slow.example", "connect timed out"),
+            None
+        );
     }
 
     #[test]

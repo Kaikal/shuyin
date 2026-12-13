@@ -881,6 +881,24 @@ export const bridge = {
     return invoke<string>('import_source_staged', { path, name: name ?? '' })
   },
 
+  /* ---- 分享链接唤起（shuyin://song?…）---- */
+
+  /**
+   * 取一次分享链接传进来的深链（取走即清空）；没有就 null。
+   *
+   * 和 `takeOpenFile` 同一套「落盘 + 主动取」的协议：iOS 冷启动时 URL 比
+   * WebView 早到，推事件必丢；安卓在 `onCreate/onNewIntent` 里收进静态字段。
+   * 前端在启动和每次回到前台时各取一次，两端都不会漏。
+   */
+  async takeDeeplink(): Promise<string | null> {
+    if (!isNative) return null
+    try {
+      return await invoke<string | null>('take_deeplink')
+    } catch {
+      return null
+    }
+  },
+
   /**
    * 选一个歌单文件。
    *

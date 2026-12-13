@@ -49,8 +49,9 @@ pub fn share_text(
             return Err("没有可分享的内容".into());
         }
         let (tx, rx) = std::sync::mpsc::channel();
+        let app2 = app.clone();
         app.run_on_main_thread(move || {
-            let r = unsafe { present(&text) };
+            let r = unsafe { present(&app2, &text) };
             /* 接收端可能已经超时走人，send 失败无所谓 */
             let _ = tx.send(r);
         })
@@ -64,7 +65,7 @@ pub fn share_text(
 
 /// 在主线程上把面板弹出来。只在 iOS 编译。
 #[cfg(target_os = "ios")]
-unsafe fn present(text: &str) -> Result<(), String> {
+unsafe fn present(app: &tauri::AppHandle, text: &str) -> Result<(), String> {
     use objc2::{class, msg_send};
 
     let c = CString::new(text).map_err(|_| "文本里有非法字符".to_string())?;
@@ -79,7 +80,7 @@ unsafe fn present(text: &str) -> Result<(), String> {
      * `*mut AnyObject` **不能**直接当参数用（接收者可以）。 */
     let items: *mut AnyObject = msg_send![class!(NSMutableArray), array];
     let _: () = msg_send![items, addObject: &*text_obj];
-    present_items(items)
+    present_items(app, items)
 }
 
 /// 拉起系统分享面板，内容是**一张图**（base64 PNG）。
@@ -148,8 +149,9 @@ pub fn share_image(
         let path_str = path.to_string_lossy().to_string();
         let text_owned = text.clone();
         let (tx, rx) = std::sync::mpsc::channel();
+        let app2 = app.clone();
         app.run_on_main_thread(move || {
-            let r = unsafe { present_image(&path_str, &text_owned) };
+            let r = unsafe { present_image(&app2, &path_str, &text_owned) };
             let _ = tx.send(r);
         })
         .map_err(|e| format!("主线程忙：{e}"))?;
@@ -162,7 +164,7 @@ pub fn share_image(
 
 /// 主线程上把「图（+ 文字）」装进 `UIActivityViewController` 并弹出来。
 #[cfg(target_os = "ios")]
-unsafe fn present_image(path: &str, text: &str) -> Result<(), String> {
+unsafe fn present_image(app: &tauri::AppHandle, path: &str, text: &str) -> Result<(), String> {
     use objc2::runtime::AnyClass;
     use objc2::{class, msg_send};
 
@@ -183,51 +185,77 @@ unsafe fn present_image(path: &str, text: &str) -> Result<(), String> {
 
     let items: *mut AnyObject = msg_send![class!(NSMutableArray), array];
     let _: () = msg_send![items, addObject: &*img];
-    if !text.trim().is_empty() {
-        let c = CString::new(text).map_err(|_| "文本里有非法字符".to_string())?;
-        let s: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c.as_ptr()];
-        if !s.is_null() {
-            let _: () = msg_send![items, addObject: &*s];
-        }
-    }
-    present_items(items)
+    /*
+     * **不再把 text 当成第二个 activity item。**
+     *
+     * 2026-12-13 用户报「分享图片和分享文字效果一样，都是一张链接卡片」：
+     * 微信收到「图 + 文本」时按文本渲染（文本里有我们的网址，于是变成卡片），
+     * 图被丢掉。卡片图上已经有歌名、歌手和官网二维码，文字只会把图挤掉。
+     *
+     * 参数保留只为对齐前端调用（`bridge.shareImage({ b64, text })`）。
+     */
+    let _ = text;
+    present_items(app, items)
 }
 
 /// 拿已经装好的 activity items 去弹面板（文本 / 图片两条路共用）。
 #[cfg(target_os = "ios")]
-unsafe fn present_items(items: *mut AnyObject) -> Result<(), String> {
+unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result<(), String> {
     use objc2::runtime::AnyClass;
     use objc2::{class, msg_send};
 
-    let app: *mut AnyObject = msg_send![class!(UIApplication), sharedApplication];
-    if app.is_null() {
+    let ui: *mut AnyObject = msg_send![class!(UIApplication), sharedApplication];
+    if ui.is_null() {
         return Err("UIApplication 拿不到".into());
     }
 
-    /* keyWindow 在 iOS 13 之后被弃用，单窗口下仍然返回这一扇；取不到再退到
-     * `windows.firstObject`（多 scene 时也总能捞到一个）。 */
-    let mut win: *mut AnyObject = msg_send![app, keyWindow];
+    /*
+     * **取窗口的顺序要重排。**
+     *
+     * 以前是 `keyWindow` → nil 就 `windows.firstObject`。2026-12-13 用户截图里
+     * 面板「收在右边、显示不全」——那是 present 到了一个**不是主窗口**的窗口上
+     * （多 scene / PiP 之后 `windows` 的顺序并不保证主窗口在最前）。
+     *
+     * 现在：先 keyWindow；再遍历找 `isKeyWindow` 的那扇；都没有就用
+     * `windows.firstObject` 兜底。
+     */
+    let mut win: *mut AnyObject = msg_send![ui, keyWindow];
     if win.is_null() {
-        let all: *mut AnyObject = msg_send![app, windows];
+        let all: *mut AnyObject = msg_send![ui, windows];
         if !all.is_null() {
-            win = msg_send![all, firstObject];
+            let n: usize = msg_send![all, count];
+            for i in 0..n {
+                let w: *mut AnyObject = msg_send![all, objectAtIndex: i];
+                if w.is_null() {
+                    continue;
+                }
+                let is_key: bool = msg_send![w, isKeyWindow];
+                if is_key {
+                    win = w;
+                    break;
+                }
+            }
+            if win.is_null() && n > 0 {
+                win = msg_send![all, objectAtIndex: 0];
+            }
         }
     }
     if win.is_null() {
         return Err("拿不到窗口".into());
     }
 
-    let mut vc: *mut AnyObject = msg_send![win, rootViewController];
+    /*
+     * **不沿 `presentedViewController` 往上爬。**
+     *
+     * 那条链上可能是 `UIInputWindowController`、PiP 的浮层控制器这类
+     * 「借住」在窗口里的控制器，它们的 view 只有一小块；把 sheet present 到
+     * 上面就长成截图里那种贴边窄条。直接用窗口的 rootViewController。
+     */
+    let vc: *mut AnyObject = msg_send![win, rootViewController];
     if vc.is_null() {
         return Err("拿不到界面控制器".into());
     }
-    loop {
-        let top: *mut AnyObject = msg_send![vc, presentedViewController];
-        if top.is_null() {
-            break;
-        }
-        vc = top;
-    }
+
 
     let Some(av_cls) =
         AnyClass::get(&CString::new("UIActivityViewController").unwrap_or_default())
@@ -244,15 +272,29 @@ unsafe fn present_items(items: *mut AnyObject) -> Result<(), String> {
         return Err("分享面板建不起来".into());
     }
 
-    /* iPad（idiom == 1）必须给 popover 定位，否则 present 时直接抛异常闪退。
-     * 改成 formSheet 就不用算箭头方向和锚点，也不会崩。 */
+    /*
+     * iPhone 上**显式定成 pageSheet**。
+     *
+     * 不写这一句时系统用的是「自动」——它会参考 presenter 的 view 尺寸和当前
+     * 场景，在某些状态下退成贴边的窄面板（2026-12-13 截图）。pageSheet 是
+     * iPhone 上分享面板本来的形态：底部升起、宽度贴满。
+     *
+     * iPad（idiom == 1）维持 formSheet（居中卡片）：那边真正的正道是 popover +
+     * sourceRect，但算锚点要传 CGRect 给 `popoverPresentationController`，
+     * formSheet 更省事且不会崩。
+     */
     let dev: *mut AnyObject = msg_send![class!(UIDevice), currentDevice];
-    if !dev.is_null() {
-        let idiom: i64 = msg_send![dev, userInterfaceIdiom];
-        if idiom == 1 {
-            /* UIModalPresentationFormSheet = 2 */
-            let _: () = msg_send![av, setModalPresentationStyle: 2i64];
-        }
+    let idiom: i64 = if dev.is_null() {
+        0
+    } else {
+        msg_send![dev, userInterfaceIdiom]
+    };
+    if idiom == 1 {
+        /* UIModalPresentationFormSheet = 2 */
+        let _: () = msg_send![av, setModalPresentationStyle: 2i64];
+    } else {
+        /* UIModalPresentationPageSheet = 1 */
+        let _: () = msg_send![av, setModalPresentationStyle: 1i64];
     }
 
     let _: () = msg_send![
@@ -261,6 +303,14 @@ unsafe fn present_items(items: *mut AnyObject) -> Result<(), String> {
         animated: true,
         completion: None::<&AnyObject>
     ];
+    /* 一行日志：下次再出现「面板贴边」能直接看出是落在哪种形态上 */
+    crate::append_log(
+        app,
+        &format!(
+            "share: sheet idiom={idiom} style={}",
+            if idiom == 1 { 2 } else { 1 }
+        ),
+    );
     Ok(())
 }
 

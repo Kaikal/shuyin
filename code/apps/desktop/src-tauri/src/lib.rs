@@ -13,7 +13,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.4.batch5";
+pub const BUILD_TAG: &str = "1.0.4.batch6";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -2566,12 +2566,66 @@ fn stage_open_failed(app: &AppHandle, name: &str, msg: &str) {
     let _ = std::fs::write(inbox.join("pending.json"), obj.to_string());
 }
 
+/// 深链暂存文件（`shuyin://song?…`）。
+///
+/// 放 cache 目录：它只是「还没交给前端的一条地址」，被系统回收了也不影响
+/// App 本身（用户再点一次链接就有）。
+fn deeplink_file(app: &AppHandle) -> Option<PathBuf> {
+    let dir = app.path().app_cache_dir().ok()?;
+    Some(dir.join("deeplink.txt"))
+}
+
+/// 记下一条待处理的深链。
+///
+/// 只写文件、不推事件：iOS 冷启动时 URL 比 WebView 早到，推了必丢；前端在
+/// 启动和每次回到前台时用 `take_deeplink` 取一次，天然不漏（和 inbox 那套
+/// 「用疏音打开文件」同一个思路）。
+#[allow(dead_code)]
+pub(crate) fn stage_deeplink(app: &AppHandle, url: &tauri::Url) {
+    let Some(f) = deeplink_file(app) else { return };
+    if let Some(dir) = f.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let raw = url.as_str();
+    /* 同一条链接连着送两次（scene 模式会先 willConnect 再 openURLContexts）不重复写 */
+    if std::fs::read_to_string(&f).map(|s| s == raw).unwrap_or(false) {
+        return;
+    }
+    if std::fs::write(&f, raw).is_ok() {
+        append_log(app, &format!("deeplink: 收到 {raw}"));
+    }
+}
+
+/// 取走待处理的深链（取走即清空）。
+#[tauri::command]
+fn take_deeplink(app: AppHandle) -> Option<String> {
+    #[cfg(target_os = "ios")]
+    flush_cold_open(&app);
+    let f = deeplink_file(&app)?;
+    let s = std::fs::read_to_string(&f).ok()?;
+    let _ = std::fs::remove_file(&f);
+    let t = s.trim().to_string();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t)
+    }
+}
+
 /// 把「用疏音打开」送进来的文件摆到 inbox 上。
 ///
 /// 只落盘、不推送：Apple 平台的冷启动打开早于 WebView 就绪，推事件必丢；
 /// 前端启动 / 回到前台时用 `take_open_file` 取一次，天然不漏。
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 fn stage_opened_file(app: &AppHandle, url: &tauri::Url) {
+    /*
+     * `shuyin://song?p=tx&id=…`＝分享链接唤起（装了 App 点链接直接放这首歌）。
+     * 和文件是两条路：一个进 inbox 走导入流程，一个只把地址交给前端去搜。
+     */
+    if url.scheme() == "shuyin" {
+        stage_deeplink(app, url);
+        return;
+    }
     /*
      * 非 `file:` 的 URL 不是「用疏音打开」，别当文件去拷——
      *
@@ -4575,12 +4629,48 @@ pub fn run() {
                             #[cfg(target_os = "ios")]
                             {
                                 let now = crate::player::now_ms();
-                                if let Some(since) = p.due_interrupt_recovery(now, 2_500) {
+                                /*
+                                 * **3 秒一拍，但「连续两拍都没人出声」才动手**。
+                                 *
+                                 * 以前 2.5 秒就冲上去要会话，对「蓝牙断开 / 耳机被抢」
+                                 * 这类没有别家音频的中断是对的；对「打开抖音」完全不对：
+                                 * 抖音冷启动那两三秒 `isOtherAudioPlaying` 还是 false
+                                 * （它还没真正出声），我们抢会话，它一出声又被系统踢回来，
+                                 * 来回两三轮之后那条重建出来的流已经坏了（日志里
+                                 * `end idx=3 pos=114.49/153.50` 只吐了 1 秒就 EOF，
+                                 * 接着换链超时，看着就是「自己停了」）。
+                                 *
+                                 * 现在判据挪到 `smtc::try_end_interruption`：必须相隔两拍
+                                 * （≈3 秒 + 3 秒）都读不到别的音频才恢复。抖音在第二拍
+                                 * 就已经出声，我们不抢；蓝牙那条路上两拍都是安静，照旧 6 秒内回来。
+                                 */
+                                if let Some(since) = p.due_interrupt_recovery(now, 3_000) {
                                     if now.saturating_sub(since) > 600_000 {
                                         p.clear_interrupt_watch();
                                         append_log(
                                             &handle,
                                             "interruption: watchdog 10 分钟没等到 -> 收手",
+                                        );
+                                    } else if p.interrupt_streak() >= 2 {
+                                        /*
+                                         * 同一轮已经「接回来又被踢」两次：停手。
+                                         *
+                                         * iOS 同一时刻只允许一个 App 出声，对方一直在放
+                                         * 就说明这一轮该让它赢。继续抢只会把输出流反复
+                                         * 拆了重建，最后连自己那条流也废掉。
+                                         *
+                                         * 只清看门狗、**保留** `audio_interrupted`：
+                                         * 用户回来点播放时 resume 还要靠它重建 AudioUnit。
+                                         */
+                                        p.clear_interrupt_watch();
+                                        let (_, _, ppos, pdur) = p.state_lite();
+                                        crate::smtc::refresh_idle(ppos, pdur);
+                                        append_log(
+                                            &handle,
+                                            &format!(
+                                                "interruption: 连着被打断 {} 次 -> 不再自动接回，等用户",
+                                                p.interrupt_streak() + 1
+                                            ),
                                         );
                                     } else {
                                         p.mark_interrupt_try(now);
@@ -4594,6 +4684,7 @@ pub fn run() {
                                                  * 所以先 resume 再收手。
                                                  */
                                                 p.resume();
+                                                p.mark_interrupt_recovered();
                                                 p.clear_interrupt_watch();
                                             } else {
                                                 p.clear_interrupt();
@@ -4831,6 +4922,7 @@ pub fn run() {
             read_text_abs,
             read_bin_abs,
             read_b64_abs,
+            take_deeplink,
             write_text_abs,
             pick_save_file,
             hotkeys_apply,

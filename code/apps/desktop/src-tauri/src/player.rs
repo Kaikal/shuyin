@@ -1200,6 +1200,23 @@ pub struct Shared {
     /// 写 = 中断开始时的 `playing`；清 = 用户在任何地方主动暂停（`Player::pause`），
     /// 这样「中断期间用户自己按了暂停」不会被我们在中断结束时硬拉起来。
     pub interrupt_resume: AtomicBool,
+    /// iOS：**这一轮「被打断 → 自己接回来 → 又被打断」已经反复几次**。
+    ///
+    /// 2026-12-13 用户报「打开抖音，我们的音乐被打断两三次就自己停了」。日志里
+    /// 是这么一串：`interruption: began was_playing=true`（抖音起播）→ 看门狗
+    /// 2.5 秒后问「别家还在放吗」，抖音冷启动那几秒 `isOtherAudioPlaying` 还是
+    /// false → 我们把会话抢回来、重建流、接着播 → 抖音出声，系统又把我们踢掉 →
+    /// 再抢再被踢。第三轮那条重建出来的流只吐了 1 秒就 EOF，接着换链又超时，
+    /// 于是彻底停住。
+    ///
+    /// 抢回别人的音频本来就不是我们该做的事（iOS 上同时只能有一个 app 出声）。
+    /// 记着次数：同一轮里被打断第 2 次就不再自动接回，把暂停态摆正等用户自己按。
+    pub interrupt_streak: AtomicU32,
+    /// iOS：上一次「看门狗成功恢复播放」的时刻（Unix 毫秒，0 = 还没恢复过）。
+    ///
+    /// 和 `interrupt_streak` 一起用：距上次恢复 90 秒内又被打断，算同一轮拉锯；
+    /// 隔得久了是新的一轮（比如半小时后接了个电话），计数从头来。
+    pub interrupt_recovered_at: AtomicU64,
     /// 用户最后一次按「暂停」的时刻。
     ///
     /// 只给「加载失败后的延时兜底」用：试听片段判失败后原生会等几秒，看前端
@@ -1356,6 +1373,8 @@ impl Default for Shared {
             interrupt_at: AtomicU64::new(0),
             interrupt_try_at: AtomicU64::new(0),
             interrupt_resume: AtomicBool::new(false),
+            interrupt_streak: AtomicU32::new(0),
+            interrupt_recovered_at: AtomicU64::new(0),
             pause_at: Mutex::new(None),
             js_at: Mutex::new(None),
             cur_src: Mutex::new(None),
@@ -3167,10 +3186,33 @@ impl Player {
     /// iOS：记下「被打断那一刻是不是在播」（见 `Shared::interrupt_resume`）。
     ///
     /// **必须在 `pause()` 之后调**：`pause()` 会清这份意图，顺序反了就被自己抹掉。
+    ///
+    /// 顺手记「这一轮反复几次」：距上次自己恢复不到 90 秒又被打断，就是同一轮
+    /// 拉锯（典型场景：抖音在后台起播，我们抢回来它再踢）。看门狗拿这个数决定
+    /// 还要不要抢第二次——抢回别人的音频本来就不该做。
     pub fn note_interruption(&self, was_playing: bool) {
+        let now = now_ms();
+        let recovered = self.shared.interrupt_recovered_at.load(Ordering::SeqCst);
+        if recovered != 0 && now.saturating_sub(recovered) < 90_000 {
+            self.shared.interrupt_streak.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.shared.interrupt_streak.store(0, Ordering::SeqCst);
+        }
         self.shared
             .interrupt_resume
             .store(was_playing, Ordering::SeqCst);
+    }
+
+    /// iOS：这一轮已经被打断几次了（0 = 第一次）。
+    pub fn interrupt_streak(&self) -> u32 {
+        self.shared.interrupt_streak.load(Ordering::SeqCst)
+    }
+
+    /// iOS：看门狗成功把播放接回来了，记时刻（后面的打断据此判断是不是同一轮）。
+    pub fn mark_interrupt_recovered(&self) {
+        self.shared
+            .interrupt_recovered_at
+            .store(now_ms(), Ordering::SeqCst);
     }
 
     /// iOS：中断结束，取走「要不要自己接回来」的意图（取一次就清）。

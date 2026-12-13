@@ -81,6 +81,25 @@
             </intent-filter>
 
             <!--
+              分享链接唤起：`shuyin://song?p=tx&id=…&t=…&a=…`。
+
+              别人收到我们分享的卡片/文字，点开链接 → 落地页尝试跳这个 scheme →
+              装了疏音就由系统拉起本应用，前端 `take_deeplink` 取走后直接播放那首歌。
+              没装则落到官网页。
+
+              为什么不用 https App Links：那要 `.well-known/assetlinks.json` 里写
+              签名证书的 SHA-256，我们发的是自签名包（每周重出，签名虽固定但用户
+              可能二次签名），一旦写入就只对一种签名的安装包生效，反而更脆。
+              scheme 不需要任何线上配置，也不依赖域名。
+            -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="shuyin" />
+            </intent-filter>
+
+            <!--
               「其他应用打开」送进来的音源脚本。
 
               场景：别人在微信/QQ 里发来一个音源脚本（.js），点开 → 系统问用哪个应用打开 →

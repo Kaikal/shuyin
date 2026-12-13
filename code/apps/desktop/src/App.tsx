@@ -33,6 +33,8 @@ import { useSpectrumOn } from './lib/uiPrefs'
 import { useSpectrumPos } from './lib/spectrumPos'
 import { useTheme } from './lib/ThemeProvider'
 import { bridge, isAndroid, type IncomingFile } from './lib/bridge'
+import { parseDeeplink, resolveDeeplink } from './lib/deeplink'
+import { toLocalTrack } from './lib/online'
 import { isIOS, useShell } from './lib/shellMode'
 import { statPing } from './lib/stats'
 import { enforceCacheQuota, repairMediaIndex } from './lib/audioCache'
@@ -919,6 +921,47 @@ export function App() {
       document.removeEventListener('visibilitychange', onVisible)
     }
   }, [nav])
+
+  /*
+   * 分享链接唤起（`shuyin://song?…`）。
+   *
+   * 别人点我们分享出去的链接 → 官网落地页跳这个 scheme → 系统拉起本应用。
+   * 冷启动时 URL 比 WebView 早到，原生落盘（`take_deeplink`），这里启动取一次；
+   * 已经在后台时也靠「回到前台再取一次」兜住。
+   *
+   * 只认 song 这一种：别的路径（以后可能做的歌单分享）先忽略，别把参数当歌名搜。
+   */
+  useEffect(() => {
+    let alive = true
+    const seen = new Set<string>()
+    const handle = async (raw: string | null) => {
+      if (!alive || !raw || seen.has(raw)) return
+      seen.add(raw)
+      const link = parseDeeplink(raw)
+      if (!link) return
+      try {
+        const song = await resolveDeeplink(link)
+        if (!alive) return
+        if (!song) {
+          toast('没找到这首歌，可以手动搜一下', { bad: true })
+          nav('search')
+          return
+        }
+        p.playOne(toLocalTrack(song))
+      } catch (e) {
+        if (alive) toast(e instanceof Error ? e.message : '打不开这个链接', { bad: true })
+      }
+    }
+    void bridge.takeDeeplink().then(handle)
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void bridge.takeDeeplink().then(handle)
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      alive = false
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [nav, p])
 
   // 设置还没读出来：先铺一张同色的静态底（绝不留白屏），最多 1.2s
   if (firstLaunch === null) {

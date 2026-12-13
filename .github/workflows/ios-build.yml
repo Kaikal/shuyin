@@ -167,6 +167,16 @@ jobs:
           # 后者允许原地打开（编辑态），缺一个都不显示。
           d['UIFileSharingEnabled'] = True
           d['LSSupportsOpeningDocumentsInPlace'] = True
+          # ---- 分享链接唤起：shuyin://song?p=…&id=…（见 src/lib/deeplink.ts）----
+          # 别人点我们分享的链接 → 官网落地页跳这个 scheme → 系统拉起 App 直接放。
+          # 不注册的话 iOS 根本不把 URL 送进来（Safari 提示「无法打开网页」）。
+          urls = d.get('CFBundleURLTypes') or []
+          if not any('shuyin' in (x.get('CFBundleURLSchemes') or []) for x in urls):
+              urls.append({
+                  'CFBundleURLName': 'cn.shuyin.player.link',
+                  'CFBundleURLSchemes': ['shuyin'],
+              })
+              d['CFBundleURLTypes'] = urls
           plistlib.dump(d, open(p, 'wb'))
           print('displayName =', d['CFBundleDisplayName'], '| region =', d['CFBundleDevelopmentRegion'])
           print('docTypes =', [x['CFBundleTypeName'] for x in d['CFBundleDocumentTypes']])

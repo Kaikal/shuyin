@@ -147,17 +147,48 @@ export function platformLink(
 /* 分享文本                                                            */
 /* ------------------------------------------------------------------ */
 
-/** 分享出去的那几行字：歌名 / 专辑 / 原平台链接 / 落款 + 官网 */
+/**
+ * 分享出去的链接：**指向我们自己的落地页**，不是原平台。
+ *
+ * 为什么换（2026-12-13 用户要的「装了应用直接放这首歌，没装就开官网」）：
+ * 原平台链接点开是 QQ音乐/网易云的网页，收歌的人得装那个 App 才能听；
+ * 换成我们这页之后，落地页会先试 `shuyin://song?…`，装了疏音就直接放，
+ * 没装就展示下载 —— 同一条链接两种结果，这才是「卡片点进去有用」。
+ *
+ * 参数尽量短（微信会把长链接折行、截断）：
+ *   p=平台  id=平台内 id  t=歌名  a=歌手  c=封面  u=原平台链接（落地页里「在原平台打开」用）
+ */
+export function shareLink(
+  t: { title: string; artist: string },
+  song?: SearchSong | null,
+): string {
+  const base = SITE_URL.replace(/\/+$/, '')
+  const u = new URL(`${base}/s`)
+  if (song?.source) u.searchParams.set('p', song.source)
+  const sid = ((song?.songmid || song?.id) ?? '').trim()
+  if (sid) u.searchParams.set('id', sid)
+  u.searchParams.set('t', t.title)
+  if (t.artist) u.searchParams.set('a', t.artist)
+  if (song?.img) u.searchParams.set('c', song.img)
+  const pl = platformLink(song, t)
+  if (pl) u.searchParams.set('u', pl.url)
+  return u.toString()
+}
+
+/**
+ * 分享出去的那几行字。
+ *
+ * 只放**一条**链接（我们自己的落地页）：微信 / QQ 只把第一条独立成行的地址
+ * 渲染成卡片，两条链接只会让卡片指向第一个、另一条变成纯文本，反而乱。
+ * 想回原平台的人在落地页里点「在原平台打开」——`u` 参数就是给它留的。
+ */
 export function shareLines(t: { title: string; artist: string; album?: string }, song?: SearchSong | null): string {
-  /* 带上 t 做核对：链接和歌名必须是同一首歌（见 platformLink / sameSong） */
-  const link = platformLink(song, t)
   return [
     [t.title, t.artist].filter(Boolean).join(' - '),
     t.album ? `专辑：${t.album}` : '',
     /* 链接单独一行：微信 / QQ 只把「独立成行、首尾干净」的地址识别成可点链接 */
-    link ? `${link.name}：${link.url}` : '',
+    shareLink(t, song),
     '—— 分享自「疏音」',
-    SITE_URL,
   ].filter(Boolean).join('\n')
 }
 

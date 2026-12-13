@@ -55,7 +55,11 @@ unsafe fn push_url(url: *mut objc2::runtime::AnyObject) {
     let Ok(s) = std::ffi::CStr::from_ptr(c).to_str() else {
         return;
     };
-    if !s.starts_with("file:") {
+    /*
+     * 收两种：`file:`（用疏音打开文件）和 `shuyin:`（分享链接唤起，见
+     * `stage_deeplink`）。http(s) 之类仍然忽略——那是别的 App 的事。
+     */
+    if !s.starts_with("file:") && !s.starts_with("shuyin:") {
         return;
     }
     if let Ok(mut q) = PENDING.lock() {

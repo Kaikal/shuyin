@@ -163,6 +163,33 @@ class MainActivity : Activity() {
         var inst: MainActivity? = null
 
         /**
+         * 待处理的深链（`shuyin://song?p=tx&id=…`）。
+         *
+         * 分享链接在浏览器里点开 → 系统按 scheme 把 App 拉起来 → 这里收下地址，
+         * 前端 `take_deeplink` 取走并直接搜索播放那首歌。
+         *
+         * 放 companion 而不是实例字段：`singleTask` 下 `onNewIntent` 可能落在
+         * 一个正在重建的实例上，而 WebView 的 `take_deeplink` 调用在另一个线程，
+         * 静态字段两边都看得到。
+         */
+        @Volatile
+        private var pendingLink: String? = null
+
+        /** 收下 intent 里的深链（onCreate / onNewIntent 两处都调）。 */
+        fun captureLink(intent: Intent?) {
+            val d = intent?.data ?: return
+            if (d.scheme != "shuyin") return
+            pendingLink = d.toString()
+        }
+
+        /** 取走待处理深链（取走即清空）。 */
+        fun takeLink(): String? {
+            val v = pendingLink ?: return null
+            pendingLink = null
+            return v
+        }
+
+        /**
          * 熄屏时「从后台把主窗口拉回来」带的那颗标志。
          *
          * 用户在别的应用里熄屏时，这一层窗口根本不在前台，光挂 `showWhenLocked`
@@ -500,6 +527,8 @@ class MainActivity : Activity() {
         super.onNewIntent(intent)
         /* singleTask：应用已经在后台时，新的「打开方式」走这里而不是 onCreate */
         setIntent(intent)
+        /* 分享链接唤起（scheme = shuyin）：收下地址，前端回来时取走播放 */
+        captureLink(intent)
         /*
          * 熄屏时被服务拉回来的（窗口还活着、只是在后台）：直接铺面板。
          * 不能等 onResume —— 那时窗口已经画了一帧主界面出去了。
@@ -640,6 +669,8 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         Sy.init(this)
         inst = this
+        /* 冷启动：从分享链接点进来的（scheme = shuyin）先收下，WebView 起来后取走 */
+        captureLink(intent)
 
         // 车机：锁横屏 + 常亮。车机屏本来就是横的，跟着传感器转会把界面拧过来
         if (BuildConfig.CAR) {

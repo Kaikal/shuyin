@@ -843,10 +843,45 @@ mod apple {
         }
     }
 
-    /// 中断看门狗的一次尝试：别的 App 静下来了、会话也拿回来了 → `true`。
+    /// 中断看门狗的一次尝试：别的 App **连着两拍**都静着、会话也拿回来了 → `true`。
+    ///
+    /// 为什么要两拍（2026-12-13）：抖音这类 App 冷启动的头两三秒**还没出声**，
+    /// 单次 `isOtherAudioPlaying` 读到的就是 false。照一次判据去抢会话，它一出声
+    /// 又把我们踢掉，来回两三轮，最后连自己那条流都废了（用户听到「反复被打断，
+    /// 然后自己停了」）。隔几十毫秒连读两次没意义——两次之间至少隔 1 秒，对方
+    /// 真在放就一定读得到。
+    ///
+    /// 样本时间戳存在 `OTHER_SILENT` 里：上一次「安静」是什么时候。本次安静且
+    /// 距上次 ≥1.2 秒 → 判静；否则记下时刻，这一拍先不恢复。
     #[cfg(target_os = "ios")]
     pub(super) fn try_end_interruption() -> bool {
+        use std::time::Instant;
+
         if other_audio_playing() {
+            if let Ok(mut g) = OTHER_SILENT.lock() {
+                *g = None;
+            }
+            return false;
+        }
+        let now = Instant::now();
+        let long_enough = {
+            let mut g = match OTHER_SILENT.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            match *g {
+                Some(t) if now.duration_since(t).as_millis() >= 1_200 => {
+                    *g = None;
+                    true
+                }
+                Some(_) => false,
+                None => {
+                    *g = Some(now);
+                    false
+                }
+            }
+        };
+        if !long_enough {
             return false;
         }
         reactivate_hard()
@@ -1215,6 +1250,13 @@ mod apple {
     /// 拔耳机 / 蓝牙断开这类真事件，输出口一定会变；建会话时的回声则不会。
     #[cfg(target_os = "ios")]
     static LAST_OUT: Mutex<Option<String>> = Mutex::new(None);
+
+    /// 上一次「没读到别的音频」的时刻（`try_end_interruption` 的双拍判据）。
+    ///
+    /// `None` = 刚读到有人在放，计数作废；`Some(t)` = 从 t 开始安静，下一次
+    /// 采样距它够久才认「真的静了」。
+    #[cfg(target_os = "ios")]
+    static OTHER_SILENT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
     /// 读当前第一条输出口（`portType#UID`）。读不到返回 None。
     #[cfg(target_os = "ios")]

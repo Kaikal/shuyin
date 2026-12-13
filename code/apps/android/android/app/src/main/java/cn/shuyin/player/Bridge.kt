@@ -881,8 +881,14 @@ class Bridge(private val web: WebView) {
                 type = "image/png"
                 putExtra(Intent.EXTRA_STREAM, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                val text = a.optString("text")
-                if (text.isNotBlank()) putExtra(Intent.EXTRA_TEXT, text)
+                /*
+                 * **不带 EXTRA_TEXT。**
+                 *
+                 * 2026-12-13 用户报「选图片和选文字发出去效果一样，都是卡片」——
+                 * 微信收到「图 + 文本」时按文本那条渲染成链接卡片（文本里有我们
+                 * 的网址），图被丢掉。卡片图上已经有歌名、歌手和官网二维码，
+                 * 不需要再塞一段文字。
+                 */
             }
             val chooser = Intent.createChooser(send, "分享歌曲").apply {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -1091,6 +1097,8 @@ class Bridge(private val web: WebView) {
 
         /* ---- 文件（导入歌单 / 配置包 / 歌词导出） ---- */
         "read_text_abs" -> readAnyText(a.optString("path"))
+        /* 分享链接唤起：`shuyin://song?p=tx&id=…`，取走即清（见 MainActivity.captureLink） */
+        "take_deeplink" -> MainActivity.takeLink()
         /* 字节太大会把 JSON 撑爆（还得转义），按 base64 文本回；前端 atob 回字节 */
         "read_bin_abs" -> android.util.Base64.encodeToString(
             readAnyBytes(a.optString("path")), android.util.Base64.NO_WRAP,

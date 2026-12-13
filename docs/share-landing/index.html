@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>疏音 · 分享的歌曲</title>
+<!-- 微信抓的是这三条：标题 / 描述 / 缩略图。它们是**静态**的（Pages 没有服务端渲染），
+     所以卡片上的歌名来自分享文本的第一行；这里只保证卡片有图、有点击后的落地页。 -->
+<meta property="og:type" content="website" />
+<meta property="og:title" content="疏音 · 分享的歌曲" />
+<meta property="og:description" content="点开直接播放，或在官网下载疏音。" />
+<meta property="og:image" content="https://shuyin.pages.dev/icon-512.png" />
+<meta name="theme-color" content="#0b0b0d" />
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(120% 80% at 50% 0%, #1b1d24 0%, #0b0b0d 60%);
+    color: #fff; font: 16px/1.55 -apple-system, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    padding: 28px 20px calc(28px + env(safe-area-inset-bottom));
+  }
+  .card { width: 100%; max-width: 420px; text-align: center; }
+  .cover {
+    width: 220px; height: 220px; margin: 0 auto 22px; border-radius: 18px; overflow: hidden;
+    background: linear-gradient(160deg, #2b2f3a, #14161b); box-shadow: 0 20px 60px rgba(0,0,0,.55);
+    display: flex; align-items: center; justify-content: center; font-size: 64px; color: rgba(255,255,255,.28);
+  }
+  .cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  h1 { font-size: 22px; margin: 0 0 6px; letter-spacing: .2px; }
+  .artist { color: rgba(255,255,255,.6); font-size: 14px; margin: 0 0 26px; }
+  .btn {
+    display: block; width: 100%; padding: 15px 18px; border-radius: 14px; border: 0;
+    font-size: 16px; font-weight: 600; margin: 0 0 12px; cursor: pointer;
+    background: #fff; color: #111;
+  }
+  .btn.ghost { background: rgba(255,255,255,.1); color: #fff; border: 1px solid rgba(255,255,255,.14); }
+  .hint { margin: 18px 0 0; font-size: 13px; color: rgba(255,255,255,.45); line-height: 1.7; }
+  .hint b { color: rgba(255,255,255,.72); font-weight: 600; }
+  .hidden { display: none !important; }
+  .wx { background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.1);
+        border-radius: 12px; padding: 13px 14px; text-align: left; font-size: 13px;
+        color: rgba(255,255,255,.62); margin-top: 14px; line-height: 1.75; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="cover" id="cover"><span>♪</span></div>
+  <h1 id="title">分享的歌曲</h1>
+  <p class="artist" id="artist">疏音</p>
+
+  <button class="btn" id="open-app">在疏音里打开</button>
+  <button class="btn ghost hidden" id="download">下载疏音</button>
+  <button class="btn ghost hidden" id="platform">在原平台打开</button>
+
+  <div class="wx hidden" id="wxhint">
+    微信里不能直接唤起应用：点右上角 <b>⋯</b> → <b>在浏览器打开</b>，再点「在疏音里打开」。
+  </div>
+
+  <p class="hint" id="hint">装了疏音会自动跳转，没装就下载一个。</p>
+</div>
+
+<script>
+(function () {
+  var q = new URLSearchParams(location.search);
+  var p = q.get('p') || '';
+  var id = q.get('id') || '';
+  var t = (q.get('t') || '').trim();
+  var a = (q.get('a') || '').trim();
+  var c = q.get('c') || '';
+  var u = q.get('u') || '';
+
+  function text(el, v) { if (el) el.textContent = v; }
+
+  if (t) {
+    text(document.getElementById('title'), t);
+    document.title = t + (a ? ' - ' + a : '') + ' · 疏音';
+  }
+  text(document.getElementById('artist'), a || '疏音');
+  if (c) {
+    var box = document.getElementById('cover');
+    box.innerHTML = '';
+    var img = new Image();
+    img.alt = t;
+    img.referrerPolicy = 'no-referrer';
+    img.onload = function () { box.appendChild(img); };
+    box.appendChild(img);
+    img.src = c;
+  }
+
+  /* 深链参数与 App 侧一致（src/lib/deeplink.ts）：p / id / t / a */
+  var deep = 'shuyin://song?p=' + encodeURIComponent(p)
+    + '&id=' + encodeURIComponent(id)
+    + '&t=' + encodeURIComponent(t)
+    + '&a=' + encodeURIComponent(a);
+
+  var appBtn = document.getElementById('open-app');
+  var dlBtn = document.getElementById('download');
+  var plBtn = document.getElementById('platform');
+  var wxBox = document.getElementById('wxhint');
+  var hint = document.getElementById('hint');
+
+  var isWeChat = /MicroMessenger/i.test(navigator.userAgent);
+  var isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+
+  if (u) {
+    plBtn.classList.remove('hidden');
+    plBtn.onclick = function () { location.href = u; };
+  }
+
+  /*
+   * 唤起尝试：两层兜底。
+   *   1) 直接改 location —— 大部分浏览器/App 内会拉起；
+   *   2) 页面没被切走（还在可见状态）就认为「没装」→ 露出下载按钮。
+   * iOS 上必须用 location.href（window.open 会被当弹窗拦），安卓两者都可以。
+   */
+  function tryOpen() {
+    var left = false;
+    function onHide() { left = true; }
+    document.addEventListener('visibilitychange', onHide, { once: true });
+    try { location.href = deep; } catch (e) {}
+    setTimeout(function () {
+      document.removeEventListener('visibilitychange', onHide);
+      if (!left && document.visibilityState === 'visible') {
+        dlBtn.classList.remove('hidden');
+        text(hint, '没打开疏音？可能是还没装，先下载一个。');
+      }
+    }, 1600);
+  }
+
+  appBtn.onclick = tryOpen;
+  dlBtn.onclick = function () { location.href = 'https://shuyin.pages.dev/'; };
+
+  if (isWeChat) {
+    wxBox.classList.remove('hidden');
+    /* 微信里 scheme 会被拦，先说明白，别让用户以为按钮坏了 */
+    text(hint, '在微信里点上面那颗按钮通常没反应，按下面的提示换浏览器。');
+  } else {
+    /* 非微信：进页面就自动试一次，省掉一次点击 */
+    setTimeout(tryOpen, 260);
+  }
+})();
+</script>
+</body>
+</html>

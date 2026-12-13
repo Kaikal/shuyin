@@ -10,7 +10,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { fmtTime, type LocalTrack } from '@shuyin/core'
 import { bridge } from '../lib/bridge'
-import { platformLink, renderShareCard, shareLines } from '../lib/shareCard'
+import { renderShareCard, shareLines } from '../lib/shareCard'
 import { isAndroid, onNative } from '../lib/native/android'
 import { isIOS } from '../lib/shellMode'
 import { useShell } from '../lib/shellMode'
@@ -2814,10 +2814,8 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
           }] : []),
           {
             id: 'text',
-            /* 标签跟着同一份判定走（带 t 核对），别出现「说有链接、点开却没链接」 */
-            label: platformLink(effectiveSong(t.id), { title: t.title, artist: t.artist })
-              ? `分享文字（含${platformLink(effectiveSong(t.id), { title: t.title, artist: t.artist })!.name}链接）`
-              : '分享文字',
+            /* 链接一律是我们自己的落地页（见 shareLink）：标签不再点平台名 */
+            label: '分享文字（链接可直接打开 App）',
             onClick: () => void doShareText(),
           },
           /* 桌面上「分享文字」本来就落到复制，这一行只是把结果说明白 */
