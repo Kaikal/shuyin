@@ -25,14 +25,19 @@
 //! 摆放 —— 于是它露在右侧、底边溢出屏幕，连「取消」都被切到屏幕外，用户点不到、
 //! 收不掉，整个界面被一层收不掉的模态挡住，看起来就是「卡死」。
 //!
-//! 所以这次不猜标志位，改做三件可验证的事：
+//! 所以这次不猜标志位，改做四件可验证的事：
 //!   1. **量**：把 App 窗口、控制器视图、屏幕的 frame 全部记进日志（`share: geom ...`）
-//!   2. **修**：窗口宽高偏离屏幕超过 8% 时，用 KVC 把 `frame` 直接摆回屏幕 bounds
-//!   3. **保底**：1.4 秒后回主线程复核一次面板几何，仍在屏幕外就自己 dismiss ——
+//!   2. **修**：先跑 tao 自己的 screen dance（`setScreen` 摘挂 + 重挂
+//!      rootViewController + makeKeyAndVisible——上游治 "offcenter and sized
+//!      incorrectly" 的官方写法），窗口仍偏离屏幕超 8% 再用 KVC 把 `frame`
+//!      摆回屏幕 bounds
+//!   3. **锚**：popover 形态 + 自造锚点视图（与根视图重合），sourceRect 指向它
+//!   4. **保底**：1.4 秒后回主线程复核一次面板几何，仍在屏幕外就自己 dismiss ——
 //!      宁可这次没分享成，也不能让整屏被挡死（这是本文件里唯一不允许出现的结果）
 //!
-//! 另外，iPhone 上**不再强制 `pageSheet`**：系统默认的分享面板就是对的形态，
-//! 前几版强行指定 style 反倒是在和系统的新面板设计（浮起圆角卡）打架。
+//! 另外，**present 调用被接受就返回 Ok**：present 是异步转场，当场读
+//! `presentedViewController` 读到 nil 不代表失败（2026-12-13 19:03 截图实锤，
+//! 面板已弹出前端却收到 Err，连带一次点击弹出两条提示）。失败判定交给日志。
 
 #[cfg(target_os = "ios")]
 use std::ffi::CString;
@@ -302,6 +307,32 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     }
 
     /*
+     * **tao 的 screen dance：先于一切几何修复执行。**
+     *
+     * tao 源码自己在 `app_state.rs` 承认：窗口在应用初始化完成之前创建时会出现
+     * "offcenter and sized incorrectly"，官方修法就是这三步——把 screen 摘掉
+     * 再挂回去（触发 UIKit 重算 frame）、把 rootViewController 卸下再装回、
+     * makeKeyAndVisible。tao 只在启动时对「排队的窗口」做一次；我们的窗口实际
+     * 环境里浮起面板仍然按一块错位的画布摆放，所以在分享时刻补做一遍。
+     *
+     * 对已经正确的窗口这三步是幂等的（重挂同一个 rootViewController 不会重建
+     * 它的 view，WKWebView 页面状态原样保留）；对错位的窗口，这是唯一有
+     * 官方背书的修复，比我们自己 KVC 改 frame 更接近根。
+     */
+    let mut dance = 0;
+    if !scr.is_null() {
+        let _: () = msg_send![base, setScreen: None::<&AnyObject>];
+        let _: () = msg_send![base, setScreen: &*scr];
+        let old_vc: *mut AnyObject = msg_send![base, rootViewController];
+        if !old_vc.is_null() {
+            let _: () = msg_send![base, setRootViewController: None::<&AnyObject>];
+            let _: () = msg_send![base, setRootViewController: &*old_vc];
+        }
+        let _: () = msg_send![base, makeKeyAndVisible];
+        dance = 1;
+    }
+
+    /*
      * **把画布拉回屏幕。**
      *
      * 15:03 截图里面板「贴右 + 底边溢出」只有一个解释：系统按 presenter 的画布
@@ -423,9 +454,13 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
         completion: None::<&AnyObject>
     ];
     /*
-     * **面板到底挂上去没有。** `presentViewController:` 返回时 UIKit 就会把
-     * `presentedViewController` 填上；为空说明这次被拒了（场景切换中、presenter
-     * 正在转场……）。这时直接返回 Err，前端退到「复制文本」，点击不会落空。
+     * **面板到底挂上去没有**——只记日志，不当失败判据。
+     *
+     * `presentViewController:` 是异步转场，present 刚返回时读
+     * `presentedViewController` 可能还没填上；把它当成失败会让前端弹错误提示、
+     * 又退回复制再弹一条「已复制」，用户一次点击看到两条通知（2026-12-13
+     * 19:03 截图实锤：面板明明已经弹出，前端却收到了 Err）。真正的失败
+     * （面板一直不出现）由 `verify_sheet` 的日志兜底记录，前端不参与判定。
      */
     let shown: *mut AnyObject = msg_send![anchor_vc, presentedViewController];
     let shown_flag = if shown.is_null() { 0 } else { 1 };
@@ -433,13 +468,9 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     crate::append_log(
         app,
         &format!(
-            "share: geom style=7 pop={pop_flag} screen={screen_desc} base={base_desc} vc={vc_desc} anchor={anchor_desc} shown={shown_flag} fixed={fixed} pre={pre_flag} win{win_note}"
+            "share: geom style=7 pop={pop_flag} dance={dance} screen={screen_desc} base={base_desc} vc={vc_desc} anchor={anchor_desc} shown={shown_flag} fixed={fixed} pre={pre_flag} win{win_note}"
         ),
     );
-
-    if shown.is_null() {
-        return Err("分享面板没能弹出来".into());
-    }
 
     /*
      * **1.4 秒后回主线程复核一次几何。**

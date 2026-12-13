@@ -1084,9 +1084,8 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
     const text = shareLines(t, effectiveSong(t.id))
     try {
       if (await bridge.shareText({ text, title: t.title, chooser: '分享歌曲' })) return
-    } catch (e) {
-      /* 面板起不来（ROM 上一个能接收文本的应用都没有）：继续走复制，别让点击落空 */
-      toast(e instanceof Error ? e.message : '打不开分享面板', { bad: true })
+    } catch {
+      /* 面板起不来：直接退回复制。不再额外弹错误提示——一次点击只出一条通知 */
     }
     await copyShareText(text)
   }
@@ -1094,14 +1093,14 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
   /**
    * 卡片图：封面 + 歌名 + 歌手 + 官网二维码。
    *
-   * 生成要大几百毫秒（先取封面字节、再画、再 PNG 编码），期间必须给个提示，
-   * 否则用户点完以为没反应又点一次。桌面没有系统分享面板 → 退回复制文字。
+   * 生成要大几百毫秒（先取封面字节、再画、再 PNG 编码），但**不再弹
+   * 「正在生成卡片…」的过程提示**：弹出来了系统面板就是结果，弹不出来
+   * 也只有退回复制那一条提示——一次点击永远只有一条通知。
+   * 桌面没有系统分享面板 → 退回复制文字。
    */
   const doShareCard = async () => {
     if (!t || sharingCard) return
     setSharingCard(true)
-    /* 只活 1.4 秒：真生成完了系统面板就盖上来，这条提示自己走，不用手动收 */
-    toast('正在生成卡片…', { ms: 1400 })
     try {
       const song = effectiveSong(t.id)
       const dataUrl = await renderShareCard({
