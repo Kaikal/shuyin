@@ -17,6 +17,22 @@
 //! 分享内容两种：纯文本（歌名 + 专辑 + 原平台链接 + 落款 + 官网）和一张卡片图。
 //! 苹果的 share sheet 按目标 App 自己决定怎么处理：微信收图或文本，备忘录建一条，
 //! 信息发短信。
+//!
+//! ## 2026-12-13 「面板贴边 + 整屏卡死」的最终结论
+//!
+//! 前四版（挑 keyWindow / 挑 isKeyWindow / 挑最宽 / 自己开一扇屏幕大小的临时窗口）
+//! 全部无效，而 15:03 那张截图终于把形状说清了：面板**按一块比屏幕更大的画布居中**
+//! 摆放 —— 于是它露在右侧、底边溢出屏幕，连「取消」都被切到屏幕外，用户点不到、
+//! 收不掉，整个界面被一层收不掉的模态挡住，看起来就是「卡死」。
+//!
+//! 所以这次不猜标志位，改做三件可验证的事：
+//!   1. **量**：把 App 窗口、控制器视图、屏幕的 frame 全部记进日志（`share: geom ...`）
+//!   2. **修**：窗口宽高偏离屏幕超过 8% 时，用 KVC 把 `frame` 直接摆回屏幕 bounds
+//!   3. **保底**：1.4 秒后回主线程复核一次面板几何，仍在屏幕外就自己 dismiss ——
+//!      宁可这次没分享成，也不能让整屏被挡死（这是本文件里唯一不允许出现的结果）
+//!
+//! 另外，iPhone 上**不再强制 `pageSheet`**：系统默认的分享面板就是对的形态，
+//! 前几版强行指定 style 反倒是在和系统的新面板设计（浮起圆角卡）打架。
 
 #[cfg(target_os = "ios")]
 use std::ffi::CString;
@@ -209,28 +225,29 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
         return Err("UIApplication 拿不到".into());
     }
 
-    /* 上一轮若因为异常没走到 completion，这里把它收掉：透明置顶窗留着会吃掉
-     * 所有触摸，比面板窄更难查 */
-    let stale = HOST_WIN.swap(0, std::sync::atomic::Ordering::SeqCst);
-    if stale != 0 {
-        let w = stale as *mut AnyObject;
-        let _: () = msg_send![w, setHidden: true];
-    }
+    /* 屏幕的 frame：量画布用。`{{0, 0}, {w, h}}` → 后两个数是宽高。 */
+    let scr: *mut AnyObject = msg_send![class!(UIScreen), mainScreen];
+    let screen_desc = if scr.is_null() {
+        String::new()
+    } else {
+        obj_desc(scr, "bounds")
+    };
+    let sn = nums_of(&screen_desc);
+    let (screen_w, screen_h) = if sn.len() >= 2 {
+        (sn[sn.len() - 2], sn[sn.len() - 1])
+    } else {
+        (0.0, 0.0)
+    };
 
     /*
-     * **挑窗口的判据改成「宽度最接近屏宽」。**
+     * **挑窗口的判据是「宽度最接近屏宽」。**
      *
-     * 前三版都栽在「信任某个标志位」上（`keyWindow`、`isKeyWindow`、`最宽`），
-     * 2026-12-13 15:03 那张截图终于把形状看清了：面板宽约屏宽的 38%、贴右边、
-     * **底边还溢出屏幕下沿**。这不是「sheet 自己长窄了」，而是 presenter 的 view
-     * 根本不在屏幕坐标里（既偏移又变窄），sheet 只能照着那个容器画。
-     *
-     * 所以比「最宽」更可靠的是 **跟屏宽差多少**：辅助窗口（PiP 画布 1280×160、
-     * 输入窗口）可能比屏幕还宽，用「最宽」正好会挑中它们，越改越糟。
+     * `keyWindow` / `isKeyWindow` / `最宽` 三个标志位都试过了：辅助窗口（PiP 画布
+     * 1280×160、输入窗口）会互相插队，用「最宽」正好挑中它们。真正稳定的判据是
+     * **跟屏宽差多少**，keyWindow 同宽时优先。
      */
-    let screen_w = screen_width();
     let mut base: *mut AnyObject = std::ptr::null_mut();
-    let mut base_w = 0.0f64;
+    let mut base_desc = String::new();
     let mut win_note = String::new();
     let mut best = f64::MAX;
     let all: *mut AnyObject = msg_send![ui, windows];
@@ -245,7 +262,7 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
             let wvc: *mut AnyObject = msg_send![w, rootViewController];
             let has_vc = !wvc.is_null();
             let is_key: bool = msg_send![w, isKeyWindow];
-            let width = window_width(w);
+            let width = obj_width(w, "frame");
             win_note.push_str(&format!(
                 " #{i}:w={width:.0}{}{}{}",
                 if is_key { "/key" } else { "" },
@@ -263,12 +280,15 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
             if score < best {
                 best = score;
                 base = w;
-                base_w = width;
+                base_desc = obj_desc(w, "frame");
             }
         }
     }
     if base.is_null() {
         base = msg_send![ui, keyWindow];
+        if !base.is_null() {
+            base_desc = obj_desc(base, "frame");
+        }
     }
     if base.is_null() {
         crate::append_log(app, &format!("share: 没有可用窗口{win_note}"));
@@ -276,63 +296,61 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     }
 
     /*
-     * **自己开一扇「屏幕大小」的临时窗口来承载面板。**
+     * **把画布拉回屏幕。**
      *
-     * 为什么不再赖在 App 的窗口上：三次截图证明 sheet 的宽度跟 presenter 的
-     * view 走，而这台机器上 App 那扇窗口就是一块偏移又变窄的容器——不管按哪个
-     * 标志位挑，只要还挂在它下面，面板就还是那条窄卡。
+     * 15:03 截图里面板「贴右 + 底边溢出」只有一个解释：系统按 presenter 的画布
+     * 居中摆放，而这块画布比屏幕大。窗口宽高一旦偏离屏幕超过 8%，这里直接用 KVC
+     * 把 `frame` 摆成 `UIScreen.bounds`（`NSValue` 装箱 CGRect，KVC 能直接拆箱，
+     * 省掉自己声明 `CGRect` 结构体 + 实现 `Encode` 那套）。
      *
-     * 临时窗口的坐标系就是屏幕：iPhone 上 `pageSheet` 宽度贴满、iPad 上
-     * `formSheet` 居中，跟 App 自己的布局彻底解耦。用完在 activity 的 completion
-     * 里收掉，并把 key window 交还 App——留着一层透明置顶窗口会吃掉所有触摸，
-     * 界面会像「点不动」。
+     * 只在明显偏离时动手：窗口本来就对的话这条分支是空操作，不会让正常的布局抖一下。
      */
-    let host: *mut AnyObject = make_host_window(base);
-    /* 兜底判据：窗口没建成、没真的显示出来，或者量出来的宽度明显不是屏幕
-     * （KVC 读不到 frame 时是 0，读到别的矩形会离谱）→ 一律退回老路。宁可窄，
-     * 也不要贴着一块看不见的坐标去 present（那会「点了没反应」）。 */
-    let host_w = if host.is_null() { 0.0 } else { window_width(host) };
-    let host_ok = if host.is_null() {
-        false
-    } else {
-        let hidden: bool = msg_send![host, isHidden];
-        !hidden && (screen_w <= 0.0 || (host_w >= screen_w * 0.9 && host_w <= screen_w * 1.5))
-    };
-    let use_host = host_ok;
-    if !use_host && !host.is_null() {
-        let _: () = msg_send![host, setHidden: true];
+    let mut fixed = 0;
+    let bf = nums_of(&base_desc);
+    if bf.len() >= 4 && screen_w > 0.0 && screen_h > 0.0 {
+        let (bw, bh) = (bf[2], bf[3]);
+        let off = (bw - screen_w).abs() > screen_w * 0.08 || (bh - screen_h).abs() > screen_h * 0.08;
+        if off {
+            let kf = CString::new("frame").unwrap_or_default();
+            let kb = CString::new("bounds").unwrap_or_default();
+            let key_f: *mut AnyObject =
+                msg_send![class!(NSString), stringWithUTF8String: kf.as_ptr()];
+            let key_b: *mut AnyObject =
+                msg_send![class!(NSString), stringWithUTF8String: kb.as_ptr()];
+            if !key_f.is_null() && !key_b.is_null() && !scr.is_null() {
+                let boxed: *mut AnyObject = msg_send![scr, valueForKey: &*key_b];
+                if !boxed.is_null() {
+                    let _: () = msg_send![base, setValue: &*boxed forKey: &*key_f];
+                    let _: () = msg_send![base, layoutIfNeeded];
+                    fixed = 1;
+                }
+            }
+            base_desc = obj_desc(base, "frame");
+        }
     }
 
     /*
-     * **不沿 `presentedViewController` 往上爬。**
+     * **直接用窗口的 rootViewController，不沿 `presentedViewController` 往上爬。**
      *
-     * 那条链上可能是 `UIInputWindowController`、PiP 的浮层控制器这类
-     * 「借住」在窗口里的控制器，它们的 view 只有一小块；把 sheet present 到
-     * 上面就长成截图里那种贴边窄条。直接用窗口的 rootViewController。
+     * 那条链上可能是 `UIInputWindowController`、PiP 浮层控制器这类「借住」的控制器，
+     * 它们的 view 只有一小块；present 到上面就长成贴边窄条。
      */
     let vc: *mut AnyObject = msg_send![base, rootViewController];
-    let presenter: *mut AnyObject = if use_host {
-        msg_send![host, rootViewController]
-    } else {
-        vc
-    };
-    if presenter.is_null() {
+    if vc.is_null() {
         return Err("拿不到界面控制器".into());
     }
-    /*
-     * 记录 presenter 上是不是已经挂着别的控制器。
-     *
-     * UIKit 的规矩：往一个**已经 present 了东西**的控制器上再 present，会
-     * 自动转发到最顶层那个。那个顶层可能是个小容器（PiP 浮层 / 输入窗口），
-     * sheet 就按它的宽度长成窄条 —— 这正是两次截图的样子。日志里带上这个
-     * 标志，下次就能分清「窗口选错」与「被转发到小容器」。
-     */
+    let vc_view: *mut AnyObject = msg_send![vc, view];
+    let vc_desc = if vc_view.is_null() {
+        String::new()
+    } else {
+        obj_desc(vc_view, "frame")
+    };
+    /* presenter 上是不是已经挂着别的控制器：UIKit 会自动转发到最顶层那个，
+     * 那可能是个小容器。日志带上这个标志，下次能分清「窗口不对」与「被转发」。 */
     let pre: *mut AnyObject = msg_send![vc, presentedViewController];
     let pre_flag = if pre.is_null() { 0 } else { 1 };
 
-
-    let Some(av_cls) =
-        AnyClass::get(&CString::new("UIActivityViewController").unwrap_or_default())
+    let Some(av_cls) = AnyClass::get(&CString::new("UIActivityViewController").unwrap_or_default())
     else {
         return Err("UIActivityViewController 不存在".into());
     };
@@ -347,22 +365,11 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     }
 
     /*
-     * iPhone 上**显式定成 pageSheet**，再把 sheet 的宽度跟随关掉。
+     * **iPhone 上不再指定 presentationStyle。**
      *
-     * 不写 presentationStyle 时系统用「自动」，会参考 presenter 的 view 尺寸和
-     * 当前场景，在某些状态下退成贴边的窄面板（2026-12-13 两次截图）。pageSheet
-     * 是 iPhone 上分享面板本来的形态：底部升起、宽度贴满。
-     *
-     * 光设 style 还不够：iOS 15+ 的 `UISheetPresentationController` 有个
-     * `widthFollowsPreferredContentSizeWhenEdgeAttached`，边贴附时宽度会去跟
-     * `preferredContentSize` —— `UIActivityViewController` 自己那个 preferred size
-     * 并不等于屏宽，于是就成了截图里那条竖着的窄卡。这里显式关掉它，并让 sheet
-     * 在紧凑高度下也贴底边（`prefersEdgeAttachedInCompactHeight`），否则会浮成
-     * 居中小窗。
-     *
-     * iPad（idiom == 1）维持 formSheet（居中卡片）：那边真正的正道是 popover +
-     * sourceRect，但算锚点要传 CGRect 给 `popoverPresentationController`，
-     * formSheet 更省事且不会崩。
+     * 前四版都强设 `pageSheet`，系统面板的形状一点没变 —— 说明这块 iPhone 上的
+     * 分享面板是系统自己的浮起卡片，强设 style 只是在跟它打架。这里只在 iPad
+     * （idiom == 1）上定 formSheet：那边不设 popover 锚点会直接抛异常崩掉。
      */
     let dev: *mut AnyObject = msg_send![class!(UIDevice), currentDevice];
     let idiom: i64 = if dev.is_null() {
@@ -370,11 +377,16 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     } else {
         msg_send![dev, userInterfaceIdiom]
     };
-    let style = if idiom == 1 { 2i64 } else { 1i64 };
-    let _: () = msg_send![av, setModalPresentationStyle: style];
+    let mut style = 0;
+    if idiom == 1 {
+        /* UIModalPresentationFormSheet = 2 */
+        let _: () = msg_send![av, setModalPresentationStyle: 2i64];
+        style = 2;
+    }
 
-    /* `sheetPresentationController` 只在 pageSheet / formSheet 下非空，
-     * 老系统（iOS 14 及以前）没有这个方法，返回 nil —— 两种都安全跳过。 */
+    /* sheet 控制器只在 sheet 形态下非空；老系统没有这个方法，返回 nil 也安全。
+     * 关掉「宽度跟随 preferredContentSize」——`UIActivityViewController` 自己的
+     * 那个尺寸并不等于屏宽，跟着它就是一条竖着的窄卡。 */
     let sheet: *mut AnyObject = msg_send![av, sheetPresentationController];
     let has_sheet = !sheet.is_null();
     if has_sheet {
@@ -386,203 +398,121 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
         let _: () = msg_send![sheet, setPrefersGrabberVisible: false];
     }
 
-    /* 面板收起后收掉临时窗口、把 key window 交还 App。参数里那两个指针按
-     * `usize` 捕获：闭包要 `'static`，裸指针不满足。
-     *
-     * 两个必须照做的写法（2026-12-13 第 137 次 iOS CI 编译失败踩出来的）：
-     *   · 参数**不能写 `bool`**：objc2 只给整数 / 浮点 / 指针实现了 `Encode`，
-     *     `bool` 没有 —— 闭包因此不满足 `IntoBlock`（E0277）。BOOL 位写 `i8`。
-     *   · 传块写 `&blk`，**不是 `&*blk`**：`StackBlock` 不是指针，解引用必然
-     *     E0614。 */
-    if use_host {
-        let host_addr = host as usize;
-        let back_addr = base as usize;
-        let blk = block2::StackBlock::new(
-            move |_t: *mut AnyObject,
-                  _ok: i8,
-                  _it: *mut AnyObject,
-                  _e: *mut AnyObject| unsafe {
-                let w = host_addr as *mut AnyObject;
-                if !w.is_null() {
-                    let _: () = msg_send![w, setHidden: true];
-                }
-                let b = back_addr as *mut AnyObject;
-                if !b.is_null() {
-                    let _: () = msg_send![b, makeKeyWindow];
-                }
-            },
-        );
-        let _: () = msg_send![av, setCompletionWithItemsHandler: &blk];
-        /* 下一次分享先收掉这一扇（用户连点两次时不会叠两层窗口） */
-        HOST_WIN.store(host as usize, std::sync::atomic::Ordering::SeqCst);
-    }
-
     let _: () = msg_send![
-        presenter,
+        vc,
         presentViewController: &*av,
         animated: true,
         completion: None::<&AnyObject>
     ];
     /*
-     * **面板到底挂上去没有——没挂上就退回老路。**
-     *
-     * `presentViewController:` 返回时 UIKit 就会把 `presentedViewController` 填上；
-     * 为空说明这次被拒了（presenter 的 view 还没进 window 层级、场景切换中……）。
-     * 2026-12-13 16:18 用户报「iPhone 分享面板根本出不来了」就是这种：临时窗口
-     * 那条路走不通，而旧代码在这里只是把窗口收掉、当作成功返回，前端于是报
-     * 「已分享」而屏幕上一动不动。
-     *
-     * 所以这里不再认命：挂不上就收掉临时窗口、把 key window 还回去，改用 App
-     * 自己的窗口再 present 一次——那至少是「窄一点但能弹出来」的老行为。宁可
-     * 退到已知可用态，也不让一次点击落空。
+     * **面板到底挂上去没有。** `presentViewController:` 返回时 UIKit 就会把
+     * `presentedViewController` 填上；为空说明这次被拒了（presenter 的 view 还没进
+     * 窗口层级、场景切换中……）。2026-12-13 16:18 用户报「面板根本出不来了」就是
+     * 这种：旧代码只收掉临时窗口就当作成功返回，前端于是报「已分享」而屏幕没动静。
+     * 现在直接返回 Err，前端会退到「复制文本」，点击不会落空。
      */
-    let shown: *mut AnyObject = msg_send![presenter, presentedViewController];
-    let mut fb = 0;
-    if shown.is_null() {
-        if use_host {
-            let _: () = msg_send![host, setHidden: true];
-            let _: () = msg_send![base, makeKeyWindow];
-            HOST_WIN.store(0, std::sync::atomic::Ordering::SeqCst);
-            let _: () = msg_send![
-                vc,
-                presentViewController: &*av,
-                animated: true,
-                completion: None::<&AnyObject>
-            ];
-            fb = 1;
-        }
-    }
-    /* 一行日志：`presw` 是 presenter 的实际宽度——sheet 的宽度跟它走，
-     * presw≈screen 就说明这次一定铺满；`fb=1` 表示临时窗口这条路被放弃、
-     * 退回了 App 窗口（面板会窄，但至少弹得出来）。 */
-    let pres_w = {
-        let pv: *mut AnyObject = msg_send![presenter, view];
-        if pv.is_null() {
-            0.0
-        } else {
-            obj_width(pv, "frame")
-        }
-    };
+    let shown: *mut AnyObject = msg_send![vc, presentedViewController];
+    let shown_flag = if shown.is_null() { 0 } else { 1 };
+
     crate::append_log(
         app,
         &format!(
-            "share: sheet idiom={idiom} style={style} host={} hostw={host_w:.0} presw={pres_w:.0} basew={base_w:.0} screen={screen_w:.0} sheet={} shown={} fb={fb} pre={pre_flag} win{win_note}",
-            if use_host { 1 } else { 0 },
-            if has_sheet { 1 } else { 0 },
-            if shown.is_null() { 0 } else { 1 }
+            "share: geom idiom={idiom} style={style} screen={screen_desc} base={base_desc} vc={vc_desc} sheet={} shown={shown_flag} fixed={fixed} pre={pre_flag} win{win_note}",
+            if has_sheet { 1 } else { 0 }
         ),
     );
+
+    if shown.is_null() {
+        return Err("分享面板没能弹出来".into());
+    }
+
+    /*
+     * **1.4 秒后回主线程复核一次几何。**
+     *
+     * 面板的布局在下一次 runloop 才定下来，present 当刻读到的 frame 还没意义。
+     * 复核只做两件事：把真实 frame 记进日志；一旦仍在屏幕外（贴边 / 溢出 /
+     * 明显不够宽）就自己 dismiss —— 用户宁可这次没分享成，也不能整屏被一层
+     * 收不掉的模态挡住。这条是兜底，不是主路径。
+     */
+    {
+        let app2 = app.clone();
+        let av_addr = av as usize;
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1400));
+            let app3 = app2.clone();
+            let _ = app2.run_on_main_thread(move || unsafe {
+                verify_sheet(&app3, av_addr as *mut AnyObject);
+            });
+        });
+    }
+
     Ok(())
 }
 
-/// 给分享面板临时造一扇「屏幕大小」的窗口，返回它（失败返回空指针）。
-///
-/// 只借坐标空间：根控制器是个空白的 `UIViewController`，背景透明，层级压过
-/// App 主窗口（`UIWindowLevelAlert` = 2000）。这样 `pageSheet` 的容器就是屏幕，
-/// 不会被 App 自己那块偏移变窄的容器传染。
+/// 复核分享面板的几何；越界就收掉，避免整屏被挡死。
 #[cfg(target_os = "ios")]
-unsafe fn make_host_window(base: *mut AnyObject) -> *mut AnyObject {
-    use objc2::runtime::AnyClass;
+unsafe fn verify_sheet(app: &tauri::AppHandle, av: *mut AnyObject) {
     use objc2::{class, msg_send};
 
-    let Some(win_cls) = AnyClass::get(&CString::new("UIWindow").unwrap_or_default()) else {
-        return std::ptr::null_mut();
-    };
-    let Some(vc_cls) = AnyClass::get(&CString::new("UIViewController").unwrap_or_default()) else {
-        return std::ptr::null_mut();
-    };
-    /* iOS 13+ 必须挂到某个 windowScene 上，否则 makeKeyAndVisible 不会真的显示。
-     * scene 从现有窗口借——App 一定有至少一扇窗（上面刚挑过）。 */
-    let scene: *mut AnyObject = if base.is_null() {
-        std::ptr::null_mut()
+    if av.is_null() {
+        return;
+    }
+    /* 已经被收掉（用户点了取消 / 选完目标 App）—— 正常路径，不用管 */
+    let pv: *mut AnyObject = msg_send![av, presentingViewController];
+    if pv.is_null() {
+        return;
+    }
+    let v: *mut AnyObject = msg_send![av, view];
+    if v.is_null() {
+        return;
+    }
+    let vd = obj_desc(v, "frame");
+    let wn: *mut AnyObject = msg_send![v, window];
+    let wd = if wn.is_null() {
+        String::new()
     } else {
-        msg_send![base, windowScene]
+        obj_desc(wn, "frame")
     };
-    if scene.is_null() {
-        return std::ptr::null_mut();
-    }
-    let w: *mut AnyObject = msg_send![win_cls, alloc];
-    let w: *mut AnyObject = msg_send![w, initWithWindowScene: &*scene];
-    if w.is_null() {
-        return w;
-    }
-    let rvc: *mut AnyObject = msg_send![vc_cls, alloc];
-    let rvc: *mut AnyObject = msg_send![rvc, init];
-    if rvc.is_null() {
-        let _: () = msg_send![w, setHidden: true];
-        return std::ptr::null_mut();
-    }
-    /* 透明底：这扇窗只借坐标，别把底下的播放页盖成黑的 */
-    let view: *mut AnyObject = msg_send![rvc, view];
-    if !view.is_null() {
-        let clear: *mut AnyObject = msg_send![class!(UIColor), clearColor];
-        if !clear.is_null() {
-            let _: () = msg_send![view, setBackgroundColor: &*clear];
-        }
-    }
-    let _: () = msg_send![w, setRootViewController: &*rvc];
-    let _: () = msg_send![w, setWindowLevel: 2000.0f64];
-    let _: () = msg_send![w, makeKeyAndVisible];
-    w
-}
-
-/// 上一次分享用的临时窗口（地址）。分享完由 completion 收掉；这里只用来在
-/// 下一次分享开头清场，避免连点两次叠出两层透明置顶窗。
-#[cfg(target_os = "ios")]
-static HOST_WIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// 读一扇窗口的宽度。
-#[cfg(target_os = "ios")]
-unsafe fn window_width(win: *mut AnyObject) -> f64 {
-    obj_width(win, "frame")
-}
-
-/// 读屏宽（只用于日志对比：窗口宽 != 屏宽 时就是「选错窗口」）。
-#[cfg(target_os = "ios")]
-unsafe fn screen_width() -> f64 {
-    use objc2::{class, msg_send};
     let scr: *mut AnyObject = msg_send![class!(UIScreen), mainScreen];
-    if scr.is_null() {
-        return 0.0;
+    let sd = if scr.is_null() {
+        String::new()
+    } else {
+        obj_desc(scr, "bounds")
+    };
+    let f = nums_of(&vd);
+    let s = nums_of(&sd);
+    crate::append_log(
+        app,
+        &format!("share: check vc={vd} win={wd} screen={sd}"),
+    );
+    if f.len() < 4 || s.len() < 4 {
+        return;
     }
-    obj_width(scr, "bounds")
+    let (x, y, w, h) = (f[0], f[1], f[2], f[3]);
+    let (sw, sh) = (s[2], s[3]);
+    /* 读不到实际尺寸（远程视图控制器的 view 有时是零尺寸）时只记日志、绝不动手：
+     * 误判一次就会让面板 1.4 秒后自己消失，那比窄更难解释。 */
+    if w <= 1.0 || h <= 1.0 {
+        return;
+    }
+    let bad = w < sw * 0.6 || x > sw * 0.2 || y + h > sh + 2.0;
+    if bad {
+        crate::append_log(
+            app,
+            "share: 面板几何不对（贴边/溢出），自动收起以免整屏卡死",
+        );
+        let _: () = msg_send![
+            av,
+            dismissViewControllerAnimated: false,
+            completion: None::<&AnyObject>
+        ];
+    }
 }
 
-/// 从任意对象上用 KVC 抠一个矩形属性的宽度。
-///
-/// `CGRect` 是结构体，项目没引 `objc2-foundation`，结构体返回值没法直接
-/// `msg_send` 回来。`valueForKey:@"frame"` 会把它装箱成 `NSValue`，`description`
-/// 就是 `{{0, 0}, {393, 852}}` 这种字符串 —— 从里面抠出最后一个尺寸对的宽。
+/// 读一扇窗口 / 屏幕 / 视图的宽度（只用于挑窗口与日志对比）。
 #[cfg(target_os = "ios")]
 unsafe fn obj_width(obj: *mut AnyObject, key: &str) -> f64 {
-    use objc2::{class, msg_send};
-    let key = match CString::new(key) {
-        Ok(k) => k,
-        Err(_) => return 0.0,
-    };
-    let key_obj: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: key.as_ptr()];
-    if key_obj.is_null() {
-        return 0.0;
-    }
-    let val: *mut AnyObject = msg_send![obj, valueForKey: &*key_obj];
-    if val.is_null() {
-        return 0.0;
-    }
-    let desc: *mut AnyObject = msg_send![val, description];
-    if desc.is_null() {
-        return 0.0;
-    }
-    let cs: *const std::os::raw::c_char = msg_send![desc, UTF8String];
-    if cs.is_null() {
-        return 0.0;
-    }
-    let s = std::ffi::CStr::from_ptr(cs).to_string_lossy().to_string();
-    let nums: Vec<f64> = s
-        .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
-        .filter(|t| !t.is_empty() && *t != "-")
-        .filter_map(|t| t.parse::<f64>().ok())
-        .collect();
-    /* {{x, y}, {w, h}} → 倒数第二个数是宽 */
+    let nums = nums_of(&obj_desc(obj, key));
     if nums.len() >= 2 {
         nums[nums.len() - 2]
     } else {
@@ -590,3 +520,45 @@ unsafe fn obj_width(obj: *mut AnyObject, key: &str) -> f64 {
     }
 }
 
+/// 用 KVC 抠一个矩形属性的原始描述，例如 `{{0, 0}, {402, 874}}`。
+///
+/// `CGRect` 是结构体，项目没引 `objc2-foundation`，结构体返回值没法直接 `msg_send`
+/// 回来。`valueForKey:@"frame"` 会把它装箱成 `NSValue`，`description` 就是那个字符串。
+#[cfg(target_os = "ios")]
+unsafe fn obj_desc(obj: *mut AnyObject, key: &str) -> String {
+    use objc2::{class, msg_send};
+
+    if obj.is_null() {
+        return String::new();
+    }
+    let key = match CString::new(key) {
+        Ok(k) => k,
+        Err(_) => return String::new(),
+    };
+    let key_obj: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: key.as_ptr()];
+    if key_obj.is_null() {
+        return String::new();
+    }
+    let val: *mut AnyObject = msg_send![obj, valueForKey: &*key_obj];
+    if val.is_null() {
+        return String::new();
+    }
+    let desc: *mut AnyObject = msg_send![val, description];
+    if desc.is_null() {
+        return String::new();
+    }
+    let cs: *const std::os::raw::c_char = msg_send![desc, UTF8String];
+    if cs.is_null() {
+        return String::new();
+    }
+    std::ffi::CStr::from_ptr(cs).to_string_lossy().to_string()
+}
+
+/// 从 `{{x, y}, {w, h}}` 这类描述里抠出所有数（顺序：x, y, w, h）。
+#[cfg(target_os = "ios")]
+fn nums_of(s: &str) -> Vec<f64> {
+    s.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+        .filter(|t| !t.is_empty() && *t != "-")
+        .filter_map(|t| t.parse::<f64>().ok())
+        .collect()
+}
