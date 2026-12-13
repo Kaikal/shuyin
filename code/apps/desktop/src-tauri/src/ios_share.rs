@@ -380,16 +380,21 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     }
 
     /* 面板收起后收掉临时窗口、把 key window 交还 App。参数里那两个指针按
-     * `usize` 捕获：闭包要 `'static`，裸指针不满足。 */
+     * `usize` 捕获：闭包要 `'static`，裸指针不满足。
+     *
+     * 两个必须照做的写法（2026-12-13 第 137 次 iOS CI 编译失败踩出来的）：
+     *   · 参数**不能写 `bool`**：objc2 只给整数 / 浮点 / 指针实现了 `Encode`，
+     *     `bool` 没有 —— 闭包因此不满足 `IntoBlock`（E0277）。BOOL 位写 `i8`。
+     *   · 传块写 `&blk`，**不是 `&*blk`**：`StackBlock` 不是指针，解引用必然
+     *     E0614。 */
     if use_host {
-        use std::ptr::NonNull;
         let host_addr = host as usize;
         let back_addr = base as usize;
         let blk = block2::StackBlock::new(
-            move |_t: Option<NonNull<AnyObject>>,
-                  _ok: bool,
-                  _it: Option<NonNull<AnyObject>>,
-                  _e: Option<NonNull<AnyObject>>| unsafe {
+            move |_t: *mut AnyObject,
+                  _ok: i8,
+                  _it: *mut AnyObject,
+                  _e: *mut AnyObject| unsafe {
                 let w = host_addr as *mut AnyObject;
                 if !w.is_null() {
                     let _: () = msg_send![w, setHidden: true];
@@ -400,7 +405,7 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
                 }
             },
         );
-        let _: () = msg_send![av, setCompletionWithItemsHandler: &*blk];
+        let _: () = msg_send![av, setCompletionWithItemsHandler: &blk];
         /* 下一次分享先收掉这一扇（用户连点两次时不会叠两层窗口） */
         HOST_WIN.store(host as usize, std::sync::atomic::Ordering::SeqCst);
     }
