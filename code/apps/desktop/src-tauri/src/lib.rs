@@ -13,7 +13,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.4.batch16";
+pub const BUILD_TAG: &str = "1.0.4.batch17";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -4199,13 +4199,6 @@ pub fn run() {
                 append_log(&handle_for_panic, &msg);
             }));
             append_log(app.handle(), "app.start");
-
-            /* iOS：启动 0.6 秒后跑一次 tao 官方 screen dance，把窗口的全局挂载
-             * 摆正——tao 只对启动前创建的窗口跑这段修复，我们的窗口启动后才
-             * 创建，从未享受过它（分享面板贴右的根）。分享时刻永远不碰窗口。
-             * 详见 ios_share.rs 的 startup_mount_fix。 */
-            #[cfg(target_os = "ios")]
-            crate::ios_share::startup_mount_fix(app.handle());
 
             /*
              * iOS 冷启动「用疏音打开」：URL 是 `ios_openurl` 的观察者收着的

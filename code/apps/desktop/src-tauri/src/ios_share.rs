@@ -27,14 +27,16 @@
 //!
 //! 所以这次不猜标志位，改做四件可验证的事：
 //!   1. **量**：把 App 窗口、控制器视图、屏幕的 frame 全部记进日志（`share: geom ...`）
-//!   2. **修**：挂载修正在**启动时刻**做一次（`startup_mount_fix`，tao 官方
-//!      screen dance 的完整复刻——tao 只对启动前创建的窗口跑这段，我们的窗口
-//!      启动后创建，从未享受过它；batch13/14 实测同一套 dance 在运行期做
-//!      分享后进后台 1~5 秒必崩，batch12 不做就 278 秒无恙）。分享时刻
-//!      **永远不动窗口**；面板大小另由 `preferredContentSize` 定死为整屏
-//!   3. **锚**：popover 形态 + 自造锚点视图（与根视图重合），sourceRect 指向它
+//!   2. **专窗**：面板呈现在我们自建的 `UIWindow` 里（显式绑主窗口的 scene、
+//!      frame=屏幕 bounds、根视图透明）。主窗口挂载歪（tao 的 dance 只对
+//!      启动前创建的窗口执行，我们的窗口启动后才建，从未享受过）就修不了——
+//!      运行期 `setScreen` 分享后进后台必崩（batch13/14），启动时刻做整个
+//!      App 黑屏（batch16）——都不碰主窗口，给面板开新窗
+//!   3. **锚**：popover 形态 + 自造锚点视图（与专窗根视图重合），sourceRect 指向它；
+//!      面板大小另由 `preferredContentSize` 定死为整屏
 //!   4. **量**：1.4 秒后回主线程复核一次面板几何，**只记日志**——batch15 实测
-//!      越界自动 dismiss 会把还能用的面板自己关掉（「过几秒自己消失」），已撤
+//!      越界自动 dismiss 会把还能用的面板自己关掉（「过几秒自己消失」），已撤；
+//!      present 被系统静默拒绝时，这条负责把专窗收掉、还原主窗
 //!
 //! 另外，**present 调用被接受就返回 Ok**：present 是异步转场，当场读
 //! `presentedViewController` 读到 nil 不代表失败（2026-12-13 19:03 截图实锤，
@@ -332,17 +334,13 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     }
 
     /*
-     * **分享时刻永远不动窗口。**
+     * **主窗口永远不碰。**
      *
      * batch13/14 在这里跑过 tao screen dance 的第一步（`setScreen` 摘掉再挂回），
      * 真机实测：只要碰过这一下，App 分享后进后台 1~5 秒内必死重启（日志 `app.start`
-     * 紧跟 `entered background`），用户看到的就是黑屏——batch14 删掉了拆 rootVC
-     * 的两步、只留 `setScreen`，照样崩；batch12（没有这一步）分享后进后台 278 秒
-     * 进程都活着。铁证：**`setScreen` 摘挂本身就是崩溃源**，它在 iOS 13+ 的场景
-     * 世界里破坏窗口与 windowScene 的关联，后台截图期一碰就崩。
-     * tao 官方只在 `didFinishLaunching` 做 dance，从不在运行期做——我们也一样：
-     * 运行期窗口一律不碰。挂载修正挪到启动时刻做一次（`startup_mount_fix`），
-     * 分享时窗口已经是对的，面板自然居中。
+     * 紧跟 `entered background`），用户看到的就是黑屏；batch16 把同一套 dance 挪到
+     * 启动时刻做，整个 App 直接黑屏打不开。结论：已挂场景的活窗口碰不得，面板
+     * 呈现改走我们自建的专窗（见 `ensure_share_window`），主窗口本身零接触。
      */
 
     /*
@@ -380,21 +378,43 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     }
 
     /*
-     * **直接用窗口的 rootViewController，不沿 `presentedViewController` 往上爬。**
+     * **分享专窗（面板的新家）。**
      *
-     * 那条链上可能是 `UIInputWindowController`、PiP 浮层控制器这类「借住」的控制器，
-     * 它们的 view 只有一小块；present 到上面就长成贴边窄条。
+     * 专窗场景绑定正确、frame 就是屏幕 bounds——面板在里面摆位不再依赖主窗口
+     * 的挂载。造不出专窗（主窗口没绑 scene 的旧生命周期）就退回主窗口呈现。
+     * 主窗口本身永远不被碰：不 setScreen、不重挂 rootVC、不 makeKey。
      */
-    let vc: *mut AnyObject = msg_send![base, rootViewController];
-    if vc.is_null() {
-        return Err("拿不到界面控制器".into());
-    }
-    let vc_view: *mut AnyObject = msg_send![vc, view];
+    let pw = ensure_share_window(base, scr);
+    let pw_flag = if pw.is_null() { 0 } else { 1 };
+
+    let (vc, vc_view) = if pw.is_null() {
+        /*
+         * **直接用窗口的 rootViewController，不沿 `presentedViewController` 往上爬。**
+         *
+         * 那条链上可能是 `UIInputWindowController`、PiP 浮层控制器这类「借住」的
+         * 控制器，它们的 view 只有一小块；present 到上面就长成贴边窄条。
+         */
+        let vc0: *mut AnyObject = msg_send![base, rootViewController];
+        if vc0.is_null() {
+            return Err("拿不到界面控制器".into());
+        }
+        let v0: *mut AnyObject = msg_send![vc0, view];
+        (vc0, v0)
+    } else {
+        let vc0: *mut AnyObject = msg_send![pw, rootViewController];
+        let v0: *mut AnyObject = msg_send![vc0, view];
+        (vc0, v0)
+    };
     let vc_desc = if vc_view.is_null() {
         String::new()
     } else {
         obj_desc(vc_view, "frame")
     };
+    /* 专窗亮相：必须先可见、成 key，present 才会被接受 */
+    if !pw.is_null() {
+        let _: () = msg_send![pw, setHidden: false];
+        let _: () = msg_send![pw, makeKeyAndVisible];
+    }
     /* presenter 上是不是已经挂着别的控制器：UIKit 会自动转发到最顶层那个，
      * 那可能是个小容器。日志带上这个标志，下次能分清「窗口不对」与「被转发」。 */
     let pre: *mut AnyObject = msg_send![vc, presentedViewController];
@@ -478,12 +498,43 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
         pop_flag = 1;
     }
 
-    let _: () = msg_send![
-        anchor_vc,
-        presentViewController: &*av,
-        animated: true,
-        completion: None::<&AnyObject>
-    ];
+    /* 专窗路径：记下主窗口地址，present 被拒时 verify 里还原用 */
+    if !pw.is_null() {
+        SHARE_BASE.store(base as usize, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    if pw.is_null() {
+        let _: () = msg_send![
+            anchor_vc,
+            presentViewController: &*av,
+            animated: true,
+            completion: None::<&AnyObject>
+        ];
+    } else {
+        /* completion（block2 栈块，UIKit 会 copy）：面板一收起就藏专窗、
+         * 还原主窗口为 key——专窗绝不比面板多活一秒，不挡 App 任何触摸。
+         * 闭包里只搬 usize 地址和 AppHandle 克隆（都要 Send）。 */
+        let pw_addr = pw as usize;
+        let base_addr = base as usize;
+        let app_cb = app.clone();
+        let blk = block2::StackBlock::new(move || {
+            unsafe {
+                let pw2 = pw_addr as *mut AnyObject;
+                let base2 = base_addr as *mut AnyObject;
+                let _: () = msg_send![pw2, setHidden: true];
+                if !base2.is_null() {
+                    let _: () = msg_send![base2, makeKeyAndVisible];
+                }
+            }
+            crate::append_log(&app_cb, "share: 面板收起，专窗已藏、主窗已还原");
+        });
+        let _: () = msg_send![
+            anchor_vc,
+            presentViewController: &*av,
+            animated: true,
+            completion: &blk
+        ];
+    }
     /*
      * **面板到底挂上去没有**——只记日志，不当失败判据。
      *
@@ -499,7 +550,7 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     crate::append_log(
         app,
         &format!(
-            "share: geom style=7 pop={pop_flag} screen={screen_desc} base={base_desc} vc={vc_desc} anchor={anchor_desc} shown={shown_flag} fixed={fixed} pre={pre_flag} win{win_note}"
+            "share: geom style=7 pop={pop_flag} pw={pw_flag} screen={screen_desc} base={base_desc} vc={vc_desc} anchor={anchor_desc} shown={shown_flag} fixed={fixed} pre={pre_flag} win{win_note}"
         ),
     );
 
@@ -631,6 +682,20 @@ unsafe fn verify_sheet(app: &tauri::AppHandle, av: *mut AnyObject) {
         msg_send![v0, window]
     };
     if pv.is_null() && wn0.is_null() {
+        /* 面板没挂上。若是专窗路径且专窗还亮着（present 被系统静默拒绝），
+         * 立刻收专窗、还原主窗口为 key——透明专窗挡着 App 一切触摸，绝不能留。 */
+        let pw = SHARE_WIN.load(std::sync::atomic::Ordering::SeqCst) as *mut AnyObject;
+        if !pw.is_null() {
+            let hidden: bool = msg_send![pw, isHidden];
+            if !hidden {
+                let _: () = msg_send![pw, setHidden: true];
+                let base = SHARE_BASE.load(std::sync::atomic::Ordering::SeqCst) as *mut AnyObject;
+                if !base.is_null() {
+                    let _: () = msg_send![base, makeKeyAndVisible];
+                }
+                crate::append_log(app, "share: check present 被拒，专窗已收、主窗已还原");
+            }
+        }
         crate::append_log(app, "share: check presenting=0 且面板无 window（未挂载或已收起）");
         return;
     }
@@ -666,8 +731,8 @@ unsafe fn verify_sheet(app: &tauri::AppHandle, av: *mut AnyObject) {
     }
     /* **不再自动收起。** batch15 真机实测：面板贴右时 x 必然大于屏宽 20%，
      * 这里的 dismiss 把明明还能用的面板在 1.4 秒后自己关掉了——用户看到的
-     * 就是「面板弹出来过几秒自己消失」。几何数据只落日志，等启动时刻的
-     * boot-dance 把挂载修正后，贴边本身就不该再发生。 */
+     * 就是「面板弹出来过几秒自己消失」。几何数据只落日志；贴边本身由
+     * 分享专窗（scene 绑定正确 + frame=屏幕）从根上治。 */
     let bad = w < sw * 0.6 || x > sw * 0.2 || y + h > sh + 2.0;
     if bad {
         crate::append_log(app, "share: 面板几何不对（贴边/溢出），只记录不处置");
@@ -728,148 +793,83 @@ fn nums_of(s: &str) -> Vec<f64> {
         .collect()
 }
 
-/// 启动时刻的窗口挂载修正 —— tao 官方 screen dance 的完整复刻。
+/// 分享面板专窗 —— 一扇我们自己造、场景绑定正确的 `UIWindow`。
 ///
-/// 为什么必须在启动做、也只在启动做：
-///   · tao 源码（`app_state.rs` 的 `on_app_ready`）只对「在 `UIApplicationMain`
-///     完成之前创建的窗口」跑这套 dance；我们的窗口是启动之后才创建的，
-///     这段官方修复在我们身上**一次都没跑过**——窗口全局挂载歪（分享面板
-///     贴右）的根就在这里。
-///   · batch13/14 实测同一套 dance 在**运行期**做会崩：分享时刻碰 `setScreen`，
-///     App 进后台 1~5 秒内必死重启（黑屏），batch12 不做就 278 秒无恙。而
-///     启动后到第一次切后台之间隔着几十秒到几分钟，dance 引发的不一致早被
-///     系统消化掉了——这正是上游 App 的标准时机。
+/// 为什么需要它：主窗口的全局挂载歪（tao 官方 dance 只对「`UIApplicationMain`
+/// 完成之前创建的窗口」执行，我们的窗口启动后才创建，从未享受过它），系统按
+/// 「来源锚点」摆 popover 时算出的位置就落在屏幕外——面板贴右、底边溢出。
+/// 而修主窗口挂载的两条路都被真机否决：运行期 `setScreen` 分享后进后台 1~5
+/// 秒必崩（batch13/14）；启动时刻做直接把整个 App 搞成黑屏（batch16）。
 ///
-/// 做法：启动 0.6 秒后回主线程，挑主窗口，依次 `setScreen` 摘挂（retain 保护）、
-/// `rootViewController` 摘挂、`makeKeyAndVisible`，宽高仍偏离屏幕超 8% 再用
-/// KVC 摆回。前后各记一条日志（`boot-dance`），pre/post 的 window.screen 一眼
-/// 可见挂载到底歪没歪、修没修成。
+/// 所以不修主窗口，给面板单独开一扇窗：显式 `setWindowScene:` 绑主窗口的
+/// 场景（scene 坐标系天然正确）、frame 定死为屏幕 bounds、根视图透明。
+/// 面板在这扇干净的窗口里弹出，摆位从根上不再依赖主窗口的挂载。
+/// 面板收起后（completion 回调）专窗立刻藏回去、主窗口重新 `makeKeyAndVisible`，
+/// 不挡 App 任何触摸；present 被系统静默拒绝时由 `verify_sheet` 在 1.4 秒内
+/// 把专窗收掉还原主窗，同样不挡。
 #[cfg(target_os = "ios")]
-pub fn startup_mount_fix(app: &tauri::AppHandle) {
-    let a = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(600));
-        /* a2 进闭包、a 留在外面记日志：a 被 move 进去之后不能再借（E0505） */
-        let a2 = a.clone();
-        if let Err(e) = a.run_on_main_thread(move || unsafe { startup_mount_fix_once(&a2) }) {
-            crate::append_log(&a, &format!("boot-dance: 调度失败 {e}"));
-        }
-    });
-}
+static SHARE_WIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// 专窗弹出时记录的主窗口地址；verify 里发现 present 被拒时用它还原主窗。
 #[cfg(target_os = "ios")]
-unsafe fn startup_mount_fix_once(app: &tauri::AppHandle) {
+static SHARE_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 取（或造）分享专窗。造不了（主窗口没绑 scene）返回 null，调用方退回
+/// 主窗口呈现的老路。
+#[cfg(target_os = "ios")]
+unsafe fn ensure_share_window(base: *mut AnyObject, scr: *mut AnyObject) -> *mut AnyObject {
     use objc2::{class, msg_send};
 
-    let ui: *mut AnyObject = msg_send![class!(UIApplication), sharedApplication];
-    if ui.is_null() {
-        return;
-    }
-    let scr: *mut AnyObject = msg_send![class!(UIScreen), mainScreen];
-    let sd = if scr.is_null() {
-        String::new()
-    } else {
-        obj_desc(scr, "bounds")
-    };
-    let sn = nums_of(&sd);
-    let (sw, sh) = if sn.len() >= 2 {
-        (sn[sn.len() - 2], sn[sn.len() - 1])
-    } else {
-        (0.0, 0.0)
-    };
-
-    /* 挑主窗口：可见、有 rootViewController、宽度最接近屏宽（keyWindow 打四折，
-     * 判据和分享时刻挑 base 窗口一致） */
-    let mut base: *mut AnyObject = std::ptr::null_mut();
-    let mut best = f64::MAX;
-    let all: *mut AnyObject = msg_send![ui, windows];
-    if !all.is_null() {
-        let n: usize = msg_send![all, count];
-        for i in 0..n.min(10) {
-            let w: *mut AnyObject = msg_send![all, objectAtIndex: i];
-            if w.is_null() {
-                continue;
-            }
-            let hidden: bool = msg_send![w, isHidden];
-            let wvc: *mut AnyObject = msg_send![w, rootViewController];
-            if hidden || wvc.is_null() {
-                continue;
-            }
-            let width = obj_width(w, "frame");
-            if width <= 0.0 {
-                continue;
-            }
-            let is_key: bool = msg_send![w, isKeyWindow];
-            let mut score = (width - sw).abs();
-            if is_key {
-                score *= 0.25;
-            }
-            if score < best {
-                best = score;
-                base = w;
-            }
-        }
-    }
     if base.is_null() {
-        crate::append_log(app, "boot-dance: 没找到主窗口，放弃");
-        return;
+        return std::ptr::null_mut();
     }
-
-    let pre_frame = obj_desc(base, "frame");
-    let pre_screen_obj: *mut AnyObject = msg_send![base, screen];
-    let pre_screen = if pre_screen_obj.is_null() {
-        "nil".to_string()
-    } else {
-        obj_desc(pre_screen_obj, "bounds")
-    };
-
-    /* —— dance 三步（tao `on_app_ready` 的逐字复刻，retain 保护照抄）—— */
-    let scr2 = if pre_screen_obj.is_null() { scr } else { pre_screen_obj };
-    if !scr2.is_null() {
-        let retained: *mut AnyObject = msg_send![scr2, retain];
-        let _: () = msg_send![base, setScreen: None::<&AnyObject>];
-        let _: () = msg_send![base, setScreen: &*retained];
-        let _: () = msg_send![retained, release];
+    /* 复用旧专窗：scene 还和主窗口一致才算数（scene 重建过就作废重造） */
+    let old = SHARE_WIN.load(std::sync::atomic::Ordering::SeqCst) as *mut AnyObject;
+    if !old.is_null() {
+        let s_old: *mut AnyObject = msg_send![old, windowScene];
+        let s_base: *mut AnyObject = msg_send![base, windowScene];
+        if !s_old.is_null() && !s_base.is_null() && s_old as usize == s_base as usize {
+            return old;
+        }
+        let _: () = msg_send![old, setHidden: true];
+        SHARE_WIN.store(0, std::sync::atomic::Ordering::SeqCst);
     }
-    let controller: *mut AnyObject = msg_send![base, rootViewController];
-    let _: () = msg_send![base, setRootViewController: None::<&AnyObject>];
-    let _: () = msg_send![base, setRootViewController: &*controller];
-    let _: () = msg_send![base, makeKeyAndVisible];
-
-    /* 宽高仍偏离屏幕超 8% 才用 KVC 摆回（和分享时刻同一判据，空操作无害） */
-    let mut fixed = 0;
-    let pf = nums_of(&obj_desc(base, "frame"));
-    if pf.len() >= 4 && sw > 0.0 && sh > 0.0 {
-        let off = (pf[2] - sw).abs() > sw * 0.08 || (pf[3] - sh).abs() > sh * 0.08;
-        if off {
-            let kf = CString::new("frame").unwrap_or_default();
-            let kb = CString::new("bounds").unwrap_or_default();
+    let scene: *mut AnyObject = msg_send![base, windowScene];
+    if scene.is_null() {
+        return std::ptr::null_mut();
+    }
+    let w: *mut AnyObject = msg_send![class!(UIWindow), alloc];
+    let w: *mut AnyObject = msg_send![w, init];
+    if w.is_null() {
+        return std::ptr::null_mut();
+    }
+    let _: () = msg_send![w, setWindowScene: &*scene];
+    /* 根视图透明：面板弹出时主窗口的内容从底下透出来，看起来还是「浮在 App 上」 */
+    let vc: *mut AnyObject = msg_send![class!(UIViewController), alloc];
+    let vc: *mut AnyObject = msg_send![vc, init];
+    if vc.is_null() {
+        return std::ptr::null_mut();
+    }
+    let v: *mut AnyObject = msg_send![vc, view];
+    let clear: *mut AnyObject = msg_send![class!(UIColor), clearColor];
+    if !v.is_null() && !clear.is_null() {
+        let _: () = msg_send![v, setBackgroundColor: &*clear];
+    }
+    let _: () = msg_send![w, setRootViewController: &*vc];
+    /* frame 定死为屏幕 bounds（KVC 装 NSValue，避免自己声明 CGRect/Encode） */
+    if !scr.is_null() {
+        if let (Ok(kf), Ok(kb)) = (CString::new("frame"), CString::new("bounds")) {
             let key_f: *mut AnyObject =
                 msg_send![class!(NSString), stringWithUTF8String: kf.as_ptr()];
             let key_b: *mut AnyObject =
                 msg_send![class!(NSString), stringWithUTF8String: kb.as_ptr()];
-            if !key_f.is_null() && !key_b.is_null() && !scr.is_null() {
-                let boxed: *mut AnyObject = msg_send![scr, valueForKey: &*key_b];
-                if !boxed.is_null() {
-                    let _: () = msg_send![base, setValue: &*boxed forKey: &*key_f];
-                    let _: () = msg_send![base, layoutIfNeeded];
-                    fixed = 1;
-                }
+            let boxed: *mut AnyObject = msg_send![scr, valueForKey: &*key_b];
+            if !key_f.is_null() && !key_b.is_null() && !boxed.is_null() {
+                let _: () = msg_send![w, setValue: &*boxed forKey: &*key_f];
             }
         }
     }
-
-    let post_frame = obj_desc(base, "frame");
-    let post_screen_obj: *mut AnyObject = msg_send![base, screen];
-    let post_screen = if post_screen_obj.is_null() {
-        "nil".to_string()
-    } else {
-        obj_desc(post_screen_obj, "bounds")
-    };
-    crate::append_log(
-        app,
-        &format!(
-            "boot-dance: pre win={pre_frame} wscreen={pre_screen} screen={sd} | post win={post_frame} wscreen={post_screen} fixed={fixed}"
-        ),
-    );
+    let _: () = msg_send![w, setHidden: true];
+    SHARE_WIN.store(w as usize, std::sync::atomic::Ordering::SeqCst);
+    w
 }
