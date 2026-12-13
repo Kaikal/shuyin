@@ -72,7 +72,10 @@ pub fn share_text(
             let _ = tx.send(r);
         })
         .map_err(|e| format!("主线程忙：{e}"))?;
-        match rx.recv_timeout(std::time::Duration::from_secs(3)) {
+        /* 主线程忙起来（解码大图 / 场景切换）时 3 秒根本不够，超时的话前端
+         * 会报「生成失败」，而面板随后才弹出来 —— 用户看到的就是两个矛盾的
+         * 提示。放宽到 10 秒：present 本身是异步的，等的就是主线程腾出手。 */
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
             Ok(r) => r,
             Err(_) => Err("分享面板没有响应".into()),
         }
@@ -171,7 +174,10 @@ pub fn share_image(
             let _ = tx.send(r);
         })
         .map_err(|e| format!("主线程忙：{e}"))?;
-        match rx.recv_timeout(std::time::Duration::from_secs(3)) {
+        /* 主线程忙起来（解码大图 / 场景切换）时 3 秒根本不够，超时的话前端
+         * 会报「生成失败」，而面板随后才弹出来 —— 用户看到的就是两个矛盾的
+         * 提示。放宽到 10 秒：present 本身是异步的，等的就是主线程腾出手。 */
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
             Ok(r) => r,
             Err(_) => Err("分享面板没有响应".into()),
         }
@@ -398,6 +404,33 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
         let _: () = msg_send![sheet, setPrefersGrabberVisible: false];
     }
 
+    /*
+     * **给系统一个明确的「来源锚点」。**
+     *
+     * 这代 iPhone 的分享面板是浮起卡片，系统按「来源控件」摆位置；不传 sourceView
+     * 时它自己挑的来源经常不在屏幕坐标里——两批截图都是「贴右 + 底边溢出」，形状
+     * 正是一张以屏幕外某点为锚、按整屏尺寸摆放的面板。所以只要系统给了 popover
+     * 表达（浮起面板多半走这条路），就把来源显式指到 presenter 的整块 view，
+     * sourceRect 用它的 bounds（KVC 塞 NSValue，免得自己声明 CGRect 实现 Encode）
+     * —— 锚定整块屏幕，面板只能居中，没有别的摆法。
+     */
+    let pop: *mut AnyObject = msg_send![av, popoverPresentationController];
+    let mut pop_flag = 0;
+    if !pop.is_null() && !vc_view.is_null() {
+        let _: () = msg_send![pop, setSourceView: &*vc_view];
+        if let (Ok(kb), Ok(ksr)) = (CString::new("bounds"), CString::new("sourceRect")) {
+            let key_b: *mut AnyObject =
+                msg_send![class!(NSString), stringWithUTF8String: kb.as_ptr()];
+            let key_sr: *mut AnyObject =
+                msg_send![class!(NSString), stringWithUTF8String: ksr.as_ptr()];
+            let boxed: *mut AnyObject = msg_send![vc_view, valueForKey: &*key_b];
+            if !boxed.is_null() && !key_sr.is_null() {
+                let _: () = msg_send![pop, setValue: &*boxed forKey: &*key_sr];
+            }
+        }
+        pop_flag = 1;
+    }
+
     let _: () = msg_send![
         vc,
         presentViewController: &*av,
@@ -417,7 +450,7 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     crate::append_log(
         app,
         &format!(
-            "share: geom idiom={idiom} style={style} screen={screen_desc} base={base_desc} vc={vc_desc} sheet={} shown={shown_flag} fixed={fixed} pre={pre_flag} win{win_note}",
+            "share: geom idiom={idiom} style={style} pop={pop_flag} screen={screen_desc} base={base_desc} vc={vc_desc} sheet={} shown={shown_flag} fixed={fixed} pre={pre_flag} win{win_note}",
             if has_sheet { 1 } else { 0 }
         ),
     );

@@ -1114,8 +1114,10 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
       })
       const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1)
       const text = shareLines(t, song)
-      if (await bridge.shareImage({ b64, text })) return
-      /* 桌面：没有系统分享面板，把文字复制走（图留在内存里没用，不给假承诺） */
+      /* 卡片走到这里已经画成了，失败只会出在原生那一侧（面板没弹出来 / 主线程没接住）。
+       * 不再把错误抛出去吓用户：退回复制文字，这一次点击永远有结果。 */
+      const ok = await bridge.shareImage({ b64, text }).catch(() => false)
+      if (ok) return
       await copyShareText(text)
     } catch (e) {
       toast(e instanceof Error ? e.message : '卡片生成失败', { bad: true })
