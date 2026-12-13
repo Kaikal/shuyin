@@ -503,38 +503,43 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
         SHARE_BASE.store(base as usize, std::sync::atomic::Ordering::SeqCst);
     }
 
-    if pw.is_null() {
-        let _: () = msg_send![
-            anchor_vc,
-            presentViewController: &*av,
-            animated: true,
-            completion: None::<&AnyObject>
-        ];
-    } else {
-        /* completion（block2 栈块，UIKit 会 copy）：面板一收起就藏专窗、
-         * 还原主窗口为 key——专窗绝不比面板多活一秒，不挡 App 任何触摸。
-         * 闭包里只搬 usize 地址和 AppHandle 克隆（都要 Send）。 */
-        let pw_addr = pw as usize;
-        let base_addr = base as usize;
-        let app_cb = app.clone();
-        let blk = block2::StackBlock::new(move || {
-            unsafe {
-                let pw2 = pw_addr as *mut AnyObject;
-                let base2 = base_addr as *mut AnyObject;
-                let _: () = msg_send![pw2, setHidden: true];
-                if !base2.is_null() {
-                    let _: () = msg_send![base2, makeKeyAndVisible];
+    /*
+     * **面板收起的统一出口：completionWithItemsHandler。**
+     *
+     * 这是 UIActivityViewController 被收掉时系统必调的块——选完目标 App、点
+     * 取消、点面板外都算（completed=false 区分）。在这里藏专窗、还原主窗口
+     * 为 key。**绝不能用 present 的 completion 干这件事**：那个块是「呈现
+     * 动画播完」时调的，batch17 在那里藏专窗，等于面板刚弹出半秒就被自己
+     * 掀了——用户看到的「面板自己关掉」（2026-12-13 22:10 日志实锤：present
+     * 后约 1 秒 completion 即到，面板 384×500 卡片明明已经摆好）。
+     * 闭包里只搬 usize 地址和 AppHandle 克隆（都要 Send）。
+     */
+    let pw_addr = pw as usize;
+    let base_addr = base as usize;
+    let app_cb = app.clone();
+    let blk = block2::StackBlock::new(
+        move |_act: *mut AnyObject, _done: i8, _items: *mut AnyObject, _err: *mut AnyObject| {
+            if pw_addr != 0 {
+                unsafe {
+                    let pw2 = pw_addr as *mut AnyObject;
+                    let base2 = base_addr as *mut AnyObject;
+                    let _: () = msg_send![pw2, setHidden: true];
+                    if !base2.is_null() {
+                        let _: () = msg_send![base2, makeKeyAndVisible];
+                    }
                 }
+                crate::append_log(&app_cb, "share: 面板收起，专窗已藏、主窗已还原");
             }
-            crate::append_log(&app_cb, "share: 面板收起，专窗已藏、主窗已还原");
-        });
-        let _: () = msg_send![
-            anchor_vc,
-            presentViewController: &*av,
-            animated: true,
-            completion: &blk
-        ];
-    }
+        },
+    );
+    let _: () = msg_send![av, setCompletionWithItemsHandler: &blk];
+
+    let _: () = msg_send![
+        anchor_vc,
+        presentViewController: &*av,
+        animated: true,
+        completion: None::<&AnyObject>
+    ];
     /*
      * **面板到底挂上去没有**——只记日志，不当失败判据。
      *
