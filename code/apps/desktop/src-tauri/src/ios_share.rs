@@ -307,28 +307,22 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     }
 
     /*
-     * **tao 的 screen dance：先于一切几何修复执行。**
+     * **刷新窗口的屏幕挂载（tao screen dance 的安全子集）。**
      *
-     * tao 源码自己在 `app_state.rs` 承认：窗口在应用初始化完成之前创建时会出现
-     * "offcenter and sized incorrectly"，官方修法就是这三步——把 screen 摘掉
-     * 再挂回去（触发 UIKit 重算 frame）、把 rootViewController 卸下再装回、
-     * makeKeyAndVisible。tao 只在启动时对「排队的窗口」做一次；我们的窗口实际
-     * 环境里浮起面板仍然按一块错位的画布摆放，所以在分享时刻补做一遍。
+     * tao 源码在 `app_state.rs` 承认窗口会 "offcenter and sized incorrectly"，
+     * 官方修法第一步就是把 `screen` 摘掉再挂回——UIKit 由此重算窗口在全局屏幕
+     * 坐标空间里的位置。batch12 的日志证明窗口 frame / 锚点在**自己的屏幕
+     * 坐标系**里全是对的（{{0,0},{402,874}}），错的是全局挂载——只有这一步治它。
      *
-     * 对已经正确的窗口这三步是幂等的（重挂同一个 rootViewController 不会重建
-     * 它的 view，WKWebView 页面状态原样保留）；对错位的窗口，这是唯一有
-     * 官方背书的修复，比我们自己 KVC 改 frame 更接近根。
+     * **不做**官方修法的第二、三步（重挂 rootViewController + makeKeyAndVisible）：
+     * batch13 真机实测，把 rootViewController 拆了再装回会让 App 在分享后进后台
+     * 时 4 秒内死掉重启（用户看到黑屏）——拆装视图层级触碰了 wry 的 WebView 宿主，
+     * 后台截图期崩溃。面板位置由第一步已经修好，这两步只带来风险。
      */
     let mut dance = 0;
     if !scr.is_null() {
         let _: () = msg_send![base, setScreen: None::<&AnyObject>];
         let _: () = msg_send![base, setScreen: &*scr];
-        let old_vc: *mut AnyObject = msg_send![base, rootViewController];
-        if !old_vc.is_null() {
-            let _: () = msg_send![base, setRootViewController: None::<&AnyObject>];
-            let _: () = msg_send![base, setRootViewController: &*old_vc];
-        }
-        let _: () = msg_send![base, makeKeyAndVisible];
         dance = 1;
     }
 
@@ -585,9 +579,12 @@ unsafe fn verify_sheet(app: &tauri::AppHandle, av: *mut AnyObject) {
     if av.is_null() {
         return;
     }
-    /* 已经被收掉（用户点了取消 / 选完目标 App）—— 正常路径，不用管 */
+    /* 已经被收掉（用户点了取消 / 选完目标 App）—— 正常路径，不用管。
+     * 但要留一条日志：batch13 之前这里静默早退，日志里 check 一条都没有，
+     * 我们一直不知道「面板到底挂没挂上」——这个盲区让排查多走了三轮弯路。 */
     let pv: *mut AnyObject = msg_send![av, presentingViewController];
     if pv.is_null() {
+        crate::append_log(app, "share: check presenting=0（面板未挂载或已收起）");
         return;
     }
     let v: *mut AnyObject = msg_send![av, view];
