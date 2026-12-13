@@ -288,10 +288,17 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
      * 界面会像「点不动」。
      */
     let host: *mut AnyObject = make_host_window(base);
+    /* 兜底判据：窗口没建成、没真的显示出来，或者量出来的宽度明显不是屏幕
+     * （KVC 读不到 frame 时是 0，读到别的矩形会离谱）→ 一律退回老路。宁可窄，
+     * 也不要贴着一块看不见的坐标去 present（那会「点了没反应」）。 */
     let host_w = if host.is_null() { 0.0 } else { window_width(host) };
-    /* 兜底判据：窗口没建成，或者建成的宽度明显不是屏幕（KVC 读不到 frame 时是 0）
-     * → 宁可退回老路，也不要贴着一块看不见的坐标去画面板 */
-    let use_host = !host.is_null() && (screen_w <= 0.0 || host_w >= screen_w * 0.9);
+    let host_ok = if host.is_null() {
+        false
+    } else {
+        let hidden: bool = msg_send![host, isHidden];
+        !hidden && (screen_w <= 0.0 || (host_w >= screen_w * 0.9 && host_w <= screen_w * 1.5))
+    };
+    let use_host = host_ok;
     if !use_host && !host.is_null() {
         let _: () = msg_send![host, setHidden: true];
     }
@@ -416,20 +423,38 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
         animated: true,
         completion: None::<&AnyObject>
     ];
-    /* 面板是不是真的挂上去了。UIKit 在 `presentViewController:` 返回时就会把
-     * `presentedViewController` 填上；为空说明这次被系统拒了（场景切换中常见）。
+    /*
+     * **面板到底挂上去没有——没挂上就退回老路。**
      *
-     * 这时必须立刻收掉临时窗口：留一层满屏置顶窗会吃掉所有触摸，用户会看到
-     * 「整个界面点不动」——比面板窄更难查。 */
+     * `presentViewController:` 返回时 UIKit 就会把 `presentedViewController` 填上；
+     * 为空说明这次被拒了（presenter 的 view 还没进 window 层级、场景切换中……）。
+     * 2026-12-13 16:18 用户报「iPhone 分享面板根本出不来了」就是这种：临时窗口
+     * 那条路走不通，而旧代码在这里只是把窗口收掉、当作成功返回，前端于是报
+     * 「已分享」而屏幕上一动不动。
+     *
+     * 所以这里不再认命：挂不上就收掉临时窗口、把 key window 还回去，改用 App
+     * 自己的窗口再 present 一次——那至少是「窄一点但能弹出来」的老行为。宁可
+     * 退到已知可用态，也不让一次点击落空。
+     */
     let shown: *mut AnyObject = msg_send![presenter, presentedViewController];
-    let shown_flag = if shown.is_null() { 0 } else { 1 };
-    if use_host && shown.is_null() {
-        let _: () = msg_send![host, setHidden: true];
-        let _: () = msg_send![base, makeKeyWindow];
-        HOST_WIN.store(0, std::sync::atomic::Ordering::SeqCst);
+    let mut fb = 0;
+    if shown.is_null() {
+        if use_host {
+            let _: () = msg_send![host, setHidden: true];
+            let _: () = msg_send![base, makeKeyWindow];
+            HOST_WIN.store(0, std::sync::atomic::Ordering::SeqCst);
+            let _: () = msg_send![
+                vc,
+                presentViewController: &*av,
+                animated: true,
+                completion: None::<&AnyObject>
+            ];
+            fb = 1;
+        }
     }
     /* 一行日志：`presw` 是 presenter 的实际宽度——sheet 的宽度跟它走，
-     * presw≈screen 就说明这次一定铺满；若还窄，说明连临时窗口都没进屏幕坐标。 */
+     * presw≈screen 就说明这次一定铺满；`fb=1` 表示临时窗口这条路被放弃、
+     * 退回了 App 窗口（面板会窄，但至少弹得出来）。 */
     let pres_w = {
         let pv: *mut AnyObject = msg_send![presenter, view];
         if pv.is_null() {
@@ -441,9 +466,10 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     crate::append_log(
         app,
         &format!(
-            "share: sheet idiom={idiom} style={style} host={} hostw={host_w:.0} presw={pres_w:.0} basew={base_w:.0} screen={screen_w:.0} sheet={} shown={shown_flag} pre={pre_flag} win{win_note}",
+            "share: sheet idiom={idiom} style={style} host={} hostw={host_w:.0} presw={pres_w:.0} basew={base_w:.0} screen={screen_w:.0} sheet={} shown={} fb={fb} pre={pre_flag} win{win_note}",
             if use_host { 1 } else { 0 },
-            if has_sheet { 1 } else { 0 }
+            if has_sheet { 1 } else { 0 },
+            if shown.is_null() { 0 } else { 1 }
         ),
     );
     Ok(())
