@@ -209,23 +209,30 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
         return Err("UIApplication 拿不到".into());
     }
 
+    /* 上一轮若因为异常没走到 completion，这里把它收掉：透明置顶窗留着会吃掉
+     * 所有触摸，比面板窄更难查 */
+    let stale = HOST_WIN.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if stale != 0 {
+        let w = stale as *mut AnyObject;
+        let _: () = msg_send![w, setHidden: true];
+    }
+
     /*
-     * **按「谁最宽」挑窗口。**
+     * **挑窗口的判据改成「宽度最接近屏宽」。**
      *
-     * 前两版都不行（2026-12-13 两次截图都是「贴右边的一条窄卡」）：
-     *   · 第一版 `keyWindow` + `firstObject`：`windows` 的顺序不保证主窗口在最前，
-     *     太多辅助窗口（输入法、PiP 浮层、系统面板）会互相插队。
-     *   · 第二版「遍历找 `isKeyWindow`」：照样窄 —— 说明被选中的那扇**确实是**
-     *     key window，但它本身就只有一百多 pt 宽。sheet 的宽度跟 presenter 的
-     *     view 走，presenter 窄，面板就窄，怎么改 presentationStyle 都没用。
+     * 前三版都栽在「信任某个标志位」上（`keyWindow`、`isKeyWindow`、`最宽`），
+     * 2026-12-13 15:03 那张截图终于把形状看清了：面板宽约屏宽的 38%、贴右边、
+     * **底边还溢出屏幕下沿**。这不是「sheet 自己长窄了」，而是 presenter 的 view
+     * 根本不在屏幕坐标里（既偏移又变窄），sheet 只能照着那个容器画。
      *
-     * 所以判据换成 **rootViewController 存在 + 未隐藏 + 最宽**：分享面板永远该
-     * 铺在最宽的那扇窗口上。同时把每扇窗口的宽度记进日志，下次一眼能看出是
-     * 「压根没选对窗口」还是「窗口对但 sheet 自己的宽度跟随了 preferredContentSize」。
+     * 所以比「最宽」更可靠的是 **跟屏宽差多少**：辅助窗口（PiP 画布 1280×160、
+     * 输入窗口）可能比屏幕还宽，用「最宽」正好会挑中它们，越改越糟。
      */
-    let mut win: *mut AnyObject = std::ptr::null_mut();
-    let mut win_w = -1.0f64;
+    let screen_w = screen_width();
+    let mut base: *mut AnyObject = std::ptr::null_mut();
+    let mut base_w = 0.0f64;
     let mut win_note = String::new();
+    let mut best = f64::MAX;
     let all: *mut AnyObject = msg_send![ui, windows];
     if !all.is_null() {
         let n: usize = msg_send![all, count];
@@ -237,28 +244,56 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
             let hidden: bool = msg_send![w, isHidden];
             let wvc: *mut AnyObject = msg_send![w, rootViewController];
             let has_vc = !wvc.is_null();
+            let is_key: bool = msg_send![w, isKeyWindow];
             let width = window_width(w);
             win_note.push_str(&format!(
-                " #{i}:w={width:.0}{}{}",
+                " #{i}:w={width:.0}{}{}{}",
+                if is_key { "/key" } else { "" },
                 if hidden { "/hidden" } else { "" },
                 if has_vc { "" } else { "/novc" }
             ));
-            if hidden || !has_vc {
+            if hidden || !has_vc || width <= 0.0 {
                 continue;
             }
-            if width > win_w {
-                win_w = width;
-                win = w;
+            /* 离屏宽越近越可信；keyWindow 打四折（同宽时它优先） */
+            let mut score = (width - screen_w).abs();
+            if is_key {
+                score *= 0.25;
+            }
+            if score < best {
+                best = score;
+                base = w;
+                base_w = width;
             }
         }
     }
-    if win.is_null() {
-        /* 全都被判成 hidden / 无控制器时的兜底：还回 keyWindow 那条老路 */
-        win = msg_send![ui, keyWindow];
+    if base.is_null() {
+        base = msg_send![ui, keyWindow];
     }
-    if win.is_null() {
+    if base.is_null() {
         crate::append_log(app, &format!("share: 没有可用窗口{win_note}"));
         return Err("拿不到窗口".into());
+    }
+
+    /*
+     * **自己开一扇「屏幕大小」的临时窗口来承载面板。**
+     *
+     * 为什么不再赖在 App 的窗口上：三次截图证明 sheet 的宽度跟 presenter 的
+     * view 走，而这台机器上 App 那扇窗口就是一块偏移又变窄的容器——不管按哪个
+     * 标志位挑，只要还挂在它下面，面板就还是那条窄卡。
+     *
+     * 临时窗口的坐标系就是屏幕：iPhone 上 `pageSheet` 宽度贴满、iPad 上
+     * `formSheet` 居中，跟 App 自己的布局彻底解耦。用完在 activity 的 completion
+     * 里收掉，并把 key window 交还 App——留着一层透明置顶窗口会吃掉所有触摸，
+     * 界面会像「点不动」。
+     */
+    let host: *mut AnyObject = make_host_window(base);
+    let host_w = if host.is_null() { 0.0 } else { window_width(host) };
+    /* 兜底判据：窗口没建成，或者建成的宽度明显不是屏幕（KVC 读不到 frame 时是 0）
+     * → 宁可退回老路，也不要贴着一块看不见的坐标去画面板 */
+    let use_host = !host.is_null() && (screen_w <= 0.0 || host_w >= screen_w * 0.9);
+    if !use_host && !host.is_null() {
+        let _: () = msg_send![host, setHidden: true];
     }
 
     /*
@@ -268,8 +303,13 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
      * 「借住」在窗口里的控制器，它们的 view 只有一小块；把 sheet present 到
      * 上面就长成截图里那种贴边窄条。直接用窗口的 rootViewController。
      */
-    let vc: *mut AnyObject = msg_send![win, rootViewController];
-    if vc.is_null() {
+    let vc: *mut AnyObject = msg_send![base, rootViewController];
+    let presenter: *mut AnyObject = if use_host {
+        msg_send![host, rootViewController]
+    } else {
+        vc
+    };
+    if presenter.is_null() {
         return Err("拿不到界面控制器".into());
     }
     /*
@@ -339,24 +379,126 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
         let _: () = msg_send![sheet, setPrefersGrabberVisible: false];
     }
 
+    /* 面板收起后收掉临时窗口、把 key window 交还 App。参数里那两个指针按
+     * `usize` 捕获：闭包要 `'static`，裸指针不满足。 */
+    if use_host {
+        use std::ptr::NonNull;
+        let host_addr = host as usize;
+        let back_addr = base as usize;
+        let blk = block2::StackBlock::new(
+            move |_t: Option<NonNull<AnyObject>>,
+                  _ok: bool,
+                  _it: Option<NonNull<AnyObject>>,
+                  _e: Option<NonNull<AnyObject>>| unsafe {
+                let w = host_addr as *mut AnyObject;
+                if !w.is_null() {
+                    let _: () = msg_send![w, setHidden: true];
+                }
+                let b = back_addr as *mut AnyObject;
+                if !b.is_null() {
+                    let _: () = msg_send![b, makeKeyWindow];
+                }
+            },
+        );
+        let _: () = msg_send![av, setCompletionWithItemsHandler: &*blk];
+        /* 下一次分享先收掉这一扇（用户连点两次时不会叠两层窗口） */
+        HOST_WIN.store(host as usize, std::sync::atomic::Ordering::SeqCst);
+    }
+
     let _: () = msg_send![
-        vc,
+        presenter,
         presentViewController: &*av,
         animated: true,
         completion: None::<&AnyObject>
     ];
-    /* 一行日志：下次再出现「面板贴边」能直接看出是选错了窗口、还是 sheet
-     * 自己跟了 preferredContentSize */
+    /* 面板是不是真的挂上去了。UIKit 在 `presentViewController:` 返回时就会把
+     * `presentedViewController` 填上；为空说明这次被系统拒了（场景切换中常见）。
+     *
+     * 这时必须立刻收掉临时窗口：留一层满屏置顶窗会吃掉所有触摸，用户会看到
+     * 「整个界面点不动」——比面板窄更难查。 */
+    let shown: *mut AnyObject = msg_send![presenter, presentedViewController];
+    let shown_flag = if shown.is_null() { 0 } else { 1 };
+    if use_host && shown.is_null() {
+        let _: () = msg_send![host, setHidden: true];
+        let _: () = msg_send![base, makeKeyWindow];
+        HOST_WIN.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+    /* 一行日志：`presw` 是 presenter 的实际宽度——sheet 的宽度跟它走，
+     * presw≈screen 就说明这次一定铺满；若还窄，说明连临时窗口都没进屏幕坐标。 */
+    let pres_w = {
+        let pv: *mut AnyObject = msg_send![presenter, view];
+        if pv.is_null() {
+            0.0
+        } else {
+            obj_width(pv, "frame")
+        }
+    };
     crate::append_log(
         app,
         &format!(
-            "share: sheet idiom={idiom} style={style} pick=w{win_w:.0} screen=w{:.0} sheet={} pre={pre_flag} win{win_note}",
-            screen_width(),
+            "share: sheet idiom={idiom} style={style} host={} hostw={host_w:.0} presw={pres_w:.0} basew={base_w:.0} screen={screen_w:.0} sheet={} shown={shown_flag} pre={pre_flag} win{win_note}",
+            if use_host { 1 } else { 0 },
             if has_sheet { 1 } else { 0 }
         ),
     );
     Ok(())
 }
+
+/// 给分享面板临时造一扇「屏幕大小」的窗口，返回它（失败返回空指针）。
+///
+/// 只借坐标空间：根控制器是个空白的 `UIViewController`，背景透明，层级压过
+/// App 主窗口（`UIWindowLevelAlert` = 2000）。这样 `pageSheet` 的容器就是屏幕，
+/// 不会被 App 自己那块偏移变窄的容器传染。
+#[cfg(target_os = "ios")]
+unsafe fn make_host_window(base: *mut AnyObject) -> *mut AnyObject {
+    use objc2::runtime::AnyClass;
+    use objc2::{class, msg_send};
+
+    let Some(win_cls) = AnyClass::get(&CString::new("UIWindow").unwrap_or_default()) else {
+        return std::ptr::null_mut();
+    };
+    let Some(vc_cls) = AnyClass::get(&CString::new("UIViewController").unwrap_or_default()) else {
+        return std::ptr::null_mut();
+    };
+    /* iOS 13+ 必须挂到某个 windowScene 上，否则 makeKeyAndVisible 不会真的显示。
+     * scene 从现有窗口借——App 一定有至少一扇窗（上面刚挑过）。 */
+    let scene: *mut AnyObject = if base.is_null() {
+        std::ptr::null_mut()
+    } else {
+        msg_send![base, windowScene]
+    };
+    if scene.is_null() {
+        return std::ptr::null_mut();
+    }
+    let w: *mut AnyObject = msg_send![win_cls, alloc];
+    let w: *mut AnyObject = msg_send![w, initWithWindowScene: &*scene];
+    if w.is_null() {
+        return w;
+    }
+    let rvc: *mut AnyObject = msg_send![vc_cls, alloc];
+    let rvc: *mut AnyObject = msg_send![rvc, init];
+    if rvc.is_null() {
+        let _: () = msg_send![w, setHidden: true];
+        return std::ptr::null_mut();
+    }
+    /* 透明底：这扇窗只借坐标，别把底下的播放页盖成黑的 */
+    let view: *mut AnyObject = msg_send![rvc, view];
+    if !view.is_null() {
+        let clear: *mut AnyObject = msg_send![class!(UIColor), clearColor];
+        if !clear.is_null() {
+            let _: () = msg_send![view, setBackgroundColor: &*clear];
+        }
+    }
+    let _: () = msg_send![w, setRootViewController: &*rvc];
+    let _: () = msg_send![w, setWindowLevel: 2000.0f64];
+    let _: () = msg_send![w, makeKeyAndVisible];
+    w
+}
+
+/// 上一次分享用的临时窗口（地址）。分享完由 completion 收掉；这里只用来在
+/// 下一次分享开头清场，避免连点两次叠出两层透明置顶窗。
+#[cfg(target_os = "ios")]
+static HOST_WIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// 读一扇窗口的宽度。
 #[cfg(target_os = "ios")]
