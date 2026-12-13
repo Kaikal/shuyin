@@ -2171,8 +2171,10 @@ impl Player {
                                         "pause: 后台暂停停输出 FAILED: {e}"
                                     )),
                                 }
-                                /* 会话别回收：暂停的 Now Playing 要靠它留在系统里 */
-                                crate::smtc::ensure_session();
+                                /* 会话别回收：暂停的 Now Playing 要靠它留在系统里。
+                                 * 用安静版：此刻若别的 App 刚把我们打断、正在出声，
+                                 * 补激活会把对方的声掐掉（2026-12-13「抖音被掐一次」） */
+                                crate::smtc::ensure_session_if_quiet();
                                 log_line(&format!(
                                     "pause: 后台暂停 -> 停输出（不做静音保活，卡片保持暂停）idx={}",
                                     sh.index.load(Ordering::SeqCst)
@@ -2241,8 +2243,9 @@ impl Player {
                                     .map(|g| g.is_some())
                                     .unwrap_or(false);
                             if paused && sh.pause_hold_until.load(Ordering::SeqCst) == 0 {
-                                /* 后台待久了会话可能已被系统收回，先要回来 */
-                                crate::smtc::ensure_session();
+                                /* 后台待久了会话可能已被系统收回，先要回来——
+                                 * 但别人在出声时别抢（同 2026-12-13「抖音被掐一次」） */
+                                crate::smtc::ensure_session_if_quiet();
                                 sh.pause_hold_until
                                     .store(now_ms() + PAUSE_HOLD_MS, Ordering::SeqCst);
                                 /* 无条件停（幂等），理由同 `Cmd::Pause` 后台分支 */

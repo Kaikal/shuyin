@@ -48,7 +48,8 @@ pub fn mark_pip_closing(ms: u64) {
     #[cfg(target_os = "ios")]
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(ms.min(1_200)));
-        crate::smtc::ensure_session();
+        /* 安静版：收画中画窗触发的会话补激活，别人在出声时别抢（2026-12-13） */
+        crate::smtc::ensure_session_if_quiet();
         let Some(app) = APP.get() else { return };
         let Some(p) = app.try_state::<Player>() else { return };
         /* 收窗后按引擎真值把系统卡重推一遍：别让收尾那一下把卡片留在暂停态 */

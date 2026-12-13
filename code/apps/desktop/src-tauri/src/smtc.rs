@@ -496,6 +496,45 @@ pub fn ensure_session() {
 #[cfg(not(target_os = "ios"))]
 pub fn ensure_session() {}
 
+/* -------------------  App 前后台标志（iOS）  ------------------- */
+
+/// iOS App 是否在后台。由 `observe_app_lifecycle` 的通知维护（与
+/// `Player::set_background` 同源，这里留一份给 smtc 自己的守卫读，
+/// 免得穿过 player 的状态拿不到）。
+#[cfg(target_os = "ios")]
+static APP_BG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 进/出后台时更新标志（iOS；其它平台空实现）。
+#[cfg(target_os = "ios")]
+pub fn note_app_bg(bg: bool) {
+    APP_BG.store(bg, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(not(target_os = "ios"))]
+pub fn note_app_bg(_bg: bool) {}
+
+/// 「别人安静时才要回会话」的 ensure_session（iOS）。
+///
+/// 后台的卡片保活家务（后台暂停收尾、暂停心跳、收画中画窗后重推卡）都会
+/// 把刚被系统收回的会话补激活。但**别人正在出声时**——抖音刚把我们打断、
+/// 正要起播——`setActive` 会把对方的声掐掉：用户看到「抖音被掐一次」，
+/// 对方重新激活我们又收一条 began（日志里每轮两条 began 就是这么来的）。
+/// 看门狗那条路早有同样的守卫（见 `other_audio_playing` 的注释），家务路
+/// 这里补齐：在后台 + 别人在出声 → 这次不激活。暂停的 Now Playing 本来
+/// 就会被系统留在锁屏（见 player.rs `Cmd::Pause` 的注释）；用户回前台点
+/// 播放走的是不带守卫的 [`ensure_session`]——那是用户意图，该抢就抢。
+#[cfg(target_os = "ios")]
+pub fn ensure_session_if_quiet() {
+    if APP_BG.load(std::sync::atomic::Ordering::SeqCst) && apple::other_audio_playing() {
+        crate::player::log("audio: ensure_session 跳过（后台且别人在出声，不抢会话）");
+        return;
+    }
+    ensure_session();
+}
+
+#[cfg(not(target_os = "ios"))]
+pub fn ensure_session_if_quiet() {}
+
 /// 不管三七二十一，重新激活一次音频会话（iOS）。
 ///
 /// `ensure_session` 是幂等的：category 已是 playback 且 `isActive` 为真就直接
@@ -1141,6 +1180,7 @@ mod apple {
             /* 进后台 */
             let h1 = app.clone();
             let bg = block2::StackBlock::new(move |_n: NonNull<AnyObject>| unsafe {
+                note_app_bg(true);
                 if let Some(p) = h1.try_state::<crate::player::Player>() {
                     p.set_background(true);
                     p.hold_paused();
@@ -1158,6 +1198,7 @@ mod apple {
             /* 回前台 */
             let h2 = app.clone();
             let fg = block2::StackBlock::new(move |_n: NonNull<AnyObject>| unsafe {
+                note_app_bg(false);
                 if let Some(p) = h2.try_state::<crate::player::Player>() {
                     p.set_background(false);
                     /*

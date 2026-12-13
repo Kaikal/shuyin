@@ -13,7 +13,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.4.batch14";
+pub const BUILD_TAG: &str = "1.0.4.batch15";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -4784,7 +4784,8 @@ pub fn run() {
                                  * 停着，卡上永远是暂停态。
                                  */
                                 if crate::smtc::card_age() >= 30.0 {
-                                    crate::smtc::ensure_session();
+                                    /* 安静版：别人在出声时别抢会话（2026-12-13） */
+                                    crate::smtc::ensure_session_if_quiet();
                                 }
                                 crate::smtc::refresh_idle(pos, dur);
                             }

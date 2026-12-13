@@ -27,10 +27,11 @@
 //!
 //! 所以这次不猜标志位，改做四件可验证的事：
 //!   1. **量**：把 App 窗口、控制器视图、屏幕的 frame 全部记进日志（`share: geom ...`）
-//!   2. **修**：先跑 tao 自己的 screen dance（`setScreen` 摘挂 + 重挂
-//!      rootViewController + makeKeyAndVisible——上游治 "offcenter and sized
-//!      incorrectly" 的官方写法），窗口仍偏离屏幕超 8% 再用 KVC 把 `frame`
-//!      摆回屏幕 bounds
+//!   2. **修**：运行期**永远不动窗口**——batch13/14 在分享时刻跑 tao 的
+//!      screen dance（setScreen 摘挂），分享后进后台 1~5 秒内必崩（黑屏），
+//!      batch12 不跑就没事，铁证如山。面板大小改由 `preferredContentSize`
+//!      定死为整屏（这才是「缩在一边」的真正原因），窗口仍偏离屏幕超 8%
+//!      再用 KVC 把 `frame` 摆回屏幕 bounds
 //!   3. **锚**：popover 形态 + 自造锚点视图（与根视图重合），sourceRect 指向它
 //!   4. **保底**：1.4 秒后回主线程复核一次面板几何，仍在屏幕外就自己 dismiss ——
 //!      宁可这次没分享成，也不能让整屏被挡死（这是本文件里唯一不允许出现的结果）
@@ -44,6 +45,26 @@ use std::ffi::CString;
 
 #[cfg(target_os = "ios")]
 use objc2::runtime::AnyObject;
+
+/// `CGSize` 的裸结构：给 `setPreferredContentSize:` 按值传参用（objc2 要求
+/// 参数实现 `Encode`，照 UIKit 头文件的 `{CGSize=dd}` 写）。
+#[cfg(target_os = "ios")]
+#[repr(C)]
+struct CGSizeRaw {
+    w: f64,
+    h: f64,
+}
+
+#[cfg(target_os = "ios")]
+unsafe impl objc2::Encode for CGSizeRaw {
+    const ENCODING: objc2::Encoding = objc2::Encoding::Struct(
+        "CGSize",
+        &[
+            <f64 as objc2::Encode>::ENCODING,
+            <f64 as objc2::Encode>::ENCODING,
+        ],
+    );
+}
 
 /// 拉起系统分享面板。
 ///
@@ -273,9 +294,10 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
             let wvc: *mut AnyObject = msg_send![w, rootViewController];
             let has_vc = !wvc.is_null();
             let is_key: bool = msg_send![w, isKeyWindow];
+            let frame_desc = obj_desc(w, "frame");
             let width = obj_width(w, "frame");
             win_note.push_str(&format!(
-                " #{i}:w={width:.0}{}{}{}",
+                " #{i}:{frame_desc}{}{}{}",
                 if is_key { "/key" } else { "" },
                 if hidden { "/hidden" } else { "" },
                 if has_vc { "" } else { "/novc" }
@@ -307,24 +329,17 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     }
 
     /*
-     * **刷新窗口的屏幕挂载（tao screen dance 的安全子集）。**
+     * **分享时刻永远不动窗口。**
      *
-     * tao 源码在 `app_state.rs` 承认窗口会 "offcenter and sized incorrectly"，
-     * 官方修法第一步就是把 `screen` 摘掉再挂回——UIKit 由此重算窗口在全局屏幕
-     * 坐标空间里的位置。batch12 的日志证明窗口 frame / 锚点在**自己的屏幕
-     * 坐标系**里全是对的（{{0,0},{402,874}}），错的是全局挂载——只有这一步治它。
-     *
-     * **不做**官方修法的第二、三步（重挂 rootViewController + makeKeyAndVisible）：
-     * batch13 真机实测，把 rootViewController 拆了再装回会让 App 在分享后进后台
-     * 时 4 秒内死掉重启（用户看到黑屏）——拆装视图层级触碰了 wry 的 WebView 宿主，
-     * 后台截图期崩溃。面板位置由第一步已经修好，这两步只带来风险。
+     * batch13/14 在这里跑过 tao screen dance 的第一步（`setScreen` 摘掉再挂回），
+     * 真机实测：只要碰过这一下，App 分享后进后台 1~5 秒内必死重启（日志 `app.start`
+     * 紧跟 `entered background`），用户看到的就是黑屏——batch14 删掉了拆 rootVC
+     * 的两步、只留 `setScreen`，照样崩；batch12（没有这一步）分享后进后台 278 秒
+     * 进程都活着。铁证：**`setScreen` 摘挂本身就是崩溃源**，它在 iOS 13+ 的场景
+     * 世界里破坏窗口与 windowScene 的关联，后台截图期一碰就崩。
+     * tao 官方只在 `didFinishLaunching` 做 dance，从不在运行期做——我们也一样：
+     * 运行期窗口一律不碰，面板位置不依赖窗口挂载，见下面 preferredContentSize。
      */
-    let mut dance = 0;
-    if !scr.is_null() {
-        let _: () = msg_send![base, setScreen: None::<&AnyObject>];
-        let _: () = msg_send![base, setScreen: &*scr];
-        dance = 1;
-    }
 
     /*
      * **把画布拉回屏幕。**
@@ -424,6 +439,24 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
      * （UIModalPresentationPopover = 7）
      */
     let _: () = msg_send![av, setModalPresentationStyle: 7i64];
+
+    /*
+     * **把面板宽度定死为整屏。**
+     *
+     * popover 的宽高由被呈现控制器的 `preferredContentSize` 决定（不设就是系统
+     * 默认 ~320pt 窄卡，锚点再大也只决定落点、不决定大小）——这就是「缩在一边」
+     * 的真正原因，跟窗口挂载无关。摆成屏幕大小：iPhone 上若系统把 popover 适配
+     * 成全宽 sheet（默认行为）这条不生效，若真以 popover 形态浮起，它就是
+     * 一块与 App 界面重合的浮层。位置交给 sourceRect（锚点 = 整个界面），
+     * 大小交给 preferredContentSize，两头都固定，不再有歧义。
+     */
+    if screen_w > 0.0 && screen_h > 0.0 {
+        let _: () = msg_send![
+            av,
+            setPreferredContentSize: CGSizeRaw { w: screen_w, h: screen_h }
+        ];
+    }
+
     let pop: *mut AnyObject = msg_send![av, popoverPresentationController];
     let mut pop_flag = 0;
     if !pop.is_null() {
@@ -462,7 +495,7 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     crate::append_log(
         app,
         &format!(
-            "share: geom style=7 pop={pop_flag} dance={dance} screen={screen_desc} base={base_desc} vc={vc_desc} anchor={anchor_desc} shown={shown_flag} fixed={fixed} pre={pre_flag} win{win_note}"
+            "share: geom style=7 pop={pop_flag} screen={screen_desc} base={base_desc} vc={vc_desc} anchor={anchor_desc} shown={shown_flag} fixed={fixed} pre={pre_flag} win{win_note}"
         ),
     );
 
@@ -581,16 +614,23 @@ unsafe fn verify_sheet(app: &tauri::AppHandle, av: *mut AnyObject) {
     }
     /* 已经被收掉（用户点了取消 / 选完目标 App）—— 正常路径，不用管。
      * 但要留一条日志：batch13 之前这里静默早退，日志里 check 一条都没有，
-     * 我们一直不知道「面板到底挂没挂上」——这个盲区让排查多走了三轮弯路。 */
+     * 我们一直不知道「面板到底挂没挂上」——这个盲区让排查多走了三轮弯路。
+     *
+     * presentingViewController 读到 nil 不直接下结论：batch14 真机上 pv 为 nil
+     * 而面板明明能用——presenting 链条在 popover 适配下不可靠。改用面板视图
+     * 自己的 window 说话：有 window = 挂上了，没有 = 真被收掉了。 */
     let pv: *mut AnyObject = msg_send![av, presentingViewController];
-    if pv.is_null() {
-        crate::append_log(app, "share: check presenting=0（面板未挂载或已收起）");
+    let v0: *mut AnyObject = msg_send![av, view];
+    let wn0: *mut AnyObject = if v0.is_null() {
+        std::ptr::null_mut()
+    } else {
+        msg_send![v0, window]
+    };
+    if pv.is_null() && wn0.is_null() {
+        crate::append_log(app, "share: check presenting=0 且面板无 window（未挂载或已收起）");
         return;
     }
-    let v: *mut AnyObject = msg_send![av, view];
-    if v.is_null() {
-        return;
-    }
+    let v: *mut AnyObject = if v0.is_null() { return; } else { v0 };
     let vd = obj_desc(v, "frame");
     let wn: *mut AnyObject = msg_send![v, window];
     let wd = if wn.is_null() {
