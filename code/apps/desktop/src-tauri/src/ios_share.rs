@@ -749,7 +749,9 @@ pub fn startup_mount_fix(app: &tauri::AppHandle) {
     let a = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(600));
-        if let Err(e) = a.run_on_main_thread(move || unsafe { startup_mount_fix_once(&a) }) {
+        /* a2 进闭包、a 留在外面记日志：a 被 move 进去之后不能再借（E0505） */
+        let a2 = a.clone();
+        if let Err(e) = a.run_on_main_thread(move || unsafe { startup_mount_fix_once(&a2) }) {
             crate::append_log(&a, &format!("boot-dance: 调度失败 {e}"));
         }
     });
