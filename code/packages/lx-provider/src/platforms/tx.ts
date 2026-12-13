@@ -49,8 +49,21 @@ const https = (u?: string) => (u ? String(u).replace(/^http:\/\//, 'https://') :
  * 还有一层「一个域名失败就换另一个」的兜底，见 `lib/coverUrl.ts` 的
  * `alternateCover`。
  */
-const coverUrl = (albumMid?: string) =>
-  albumMid ? `https://y.gtimg.cn/music/photo_new/T002R500x500M000${albumMid}.jpg` : undefined
+const coverUrl = (albumMid?: string) => {
+  /*
+   * **`albummid` 是数字 0（或空串）时不能拼地址。**
+   *
+   * 2026-12-12 日志里三条 `resource.error IMG .../T002R500x500M0000.jpg`：
+   * `search_for_qq_cp` 对没有专辑信息的歌回 `albummid: 0`，`String(0)` 是
+   * `"0"`、被当成真值拼出 `M000` + `0` + `.jpg`，图床必定 404 —— 列表里还要
+   * 再走一次「换域名重试」，一首歌白打六次请求。
+   *
+   * 真 mid 形如 `002xxxxx`（数字/字母、至少 4 位），只有它才拼。
+   */
+  const mid = albumMid == null ? '' : String(albumMid).trim()
+  if (mid.length < 4 || /^0+$/.test(mid)) return undefined
+  return `https://y.gtimg.cn/music/photo_new/T002R500x500M000${mid}.jpg`
+}
 
 /**
  * 这首歌真实可用的档位。

@@ -332,25 +332,37 @@ pub fn request(
         }
     }
     let has_body = !matches!(verb.as_str(), "GET" | "HEAD");
-    let mut req = a.request(&verb, url);
-    for (k, v) in headers {
-        // 由 ureq 自己决定这两个：手写会和服务端压缩/长度对不上
-        if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("content-length") {
-            continue;
-        }
-        req = req.set(k, v);
-    }
-    req = req.timeout(Duration::from_millis(timeout_ms.clamp(1_000, 60_000)));
-
-    let out = match (body_b64, body) {
-        // multipart / 二进制：按原始字节发，别过一遍 UTF-8
-        (Some(b), _) if has_body => {
-            let bytes = b64_decode(b).ok_or_else(|| "请求体 base64 解析失败".to_string())?;
-            req.send_bytes(&bytes)
-        }
-        (_, Some(b)) if has_body => req.send_string(b),
-        _ => req.call(),
+    /*
+     * 请求体先在外面解一次：`b64_decode` 的错误是 `String`，塞进闭包里没法
+     * 用 `ureq::Error` 承载。解好的字节给闭包借用，重试时还能再用一次。
+     */
+    let body_bytes: Option<Vec<u8>> = match body_b64 {
+        Some(b) if has_body => Some(b64_decode(b).ok_or_else(|| "请求体 base64 解析失败".to_string())?),
+        _ => None,
     };
+    /*
+     * 一次「发送」抽成闭包，为的是能在连接层瞬断时**换新连接重发一次**。
+     * 参数是 agent 而不是捕获外面的那个：重试要用一条没有旧连接池的 agent。
+     */
+    let do_send = |ag: &ureq::Agent| -> Result<ureq::Response, ureq::Error> {
+        let mut req = ag.request(&verb, url);
+        for (k, v) in headers {
+            // 由 ureq 自己决定这两个：手写会和服务端压缩/长度对不上
+            if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("content-length") {
+                continue;
+            }
+            req = req.set(k, v);
+        }
+        let req = req.timeout(Duration::from_millis(timeout_ms.clamp(1_000, 60_000)));
+        match (&body_bytes, body) {
+            // multipart / 二进制：按原始字节发，别过一遍 UTF-8
+            (Some(bytes), _) if has_body => req.send_bytes(bytes),
+            (_, Some(b)) if has_body => req.send_string(b),
+            _ => req.call(),
+        }
+    };
+
+    let out = do_send(a);
     match out {
         Ok(r) => {
             if let Some(h) = &host {
@@ -368,6 +380,36 @@ pub fn request(
         }
         Err(e) => {
             let msg = e.to_string();
+            /*
+             * **复用失效的 keep-alive 连接：立刻换新连接重试一次。**
+             *
+             * 2026-12-12 日志里同一毫秒一口气 25 条
+             * `Network Error: Socket is not connected (os error 57)` —— App 从
+             * 后台回来时那批空闲了十几分钟的连接已经被系统/对端回收，ureq 的
+             * 连接池浑然不知，第一条请求全部命中死连接。这类错误**重试必成**，
+             * 不重试就等于把整轮取链的源白白判死（用户看到「暂时取不到音源」）。
+             *
+             * 只重试没有请求体的方法：GET / HEAD 天然幂等；带 body 的多半是
+             * 登录、歌单写入这类「发了就有副作用」的调用，宁可失败也不重发。
+             */
+            if !has_body && is_stale_conn(&msg) {
+                match do_send(&fresh_agent()) {
+                    Ok(r) => {
+                        if let Some(h) = &host {
+                            host_health::note_ok(h);
+                        }
+                        return collect(r, want_b64);
+                    }
+                    Err(ureq::Error::Status(_, r)) => {
+                        if let Some(h) = &host {
+                            host_health::note_ok(h);
+                        }
+                        return collect(r, want_b64);
+                    }
+                    /* 换新连接还是断：按正常失败处理，别把这次重试当成功 */
+                    Err(_) => {}
+                }
+            }
             if let Some(h) = &host {
                 if link_error(&msg) {
                     if let Some(ms) = host_health::note_fail_kind(h, &msg) {
@@ -378,6 +420,42 @@ pub fn request(
             Err(msg)
         }
     }
+}
+
+/// 这条错误是不是「连接被回收了」——重试就能过，跟 host 好坏无关。
+///
+/// 与 `link_error` 的区别：那边判的是**这条路走不通**（DNS 没了、端口拒了、
+/// 建连超时），要拿去给 host 记黑账；这里判的是**连接本身脏了**，同一个地址
+/// 换一条 TCP 立刻就好，绝不能让 host 背锅。
+fn is_stale_conn(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    const NEEDLES: [&str; 6] = [
+        /* macOS / iOS 的 ENOTCONN：典型的 keep-alive 死连接 */
+        "os error 57",
+        /* macOS / iOS 的 EPIPE */
+        "os error 32",
+        /* macOS / iOS 的 ECONNRESET */
+        "os error 54",
+        "broken pipe",
+        "connection reset",
+        "connection closed before message completed",
+    ];
+    NEEDLES.iter().any(|n| low.contains(n))
+}
+
+/// 一次性 agent：没有复用池，第一次请求必然是全新 TCP。
+///
+/// 只在「旧连接脏了」的重试路径上用；正常请求还是走 `agent()` 那个带池的单例
+/// （每次新建 agent 要多付一次 TLS 握手，不能放在热路径上）。
+fn fresh_agent() -> ureq::Agent {
+    let mut b = ureq::AgentBuilder::new()
+        .user_agent(UA)
+        .timeout_connect(CONNECT_TIMEOUT)
+        .redirects(6);
+    if let Ok(c) = ureq::native_tls::TlsConnector::new() {
+        b = b.tls_connector(std::sync::Arc::new(c));
+    }
+    b.build()
 }
 
 /* ------------------------------------------------------------------ */
@@ -1568,6 +1646,34 @@ mod tests {
             host_health::note_fail_kind("slow.example", "connect timed out"),
             None
         );
+    }
+
+    /// 复用坏连接（keep-alive 被回收）要能认出来，且不能跟「host 坏了」混为一谈。
+    ///
+    /// 2026-12-12 日志：同一毫秒 25 条 `Socket is not connected (os error 57)`，
+    /// 全部发生在 App 从后台回来的第一轮取链上 —— 那批空闲连接早被系统回收。
+    #[test]
+    fn stale_conn_is_retryable_not_a_dead_host() {
+        assert!(is_stale_conn(
+            "Network Error: Socket is not connected (os error 57)"
+        ));
+        assert!(is_stale_conn("Network Error: Connection reset by peer (os error 54)"));
+        assert!(is_stale_conn("Broken pipe (os error 32)"));
+        /* 真的链路问题不归它管：这些交给 host 熔断 */
+        assert!(!is_stale_conn("Dns Failed: resolve dns name 'yy.zddyr.top:443'"));
+        assert!(!is_stale_conn("Connection Failed: Connect error: connection timed out"));
+        assert!(!stale_is_link_error());
+    }
+
+    /// 两个判据必须互斥：`is_stale_conn` 命中时 `link_error` 不能也命中，
+    /// 否则一次脏连接会让整个 host 进冷却，把好源也封了。
+    fn stale_is_link_error() -> bool {
+        let samples = [
+            "Network Error: Socket is not connected (os error 57)",
+            "Broken pipe (os error 32)",
+            "connection reset by peer",
+        ];
+        samples.iter().any(|m| link_error(m))
     }
 
     #[test]

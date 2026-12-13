@@ -210,37 +210,54 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     }
 
     /*
-     * **取窗口的顺序要重排。**
+     * **按「谁最宽」挑窗口。**
      *
-     * 以前是 `keyWindow` → nil 就 `windows.firstObject`。2026-12-13 用户截图里
-     * 面板「收在右边、显示不全」——那是 present 到了一个**不是主窗口**的窗口上
-     * （多 scene / PiP 之后 `windows` 的顺序并不保证主窗口在最前）。
+     * 前两版都不行（2026-12-13 两次截图都是「贴右边的一条窄卡」）：
+     *   · 第一版 `keyWindow` + `firstObject`：`windows` 的顺序不保证主窗口在最前，
+     *     太多辅助窗口（输入法、PiP 浮层、系统面板）会互相插队。
+     *   · 第二版「遍历找 `isKeyWindow`」：照样窄 —— 说明被选中的那扇**确实是**
+     *     key window，但它本身就只有一百多 pt 宽。sheet 的宽度跟 presenter 的
+     *     view 走，presenter 窄，面板就窄，怎么改 presentationStyle 都没用。
      *
-     * 现在：先 keyWindow；再遍历找 `isKeyWindow` 的那扇；都没有就用
-     * `windows.firstObject` 兜底。
+     * 所以判据换成 **rootViewController 存在 + 未隐藏 + 最宽**：分享面板永远该
+     * 铺在最宽的那扇窗口上。同时把每扇窗口的宽度记进日志，下次一眼能看出是
+     * 「压根没选对窗口」还是「窗口对但 sheet 自己的宽度跟随了 preferredContentSize」。
      */
-    let mut win: *mut AnyObject = msg_send![ui, keyWindow];
-    if win.is_null() {
-        let all: *mut AnyObject = msg_send![ui, windows];
-        if !all.is_null() {
-            let n: usize = msg_send![all, count];
-            for i in 0..n {
-                let w: *mut AnyObject = msg_send![all, objectAtIndex: i];
-                if w.is_null() {
-                    continue;
-                }
-                let is_key: bool = msg_send![w, isKeyWindow];
-                if is_key {
-                    win = w;
-                    break;
-                }
+    let mut win: *mut AnyObject = std::ptr::null_mut();
+    let mut win_w = -1.0f64;
+    let mut win_note = String::new();
+    let all: *mut AnyObject = msg_send![ui, windows];
+    if !all.is_null() {
+        let n: usize = msg_send![all, count];
+        for i in 0..n.min(10) {
+            let w: *mut AnyObject = msg_send![all, objectAtIndex: i];
+            if w.is_null() {
+                continue;
             }
-            if win.is_null() && n > 0 {
-                win = msg_send![all, objectAtIndex: 0];
+            let hidden: bool = msg_send![w, isHidden];
+            let wvc: *mut AnyObject = msg_send![w, rootViewController];
+            let has_vc = !wvc.is_null();
+            let width = window_width(w);
+            win_note.push_str(&format!(
+                " #{i}:w={width:.0}{}{}",
+                if hidden { "/hidden" } else { "" },
+                if has_vc { "" } else { "/novc" }
+            ));
+            if hidden || !has_vc {
+                continue;
+            }
+            if width > win_w {
+                win_w = width;
+                win = w;
             }
         }
     }
     if win.is_null() {
+        /* 全都被判成 hidden / 无控制器时的兜底：还回 keyWindow 那条老路 */
+        win = msg_send![ui, keyWindow];
+    }
+    if win.is_null() {
+        crate::append_log(app, &format!("share: 没有可用窗口{win_note}"));
         return Err("拿不到窗口".into());
     }
 
@@ -255,6 +272,16 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     if vc.is_null() {
         return Err("拿不到界面控制器".into());
     }
+    /*
+     * 记录 presenter 上是不是已经挂着别的控制器。
+     *
+     * UIKit 的规矩：往一个**已经 present 了东西**的控制器上再 present，会
+     * 自动转发到最顶层那个。那个顶层可能是个小容器（PiP 浮层 / 输入窗口），
+     * sheet 就按它的宽度长成窄条 —— 这正是两次截图的样子。日志里带上这个
+     * 标志，下次就能分清「窗口选错」与「被转发到小容器」。
+     */
+    let pre: *mut AnyObject = msg_send![vc, presentedViewController];
+    let pre_flag = if pre.is_null() { 0 } else { 1 };
 
 
     let Some(av_cls) =
@@ -273,11 +300,18 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     }
 
     /*
-     * iPhone 上**显式定成 pageSheet**。
+     * iPhone 上**显式定成 pageSheet**，再把 sheet 的宽度跟随关掉。
      *
-     * 不写这一句时系统用的是「自动」——它会参考 presenter 的 view 尺寸和当前
-     * 场景，在某些状态下退成贴边的窄面板（2026-12-13 截图）。pageSheet 是
-     * iPhone 上分享面板本来的形态：底部升起、宽度贴满。
+     * 不写 presentationStyle 时系统用「自动」，会参考 presenter 的 view 尺寸和
+     * 当前场景，在某些状态下退成贴边的窄面板（2026-12-13 两次截图）。pageSheet
+     * 是 iPhone 上分享面板本来的形态：底部升起、宽度贴满。
+     *
+     * 光设 style 还不够：iOS 15+ 的 `UISheetPresentationController` 有个
+     * `widthFollowsPreferredContentSizeWhenEdgeAttached`，边贴附时宽度会去跟
+     * `preferredContentSize` —— `UIActivityViewController` 自己那个 preferred size
+     * 并不等于屏宽，于是就成了截图里那条竖着的窄卡。这里显式关掉它，并让 sheet
+     * 在紧凑高度下也贴底边（`prefersEdgeAttachedInCompactHeight`），否则会浮成
+     * 居中小窗。
      *
      * iPad（idiom == 1）维持 formSheet（居中卡片）：那边真正的正道是 popover +
      * sourceRect，但算锚点要传 CGRect 给 `popoverPresentationController`，
@@ -289,12 +323,20 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     } else {
         msg_send![dev, userInterfaceIdiom]
     };
-    if idiom == 1 {
-        /* UIModalPresentationFormSheet = 2 */
-        let _: () = msg_send![av, setModalPresentationStyle: 2i64];
-    } else {
-        /* UIModalPresentationPageSheet = 1 */
-        let _: () = msg_send![av, setModalPresentationStyle: 1i64];
+    let style = if idiom == 1 { 2i64 } else { 1i64 };
+    let _: () = msg_send![av, setModalPresentationStyle: style];
+
+    /* `sheetPresentationController` 只在 pageSheet / formSheet 下非空，
+     * 老系统（iOS 14 及以前）没有这个方法，返回 nil —— 两种都安全跳过。 */
+    let sheet: *mut AnyObject = msg_send![av, sheetPresentationController];
+    let has_sheet = !sheet.is_null();
+    if has_sheet {
+        let _: () = msg_send![
+            sheet,
+            setWidthFollowsPreferredContentSizeWhenEdgeAttached: false
+        ];
+        let _: () = msg_send![sheet, setPrefersEdgeAttachedInCompactHeight: true];
+        let _: () = msg_send![sheet, setPrefersGrabberVisible: false];
     }
 
     let _: () = msg_send![
@@ -303,14 +345,75 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
         animated: true,
         completion: None::<&AnyObject>
     ];
-    /* 一行日志：下次再出现「面板贴边」能直接看出是落在哪种形态上 */
+    /* 一行日志：下次再出现「面板贴边」能直接看出是选错了窗口、还是 sheet
+     * 自己跟了 preferredContentSize */
     crate::append_log(
         app,
         &format!(
-            "share: sheet idiom={idiom} style={}",
-            if idiom == 1 { 2 } else { 1 }
+            "share: sheet idiom={idiom} style={style} pick=w{win_w:.0} screen=w{:.0} sheet={} pre={pre_flag} win{win_note}",
+            screen_width(),
+            if has_sheet { 1 } else { 0 }
         ),
     );
     Ok(())
+}
+
+/// 读一扇窗口的宽度。
+#[cfg(target_os = "ios")]
+unsafe fn window_width(win: *mut AnyObject) -> f64 {
+    obj_width(win, "frame")
+}
+
+/// 读屏宽（只用于日志对比：窗口宽 != 屏宽 时就是「选错窗口」）。
+#[cfg(target_os = "ios")]
+unsafe fn screen_width() -> f64 {
+    use objc2::{class, msg_send};
+    let scr: *mut AnyObject = msg_send![class!(UIScreen), mainScreen];
+    if scr.is_null() {
+        return 0.0;
+    }
+    obj_width(scr, "bounds")
+}
+
+/// 从任意对象上用 KVC 抠一个矩形属性的宽度。
+///
+/// `CGRect` 是结构体，项目没引 `objc2-foundation`，结构体返回值没法直接
+/// `msg_send` 回来。`valueForKey:@"frame"` 会把它装箱成 `NSValue`，`description`
+/// 就是 `{{0, 0}, {393, 852}}` 这种字符串 —— 从里面抠出最后一个尺寸对的宽。
+#[cfg(target_os = "ios")]
+unsafe fn obj_width(obj: *mut AnyObject, key: &str) -> f64 {
+    use objc2::{class, msg_send};
+    let key = match CString::new(key) {
+        Ok(k) => k,
+        Err(_) => return 0.0,
+    };
+    let key_obj: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: key.as_ptr()];
+    if key_obj.is_null() {
+        return 0.0;
+    }
+    let val: *mut AnyObject = msg_send![obj, valueForKey: &*key_obj];
+    if val.is_null() {
+        return 0.0;
+    }
+    let desc: *mut AnyObject = msg_send![val, description];
+    if desc.is_null() {
+        return 0.0;
+    }
+    let cs: *const std::os::raw::c_char = msg_send![desc, UTF8String];
+    if cs.is_null() {
+        return 0.0;
+    }
+    let s = std::ffi::CStr::from_ptr(cs).to_string_lossy().to_string();
+    let nums: Vec<f64> = s
+        .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+        .filter(|t| !t.is_empty() && *t != "-")
+        .filter_map(|t| t.parse::<f64>().ok())
+        .collect();
+    /* {{x, y}, {w, h}} → 倒数第二个数是宽 */
+    if nums.len() >= 2 {
+        nums[nums.len() - 2]
+    } else {
+        0.0
+    }
 }
 

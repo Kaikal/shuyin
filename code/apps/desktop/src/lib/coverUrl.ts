@@ -78,6 +78,13 @@ export function coverUrlOf(cover: string | null | undefined, needPx?: number): s
   if (/^(data:|blob:)/i.test(cover)) return cover
   if (!/^https?:\/\//i.test(cover)) return isTauri ? convertFileSrc(cover) : undefined
   /*
+   * **QQ 封面 albummid 缺失时上游拼出来的坏地址**：`...M000.jpg`（mid 为空）或
+   * `...M0000.jpg`（mid 是数字 0）。这两条一定 404，历史数据（缓存 / 播放历史 /
+   * 收藏）里还留着。这里直接当「没有封面」，让占位图上场 —— 比让 `<img>` 连打
+   * 六次失败（两次域名 × 三个渲染点）好，日志里也不会再有 `resource.error IMG`。
+   */
+  if (/\/music\/photo_new\/T002R\d+x\d+M0000?\.jpe?g/i.test(cover)) return undefined
+  /*
    * 本地存过一份就用本地那张（断网时这是唯一能画出来的图，见 `mediaCache`）。
    * 放在尺寸归一化**之前**：本地文件已经是某一档尺寸了，再改 URL 也改不到它。
    * 本地副本坏了由 `<Cover>` 调 `forgetCover` 清掉，下一次渲染自动回落到远端。
