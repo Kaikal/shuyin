@@ -356,6 +356,21 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     let pre: *mut AnyObject = msg_send![vc, presentedViewController];
     let pre_flag = if pre.is_null() { 0 } else { 1 };
 
+    /*
+     * **造 / 复用锚点控制器**：一块与根视图完全重合、我们自己掌控 frame 的透明视图。
+     * 为什么必须有它，见 `ensure_anchor_vc` 的注释——系统的浮起面板按「来源锚点」
+     * 摆位置，锚点落在哪块画布上我们不能赌，就自己给一块确定对的。
+     */
+    let anchor_vc = ensure_anchor_vc(vc, vc_view);
+    if anchor_vc.is_null() {
+        return Err("锚点控制器建不起来".into());
+    }
+    let anchor_view: *mut AnyObject = msg_send![anchor_vc, view];
+    if anchor_view.is_null() {
+        return Err("锚点视图建不起来".into());
+    }
+    let anchor_desc = obj_desc(anchor_view, "frame");
+
     let Some(av_cls) = AnyClass::get(&CString::new("UIActivityViewController").unwrap_or_default())
     else {
         return Err("UIActivityViewController 不存在".into());
@@ -371,59 +386,29 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     }
 
     /*
-     * **iPhone 上不再指定 presentationStyle。**
+     * **形态定为 popover，锚点指到锚点视图。**
      *
-     * 前四版都强设 `pageSheet`，系统面板的形状一点没变 —— 说明这块 iPhone 上的
-     * 分享面板是系统自己的浮起卡片，强设 style 只是在跟它打架。这里只在 iPad
-     * （idiom == 1）上定 formSheet：那边不设 popover 锚点会直接抛异常崩掉。
-     */
-    let dev: *mut AnyObject = msg_send![class!(UIDevice), currentDevice];
-    let idiom: i64 = if dev.is_null() {
-        0
-    } else {
-        msg_send![dev, userInterfaceIdiom]
-    };
-    let mut style = 0;
-    if idiom == 1 {
-        /* UIModalPresentationFormSheet = 2 */
-        let _: () = msg_send![av, setModalPresentationStyle: 2i64];
-        style = 2;
-    }
-
-    /* sheet 控制器只在 sheet 形态下非空；老系统没有这个方法，返回 nil 也安全。
-     * 关掉「宽度跟随 preferredContentSize」——`UIActivityViewController` 自己的
-     * 那个尺寸并不等于屏宽，跟着它就是一条竖着的窄卡。 */
-    let sheet: *mut AnyObject = msg_send![av, sheetPresentationController];
-    let has_sheet = !sheet.is_null();
-    if has_sheet {
-        let _: () = msg_send![
-            sheet,
-            setWidthFollowsPreferredContentSizeWhenEdgeAttached: false
-        ];
-        let _: () = msg_send![sheet, setPrefersEdgeAttachedInCompactHeight: true];
-        let _: () = msg_send![sheet, setPrefersGrabberVisible: false];
-    }
-
-    /*
-     * **给系统一个明确的「来源锚点」。**
+     * 这代系统的浮起分享卡片就是 popover 形态（Liquid Glass 浮层）；「自动」形态
+     * 下系统自己挑的来源不在屏幕坐标里——两批截图都是「贴右 + 底边溢出」，
+     * 正是一张卡片以屏幕外某点为中心摆放的样子。显式 popover + sourceView/
+     * sourceRect = 锚点视图的 bounds：锚点与 App 界面完全重合，卡片只能以
+     * App 所在的屏幕为中心摆放，没有别的摆法。
      *
-     * 这代 iPhone 的分享面板是浮起卡片，系统按「来源控件」摆位置；不传 sourceView
-     * 时它自己挑的来源经常不在屏幕坐标里——两批截图都是「贴右 + 底边溢出」，形状
-     * 正是一张以屏幕外某点为锚、按整屏尺寸摆放的面板。所以只要系统给了 popover
-     * 表达（浮起面板多半走这条路），就把来源显式指到 presenter 的整块 view，
-     * sourceRect 用它的 bounds（KVC 塞 NSValue，免得自己声明 CGRect 实现 Encode）
-     * —— 锚定整块屏幕，面板只能居中，没有别的摆法。
+     * iPad 同样适用——popover 在那边是一等公民；之前的 formSheet 只是绕开
+     * 「popover 没锚点会抛 NSGenericException」的省事写法，现在锚点有了。
+     * （UIModalPresentationPopover = 7）
      */
+    let _: () = msg_send![av, setModalPresentationStyle: 7i64];
     let pop: *mut AnyObject = msg_send![av, popoverPresentationController];
     let mut pop_flag = 0;
-    if !pop.is_null() && !vc_view.is_null() {
-        let _: () = msg_send![pop, setSourceView: &*vc_view];
+    if !pop.is_null() {
+        let _: () = msg_send![pop, setSourceView: &*anchor_view];
         if let (Ok(kb), Ok(ksr)) = (CString::new("bounds"), CString::new("sourceRect")) {
             let key_b: *mut AnyObject =
                 msg_send![class!(NSString), stringWithUTF8String: kb.as_ptr()];
             let key_sr: *mut AnyObject =
                 msg_send![class!(NSString), stringWithUTF8String: ksr.as_ptr()];
-            let boxed: *mut AnyObject = msg_send![vc_view, valueForKey: &*key_b];
+            let boxed: *mut AnyObject = msg_send![anchor_view, valueForKey: &*key_b];
             if !boxed.is_null() && !key_sr.is_null() {
                 let _: () = msg_send![pop, setValue: &*boxed forKey: &*key_sr];
             }
@@ -432,26 +417,23 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     }
 
     let _: () = msg_send![
-        vc,
+        anchor_vc,
         presentViewController: &*av,
         animated: true,
         completion: None::<&AnyObject>
     ];
     /*
      * **面板到底挂上去没有。** `presentViewController:` 返回时 UIKit 就会把
-     * `presentedViewController` 填上；为空说明这次被拒了（presenter 的 view 还没进
-     * 窗口层级、场景切换中……）。2026-12-13 16:18 用户报「面板根本出不来了」就是
-     * 这种：旧代码只收掉临时窗口就当作成功返回，前端于是报「已分享」而屏幕没动静。
-     * 现在直接返回 Err，前端会退到「复制文本」，点击不会落空。
+     * `presentedViewController` 填上；为空说明这次被拒了（场景切换中、presenter
+     * 正在转场……）。这时直接返回 Err，前端退到「复制文本」，点击不会落空。
      */
-    let shown: *mut AnyObject = msg_send![vc, presentedViewController];
+    let shown: *mut AnyObject = msg_send![anchor_vc, presentedViewController];
     let shown_flag = if shown.is_null() { 0 } else { 1 };
 
     crate::append_log(
         app,
         &format!(
-            "share: geom idiom={idiom} style={style} pop={pop_flag} screen={screen_desc} base={base_desc} vc={vc_desc} sheet={} shown={shown_flag} fixed={fixed} pre={pre_flag} win{win_note}",
-            if has_sheet { 1 } else { 0 }
+            "share: geom style=7 pop={pop_flag} screen={screen_desc} base={base_desc} vc={vc_desc} anchor={anchor_desc} shown={shown_flag} fixed={fixed} pre={pre_flag} win{win_note}"
         ),
     );
 
@@ -480,6 +462,88 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     }
 
     Ok(())
+}
+
+/// 「锚点」控制器：一块与根视图完全重合、frame 由我们逐次摆正的透明视图。
+///
+/// 为什么必须有它——tao 的源码自己承认：iOS 窗口在应用初始化完成之前创建时，
+/// 会出现 **"offcenter and sized incorrectly"**（偏心、尺寸不对），tao 为此在
+/// `app_state.rs` 里写了一段「screen dance」修复。网页层（wry）继承的是内容视图
+/// 的 frame，视口 402×874 说明 App 界面本身是对的；但系统浮起面板按「来源锚点」
+/// 摆位置，锚点落在哪块画布上我们不能赌——两批截图（贴右 + 底边溢出）按算术
+/// 反推，正是一张卡片在约两倍屏宽的画布里居中后露出来的部分。
+///
+/// 所以锚点自己造：frame 逐次摆成根视图的 bounds——根视图和 App 界面完全重合，
+/// 与它重合的锚点必然就在屏幕坐标里。`userInteractionEnabled = NO`：锚点不挡
+/// 网页的任何触摸；分享面板自己的视图由 UIKit 加在窗口最上层，也不受影响。
+#[cfg(target_os = "ios")]
+static ANCHOR_VC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 取（必要时新建）锚点控制器；父控制器不是当前 root 时重建。
+#[cfg(target_os = "ios")]
+unsafe fn ensure_anchor_vc(root_vc: *mut AnyObject, root_view: *mut AnyObject) -> *mut AnyObject {
+    use objc2::runtime::AnyClass;
+    use objc2::{class, msg_send};
+
+    if root_vc.is_null() || root_view.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut child = ANCHOR_VC.load(std::sync::atomic::Ordering::SeqCst) as *mut AnyObject;
+    /* 复用上一块锚点，但它的父控制器必须还是现在这个 root（窗口重建过就重造） */
+    if !child.is_null() {
+        let parent: *mut AnyObject = msg_send![child, parentViewController];
+        if parent.is_null() || parent as usize != root_vc as usize {
+            let v: *mut AnyObject = msg_send![child, view];
+            if !v.is_null() {
+                let _: () = msg_send![v, removeFromSuperview];
+            }
+            let _: () = msg_send![child, removeFromParentViewController];
+            child = std::ptr::null_mut();
+            ANCHOR_VC.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    if child.is_null() {
+        let Some(vc_cls) =
+            AnyClass::get(&CString::new("UIViewController").unwrap_or_default())
+        else {
+            return std::ptr::null_mut();
+        };
+        let c: *mut AnyObject = msg_send![vc_cls, alloc];
+        let c: *mut AnyObject = msg_send![c, init];
+        if c.is_null() {
+            return std::ptr::null_mut();
+        }
+        let v: *mut AnyObject = msg_send![c, view];
+        if v.is_null() {
+            return std::ptr::null_mut();
+        }
+        let _: () = msg_send![v, setUserInteractionEnabled: false];
+        let clear: *mut AnyObject = msg_send![class!(UIColor), clearColor];
+        if !clear.is_null() {
+            let _: () = msg_send![v, setBackgroundColor: &*clear];
+        }
+        let _: () = msg_send![root_vc, addChildViewController: &*c];
+        let _: () = msg_send![root_view, addSubview: &*v];
+        let _: () = msg_send![c, didMoveToParentViewController: &*root_vc];
+        ANCHOR_VC.store(c as usize, std::sync::atomic::Ordering::SeqCst);
+        child = c;
+    }
+    /* frame 逐次摆成根视图的 bounds（NSValue 直接当 frame 塞，origin 一并带上）：
+     * 不管 root 在窗口里是什么坐标，锚点都与 App 界面完全重合 */
+    if let (Ok(kf), Ok(kb)) = (CString::new("frame"), CString::new("bounds")) {
+        let key_f: *mut AnyObject =
+            msg_send![class!(NSString), stringWithUTF8String: kf.as_ptr()];
+        let key_b: *mut AnyObject =
+            msg_send![class!(NSString), stringWithUTF8String: kb.as_ptr()];
+        let boxed: *mut AnyObject = msg_send![root_view, valueForKey: &*key_b];
+        if !key_f.is_null() && !boxed.is_null() {
+            let v: *mut AnyObject = msg_send![child, view];
+            if !v.is_null() {
+                let _: () = msg_send![v, setValue: &*boxed forKey: &*key_f];
+            }
+        }
+    }
+    child
 }
 
 /// 复核分享面板的几何；越界就收掉，避免整屏被挡死。
