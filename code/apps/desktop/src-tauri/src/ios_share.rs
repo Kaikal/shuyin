@@ -1164,7 +1164,7 @@ unsafe fn snapshot_then_present(
             );
         }
     });
-    let _: () = msg_send![found, takeSnapshotWithConfiguration: None::<&AnyObject>, completionHandler: &handler];
+    let _: () = msg_send![found, takeSnapshotWithConfiguration: None::<&AnyObject>, completionHandler: &*handler];
     crate::append_log(app, "share: 已请求 WebView 快照（拍完再弹面板）");
 
     /* 兜底：2.5 秒快照还没弹（回调没来 / 来了没拍到）就主线程直接弹面板，
