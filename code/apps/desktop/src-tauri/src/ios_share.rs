@@ -68,30 +68,6 @@ unsafe impl objc2::Encode for CGSizeRaw {
     );
 }
 
-/// `CGRect` 的裸结构：给 `drawViewHierarchyInRect:` 按值传参用（同 `CGSizeRaw`）。
-#[cfg(target_os = "ios")]
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct CGRectRaw {
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-}
-
-#[cfg(target_os = "ios")]
-unsafe impl objc2::Encode for CGRectRaw {
-    const ENCODING: objc2::Encoding = objc2::Encoding::Struct(
-        "CGRect",
-        &[
-            <f64 as objc2::Encode>::ENCODING,
-            <f64 as objc2::Encode>::ENCODING,
-            <f64 as objc2::Encode>::ENCODING,
-            <f64 as objc2::Encode>::ENCODING,
-        ],
-    );
-}
-
 /// 拉起系统分享面板。
 ///
 /// `text` 是唯一一条分享内容；`title` / `chooser` 只为对齐安卓那条命令的参数表
@@ -409,8 +385,103 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
      * 主窗口本身永远不被碰：不 setScreen、不重挂 rootVC、不 makeKey。
      */
     let pw = ensure_share_window(base, scr);
-    let pw_flag = if pw.is_null() { 0 } else { 1 };
+    /*
+     * **专窗路径改成「先拍快照、拍完再弹面板」（用户拍板：不要暗色压底）。**
+     *
+     * batch20 原案是面板先弹、快照异步补——快照没到的那一小段，专窗根视图
+     * 的 40% 暗色底露在外面，用户看到「暗色压低」的过渡。现在反过来：先向
+     * WebView 要快照（异步，几十到几百毫秒），回调里垫图后 present——面板
+     * 出现的那一刻，底下已经是完整的 App 画面，全程没有暗色阶段。
+     * 快照回不来（WebView 忙 / 页面没渲染完）由 `snapshot_then_present` 的
+     * 2.5s 兜底直接弹面板，那才是暗色底露面的唯一场合（好过纯黑一片）。
+     *
+     * **为什么不能再回 `drawViewHierarchyInRect`（batch19 的死因）**：那版在
+     * present 前同步截主窗口（内含 WKWebView），真机（iPhone iOS 18.7）点分享
+     * 必闪退，且崩在 `share: geom` 日志之前——2026-12-14 21:46 三连 `app.start`
+     * （间隔 8 秒 / 18 秒），会话里 `share:` 一行都没有，而 `append_log` 是同步
+     * write_all 不丢行，崩点只能是快照这段。WKWebView 的内容是进程外渲染，
+     * `drawViewHierarchy` 走远程图层快照通道在 iOS 18.7 上不可靠——此路封死。
+     */
+    if pw.is_null() {
+        /* 造不出专窗的旧生命周期：老路，主窗口直接弹 */
+        return show_panel(
+            app,
+            items,
+            base,
+            pw,
+            screen_w,
+            screen_h,
+            format!("pw=0 screen={screen_desc} base={base_desc} fixed={fixed} win{win_note}"),
+        );
+    }
+    snapshot_then_present(
+        app,
+        items,
+        base,
+        pw,
+        screen_w,
+        screen_h,
+        format!("pw=1 screen={screen_desc} base={base_desc} fixed={fixed} win{win_note}"),
+    );
+    Ok(())
+}
 
+/// 「弹面板」的整段收尾：防双弹 → 专窗亮相 → 锚点 → 面板构建 → present → 复核。
+///
+/// 从 `present_items` 抽出来，专供三条路调：
+/// · `snapshot_then_present` 的快照回调——拍完再弹（主路径，面板出现时底下
+///   已垫好 App 画面，没有暗色过渡）；
+/// · 它的 2.5s 兜底——快照没回来，暗色底顶着直接弹；
+/// · `present_items` 的无专窗老路。
+///
+/// 只能在主线程调用；`extra` 只进 geom 日志，方便对账。
+#[cfg(target_os = "ios")]
+unsafe fn show_panel(
+    app: &tauri::AppHandle,
+    items: *mut AnyObject,
+    base: *mut AnyObject,
+    pw: *mut AnyObject,
+    screen_w: f64,
+    screen_h: f64,
+    extra: String,
+) -> Result<(), String> {
+    /*
+     * **防双弹**：快照回调与 2.5s 兜底是竞态关系，谁先到谁弹，后到的直接走人。
+     * 标志在面板收起（completionWithItemsHandler）、present 被拒（verify_sheet）
+     * 时清零，保证下次分享还能弹；present 失败返回 Err 也清零。
+     */
+    if SHARE_PRESENTED.swap(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+        return Ok(());
+    }
+    let r = show_panel_inner(app, items, base, pw, screen_w, screen_h, extra);
+    if r.is_err() {
+        SHARE_PRESENTED.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+    r
+}
+
+#[cfg(target_os = "ios")]
+unsafe fn show_panel_inner(
+    app: &tauri::AppHandle,
+    items: *mut AnyObject,
+    base: *mut AnyObject,
+    pw: *mut AnyObject,
+    screen_w: f64,
+    screen_h: f64,
+    extra: String,
+) -> Result<(), String> {
+    use objc2::runtime::AnyClass;
+    use objc2::{class, msg_send};
+
+    /* 专窗路径：记下主窗口地址，present 被拒时 verify 里还原用 */
+    if !pw.is_null() {
+        SHARE_BASE.store(base as usize, std::sync::atomic::Ordering::SeqCst);
+    }
+    /* 专窗亮相：必须先可见、成 key，present 才会被接受 */
+    if !pw.is_null() {
+        let _: () = msg_send![pw, setHidden: false];
+        let _: () = msg_send![pw, makeKeyAndVisible];
+    }
     let (vc, vc_view) = if pw.is_null() {
         /*
          * **直接用窗口的 rootViewController，不沿 `presentedViewController` 往上爬。**
@@ -434,36 +505,6 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     } else {
         obj_desc(vc_view, "frame")
     };
-    /*
-     * **给专窗垫一张主窗口快照。**
-     *
-     * 专窗成为 key 窗口后，主窗口的 WebView 内容并不从透明专窗底下透出来
-     * （真机看到的是黑的一片）。把主窗口画面截一张图垫在专窗最底层——先于
-     * 锚点视图创建，锚点与面板自然落在它上面。只读渲染，不碰主窗口层级。
-     */
-    if !pw.is_null() {
-        let old_snap = SHARE_SNAP.load(std::sync::atomic::Ordering::SeqCst) as *mut AnyObject;
-        if !old_snap.is_null() {
-            let _: () = msg_send![old_snap, removeFromSuperview];
-            SHARE_SNAP.store(0, std::sync::atomic::Ordering::SeqCst);
-        }
-        let snap = snapshot_main_view(base);
-        if !snap.is_null() {
-            let pw_vc: *mut AnyObject = msg_send![pw, rootViewController];
-            if !pw_vc.is_null() {
-                let pwv: *mut AnyObject = msg_send![pw_vc, view];
-                if !pwv.is_null() {
-                    let _: () = msg_send![pwv, addSubview: &*snap];
-                    SHARE_SNAP.store(snap as usize, std::sync::atomic::Ordering::SeqCst);
-                }
-            }
-        }
-    }
-    /* 专窗亮相：必须先可见、成 key，present 才会被接受 */
-    if !pw.is_null() {
-        let _: () = msg_send![pw, setHidden: false];
-        let _: () = msg_send![pw, makeKeyAndVisible];
-    }
     /* presenter 上是不是已经挂着别的控制器：UIKit 会自动转发到最顶层那个，
      * 那可能是个小容器。日志带上这个标志，下次能分清「窗口不对」与「被转发」。 */
     let pre: *mut AnyObject = msg_send![vc, presentedViewController];
@@ -568,6 +609,9 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     let app_cb = app.clone();
     let blk = block2::StackBlock::new(
         move |_act: *mut AnyObject, _done: i8, _items: *mut AnyObject, _err: *mut AnyObject| {
+            /* 面板收起：防双弹标志清零，下次分享还能弹。
+             * 无条件清——非专窗老路（pw_addr=0）也要清，show_panel 两条路都置位了。 */
+            SHARE_PRESENTED.store(0, std::sync::atomic::Ordering::SeqCst);
             if pw_addr != 0 {
                 unsafe {
                     let pw2 = pw_addr as *mut AnyObject;
@@ -604,7 +648,7 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     crate::append_log(
         app,
         &format!(
-            "share: geom style=7 pop={pop_flag} pw={pw_flag} screen={screen_desc} base={base_desc} vc={vc_desc} anchor={anchor_desc} shown={shown_flag} fixed={fixed} pre={pre_flag} win{win_note}"
+            "share: geom style=7 pop={pop_flag} vc={vc_desc} anchor={anchor_desc} shown={shown_flag} pre={pre_flag} {extra}"
         ),
     );
 
@@ -750,6 +794,10 @@ unsafe fn verify_sheet(app: &tauri::AppHandle, av: *mut AnyObject) {
                 crate::append_log(app, "share: check present 被拒，专窗已收、主窗已还原");
             }
         }
+        /* present 被拒（或面板已被正常收走）= completionWithItemsHandler 可能
+         * 永远不来，防双弹标志必须在这里救回，否则下次分享永远弹不出来。
+         * 放在分支级（不限于专窗路径）：两条路的 show_panel 都置位了标志。 */
+        SHARE_PRESENTED.store(0, std::sync::atomic::Ordering::SeqCst);
         crate::append_log(app, "share: check presenting=0 且面板无 window（未挂载或已收起）");
         return;
     }
@@ -868,10 +916,22 @@ static SHARE_WIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 #[cfg(target_os = "ios")]
 static SHARE_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// 专窗里垫着的那张主窗口快照（UIImageView）。每次弹面板换一张新的，
-/// 旧的先从专窗上摘掉。面板收起时随专窗一起藏，不用清理。
+/// 专窗里垫着的那张 WebView 快照（`UIImageView`，异步回来才有）。
+///
+/// 快照是异步请求的（见 `snapshot_then_present`）：**拍完才弹面板**——回调里
+/// 先垫图再 present，面板出现时底下已是 App 画面（用户拍板：不要暗色过渡）。
+/// 没回来（WebView 忙 / 页面没渲染完）由 2.5s 兜底直接弹面板，暗色底顶着。
 #[cfg(target_os = "ios")]
 static SHARE_SNAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 面板是否已弹（防双弹）。
+///
+/// `snapshot_then_present` 的快照回调与 2.5s 兜底是竞态关系：谁先到谁弹，
+/// 后到的走人。置 1 的唯一入口是 `show_panel` 开头的 swap；清零的出口有三个：
+/// 面板收起（completionWithItemsHandler）、present 被拒（verify_sheet）、
+/// present 失败返回 Err（show_panel 包装层）。不清零下次分享就弹不出来。
+#[cfg(target_os = "ios")]
+static SHARE_PRESENTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// 取（或造）分享专窗。造不了（主窗口没绑 scene）返回 null，调用方退回
 /// 主窗口呈现的老路。
@@ -903,16 +963,26 @@ unsafe fn ensure_share_window(base: *mut AnyObject, scr: *mut AnyObject) -> *mut
         return std::ptr::null_mut();
     }
     let _: () = msg_send![w, setWindowScene: &*scene];
-    /* 根视图透明：面板弹出时主窗口的内容从底下透出来，看起来还是「浮在 App 上」 */
     let vc: *mut AnyObject = msg_send![class!(UIViewController), alloc];
     let vc: *mut AnyObject = msg_send![vc, init];
     if vc.is_null() {
         return std::ptr::null_mut();
     }
     let v: *mut AnyObject = msg_send![vc, view];
-    let clear: *mut AnyObject = msg_send![class!(UIColor), clearColor];
-    if !v.is_null() && !clear.is_null() {
-        let _: () = msg_send![v, setBackgroundColor: &*clear];
+    /*
+     * 根视图垫**暗色底**（40% 黑）：系统分享面板弹出时本来就会压暗背后的
+     * 内容——这个底色就是那层压暗。快照没回来（WebView 忙 / 回调失败）时，
+     * 面板底下是「同款压暗」，不再是纯黑一片看着像 App 死了；快照回来后
+     * UIImageView 盖在最底层，这层暗底就被盖住了。
+     * （batch17/18 用 clearColor，专窗底下是主窗口，但真机看到的是黑的——
+     * WKWebView 远程图层在非 key 窗口下不透底，2026-12-14 截图实锤。）
+     */
+    let black: *mut AnyObject = msg_send![class!(UIColor), blackColor];
+    if !v.is_null() && !black.is_null() {
+        let dim: *mut AnyObject = msg_send![&*black, colorWithAlphaComponent: 0.4f64];
+        if !dim.is_null() {
+            let _: () = msg_send![v, setBackgroundColor: &*dim];
+        }
     }
     let _: () = msg_send![w, setRootViewController: &*vc];
     /* frame 定死为屏幕 bounds（KVC 装 NSValue，避免自己声明 CGRect/Encode） */
@@ -933,78 +1003,200 @@ unsafe fn ensure_share_window(base: *mut AnyObject, scr: *mut AnyObject) -> *mut
     w
 }
 
-/// 把主窗口当前画面截成一张图（返回挂着图的 `UIImageView`，失败返回 null）。
+/// 先向 WebView 要一张快照，**拍完垫图、立刻弹面板**（用户拍板：不要暗色过渡）。
 ///
-/// 为什么要它：专窗成为 key 窗口盖在主窗口上之后，真机（2026-12-14 截图）
-/// 专窗底下看到的是黑的一片——主窗口的 WebView 内容并没有从透明专窗底下
-/// 透出来。分享面板底黑看起来像「App 死了」。修主窗口层级是被真机三连否决
-/// 的死路（运行期 setScreen 崩 / 启动 dance 黑屏），所以不修，改为**把主窗口
-/// 的画面截一张图垫在专窗最底层**：面板浮在「App 的照片」上，视觉与原生
-/// 分享一致；面板自己的浮层遮罩还会在上面压一层系统的暗化。
+/// **为什么必须异步 + 官方 `takeSnapshotWithConfiguration:`**（batch20 改）：
 ///
-/// 为什么用 `UIGraphicsImageRenderer` + `drawViewHierarchyInRect:`：
-/// `renderInContext:` 抓不到 WKWebView（进程外渲染）；`drawViewHierarchy`
- /// 是官方快照通道，能抓到。全程 ObjC 消息，不新增 C 符号链接负担
-/// （`UIGraphicsBeginImageContextWithOptions` 那族是 C 函数，链接不去保准）。
-/// `afterScreenUpdates:NO`：只取当前帧，不逼 WebView 重排（NO 不会闪）。
+/// batch19 用 `UIGraphicsImageRenderer` + `drawViewHierarchyInRect:afterScreenUpdates:NO`
+/// 在主线程同步截主窗口的根视图（里面挂着 WKWebView），真机（iPhone iOS 18.7）
+/// 点分享必闪退——2026-12-14 21:46 三连 `app.start`（间隔 8 秒 / 18 秒），闪退
+/// 会话里 `share: geom` 一行都没有，而 `append_log` 是同步 write_all 不丢行，
+/// 崩点只能是 present 之前的这段快照代码。WKWebView 的内容是进程外渲染的，
+/// `drawViewHierarchy` 走的是远程图层快照通道，在 iOS 18.7 上不可靠——**此路
+/// 封死，谁也别再往回改**。
 ///
-/// 只读渲染，不碰主窗口的视图层级——这正是 batch16 教训划下的红线。
+/// WKWebView 自带的 `takeSnapshotWithConfiguration:completionHandler:` 是官方
+/// 快照通道：进程内直接向 web 进程要图，异步回调，不碰主窗口层级（batch16
+/// 红线）。回调（主线程）里先把图垫到专窗最底层，再走 `show_panel` 弹面板——
+/// 面板出现的那一刻底下已是完整的 App 画面，全程没有暗色阶段。
+///
+/// 兜底：2.5 秒快照没回（WebView 忙 / 页面没渲染完 / 回调失败）就主线程直接
+/// `show_panel`，暗色底顶着——好过纯黑一片。回调与兜底由 `SHARE_PRESENTED`
+/// 防双弹，谁先到谁弹。
+///
+/// 只读渲染：只往专窗里插视图，主窗口零接触。
 #[cfg(target_os = "ios")]
-unsafe fn snapshot_main_view(base: *mut AnyObject) -> *mut AnyObject {
+unsafe fn snapshot_then_present(
+    app: &tauri::AppHandle,
+    items: *mut AnyObject,
+    base: *mut AnyObject,
+    pw: *mut AnyObject,
+    screen_w: f64,
+    screen_h: f64,
+    extra: String,
+) {
+    use objc2::runtime::AnyClass;
     use objc2::{class, msg_send};
 
-    if base.is_null() {
-        return std::ptr::null_mut();
+    if base.is_null() || pw.is_null() {
+        let _ = show_panel(app, items, base, pw, screen_w, screen_h, extra);
+        return;
     }
     let mvc: *mut AnyObject = msg_send![base, rootViewController];
     if mvc.is_null() {
-        return std::ptr::null_mut();
+        let _ = show_panel(app, items, base, pw, screen_w, screen_h, extra);
+        return;
     }
     let mv: *mut AnyObject = msg_send![mvc, view];
     if mv.is_null() {
-        return std::ptr::null_mut();
+        let _ = show_panel(app, items, base, pw, screen_w, screen_h, extra);
+        return;
     }
-    /* 尺寸从 KVC 描述里抠（本文件的既有惯例：结构体返回值不直接 msg_send） */
-    let bn = nums_of(&obj_desc(mv, "bounds"));
-    if bn.len() < 4 || bn[2] <= 1.0 || bn[3] <= 1.0 {
-        return std::ptr::null_mut();
-    }
-    let rect = CGRectRaw {
-        x: 0.0,
-        y: 0.0,
-        w: bn[2],
-        h: bn[3],
+    let Some(wk_cls) = AnyClass::get(&CString::new("WKWebView").unwrap_or_default()) else {
+        crate::append_log(app, "share: WKWebView 类不在（WebKit 未加载？），暗底兜底");
+        let _ = show_panel(app, items, base, pw, screen_w, screen_h, extra);
+        return;
     };
+    /* 在主窗口的视图树里找 WKWebView（wry 的 WebView 挂在根视图下某一层） */
+    let mut found: *mut AnyObject = std::ptr::null_mut();
+    let mut stack = vec![mv];
+    let mut visited = 0usize;
+    while let Some(v) = stack.pop() {
+        if v.is_null() || visited >= 80 {
+            break;
+        }
+        visited += 1;
+        let hit: bool = msg_send![v, isKindOfClass: wk_cls];
+        if hit {
+            found = v;
+            break;
+        }
+        let subs: *mut AnyObject = msg_send![v, subviews];
+        if !subs.is_null() {
+            let n: usize = msg_send![subs, count];
+            for i in 0..n.min(12) {
+                let s: *mut AnyObject = msg_send![subs, objectAtIndex: i];
+                stack.push(s);
+            }
+        }
+    }
+    if found.is_null() {
+        crate::append_log(
+            app,
+            &format!("share: 主窗口里没找到 WKWebView（扫了 {visited} 个视图），暗底兜底"),
+        );
+        let _ = show_panel(app, items, base, pw, screen_w, screen_h, extra);
+        return;
+    }
 
-    let fmt: *mut AnyObject = msg_send![class!(UIGraphicsImageRendererFormat), defaultFormat];
-    if fmt.is_null() {
-        return std::ptr::null_mut();
-    }
-    let r: *mut AnyObject = msg_send![class!(UIGraphicsImageRenderer), alloc];
-    let r: *mut AnyObject = msg_send![r, initWithFormat: &*fmt];
-    if r.is_null() {
-        return std::ptr::null_mut();
-    }
-    let mv_addr = mv as usize;
-    let blk = block2::StackBlock::new(move |rctx: *mut AnyObject| {
-        let mv2 = mv_addr as *mut AnyObject;
-        let _ok: bool = msg_send![
-            mv2,
-            drawViewHierarchyInRect: rect,
-            afterScreenUpdates: 0i8
-        ];
-        let _ = rctx;
+    /* 回调块：completionHandler 是异步调用的，必须用堆块（RcBlock），
+     * 栈块（StackBlock）出了这个函数就死了。ObjC 侧在注册时会 copy 一份。
+     * 回调在主线程执行，垫完图直接弹面板。 */
+    let pw_addr = pw as usize;
+    let items_addr = items as usize;
+    let base_addr = base as usize;
+    let app_cb = app.clone();
+    let extra_cb = extra;
+    let handler = block2::RcBlock::new(move |img: *mut AnyObject, _err: *mut AnyObject| {
+        unsafe {
+            /* 快照没拍到（WebView 忙等）：不用垫图，直接弹（暗底兜底路径） */
+            if img.is_null() {
+                crate::append_log(&app_cb, "share: 快照回调失败（暗底兜底）");
+                let _ = show_panel(
+                    &app_cb,
+                    items_addr as *mut AnyObject,
+                    base_addr as *mut AnyObject,
+                    pw_addr as *mut AnyObject,
+                    screen_w,
+                    screen_h,
+                    extra_cb.clone(),
+                );
+                return;
+            }
+            let pw2 = pw_addr as *mut AnyObject;
+            if pw2.is_null() {
+                return;
+            }
+            let vc: *mut AnyObject = msg_send![pw2, rootViewController];
+            if vc.is_null() {
+                return;
+            }
+            let v: *mut AnyObject = msg_send![vc, view];
+            if v.is_null() {
+                return;
+            }
+            /* 旧快照先摘掉（有就换新；面板收起时它随专窗一起藏） */
+            let old = SHARE_SNAP.load(std::sync::atomic::Ordering::SeqCst) as *mut AnyObject;
+            if !old.is_null() {
+                let _: () = msg_send![old, removeFromSuperview];
+            }
+            let iv: *mut AnyObject = msg_send![class!(UIImageView), alloc];
+            let iv: *mut AnyObject = msg_send![iv, initWithImage: &*img];
+            if iv.is_null() {
+                return;
+            }
+            /* 快照不吃触摸：整块画面都让给面板手势 */
+            let _: () = msg_send![iv, setUserInteractionEnabled: 0i8];
+            /* frame = 专窗根视图 bounds（KVC 装箱，本文件惯例：结构体不直接 msg_send） */
+            if let (Ok(kf), Ok(kb)) = (CString::new("frame"), CString::new("bounds")) {
+                let kf_o: *mut AnyObject =
+                    msg_send![class!(NSString), stringWithUTF8String: kf.as_ptr()];
+                let kb_o: *mut AnyObject =
+                    msg_send![class!(NSString), stringWithUTF8String: kb.as_ptr()];
+                let boxed: *mut AnyObject = msg_send![v, valueForKey: &*kb_o];
+                if !kf_o.is_null() && !boxed.is_null() {
+                    let _: () = msg_send![iv, setValue: &*boxed forKey: &*kf_o];
+                }
+            }
+            /* 插到最底层：盖住暗色底，又绝不可能盖住面板自己 */
+            let _: () = msg_send![v, insertSubview: &*iv, atIndex: 0i64];
+            SHARE_SNAP.store(iv as usize, std::sync::atomic::Ordering::SeqCst);
+            crate::append_log(&app_cb, "share: 快照垫底 ok，弹面板");
+            /* 拍到了：面板出现时底下已是 App 画面，没有暗色过渡 */
+            let _ = show_panel(
+                &app_cb,
+                items_addr as *mut AnyObject,
+                base_addr as *mut AnyObject,
+                pw_addr as *mut AnyObject,
+                screen_w,
+                screen_h,
+                extra_cb.clone(),
+            );
+        }
     });
-    let img: *mut AnyObject = msg_send![r, imageWithActions: &blk];
-    if img.is_null() {
-        return std::ptr::null_mut();
+    let _: () = msg_send![found, takeSnapshotWithConfiguration: None::<&AnyObject>, completionHandler: &handler];
+    crate::append_log(app, "share: 已请求 WebView 快照（拍完再弹面板）");
+
+    /* 兜底：2.5 秒快照还没弹（回调没来 / 来了没拍到）就主线程直接弹面板，
+     * 暗色底顶着——好过一直黑着。SHARE_PRESENTED 防双弹，回调先到就是空跑。 */
+    {
+        let app2 = app.clone();
+        let items_addr = items as usize;
+        let base_addr = base as usize;
+        let pw_addr = pw as usize;
+        let extra2 = extra;
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(2500));
+            if SHARE_PRESENTED.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+                return;
+            }
+            let app3 = app2.clone();
+            let extra3 = extra2;
+            let _ = app2.run_on_main_thread(move || unsafe {
+                if SHARE_PRESENTED.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+                    return;
+                }
+                crate::append_log(&app3, "share: 快照 2.5s 未回，暗底兜底直接弹面板");
+                let _ = show_panel(
+                    &app3,
+                    items_addr as *mut AnyObject,
+                    base_addr as *mut AnyObject,
+                    pw_addr as *mut AnyObject,
+                    screen_w,
+                    screen_h,
+                    extra3,
+                );
+            });
+        });
     }
-    let iv: *mut AnyObject = msg_send![class!(UIImageView), alloc];
-    let iv: *mut AnyObject = msg_send![iv, initWithImage: &*img];
-    if iv.is_null() {
-        return std::ptr::null_mut();
-    }
-    /* 快照不吃触摸：整块画面都让给面板手势 */
-    let _: () = msg_send![iv, setUserInteractionEnabled: 0i8];
-    iv
 }

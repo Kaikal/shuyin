@@ -3972,6 +3972,26 @@ fn relay_net_fail(err: &str) -> bool {
     crate::srchost::net_like(err) || err.contains("冷却中")
 }
 
+/// 「取链失败 → 要不要按断网处理（停在原地等网，不往后跳）」的判据。
+///
+/// 纯函数方便单测；`storm_recent` = 设备级信号（最近 90s 内发生过 DNS 解析
+/// 失败 / TCP 连接超时，`srchost::net_storm_recent` 的结果）。
+///
+/// * **设备级信号 + 「超时」或网络词 → 哪怕只废了 1 首也按断网处理**。
+///   关键词是「超时」：网活着时源答「没有这首歌」是**秒答**的，错误串里
+///   不会出现超时；等满预算才废的串是半死网络里的话，不能当数——2026-12-14
+///   21:47 实锤（见 relay_fail 里的注释），batch19 的 streak>=2 在「断网后
+///   第一首就废」时漏了，用户锁屏拖进度条亲眼看着歌被跳掉。
+/// * 纯网络词 + 连 3 首没出声 → 断网（12-09 老判据，storm=false 时兜底）。
+/// * 其余（源秒答「没这首歌」，哪怕风暴信号还在）→ 歌真的没有，跳过这一首，
+///   别让一首死歌把歌单拖死。
+fn judge_net_storm(streak: usize, err: &str, storm_recent: bool) -> bool {
+    if storm_recent && (err.contains("超时") || relay_net_fail(err)) {
+        return true;
+    }
+    streak >= NET_STREAK_MAX && relay_net_fail(err)
+}
+
 /// 取链失败后最多往后跳几首再试（连跳三首都废，就当这轮真没得放了）
 const RELAY_SKIP_MAX: usize = 3;
 /// 连着几首没出声就按「断网」处理：不再往后跳，停在原地等网。
@@ -4711,24 +4731,21 @@ fn relay_fail(
      */
     let streak = sh.dead_streak.fetch_add(1, Ordering::SeqCst) + 1;
     /*
-     * 断网判定有两条证据，任一成立就「停在原地等网」：
+     * 断网判定有两条证据，任一成立就「停在原地等网」（判据细节见
+     * `judge_net_storm`，那里有单测钉住三种形状）：
      *
-     * ① 错误串本身是纯网络错（`relay_net_fail`）——12-09 的老判据；
-     * ② **设备级信号**：最近 90 秒内发生过 DNS 解析失败 / TCP 连接超时
-     *    （`srchost::net_storm_recent`）且连着 2 首没出声。
+     * ① 错误串本身是纯网络错（`relay_net_fail`）且连着 3 首没出声——12-09
+     *    的老判据；
+     * ② **设备级信号一票否决**：最近 90 秒内发生过 DNS 解析失败 / TCP 连接
+     *    超时（`srchost::net_storm_recent`），且错误串带超时字样或网络词。
      *
-     * 为什么光靠①不够：聚合错误串是「多源子错误拼接」，轻量源明确答
-     * 「未找到可播链接（HTTP 410）」、聚合源报「取链超时」，白名单词和
-     * 网络词混在一根串里。2026-12-14 下午真断网（yy.zddyr.top DNS 全挂 +
-     * 星海/星澜/杰翔连接超时）就是这个形状——按①判成「歌没有」，relay
-     * 顺着歌单 31→32→33→34 一路吃下去，吃完置 `ended`，前端在后台冻着
-     * 没人接，用户听到的就是「放着放着停了，打开 App 又立马播」。
-     * DNS 都解析不了的时刻，轻量源那句「410」本身也是半死网络里的话，
-     * 不能当数——所以设备级信号一票否决。
-     * （12-09 的取舍不变：网活着、源明确答 404，照旧跳过这一首。）
+     * ②里连 2 首的要求在 batch20 撤掉了（batch19 加的）：2026-12-14 21:47
+     * 真机实锤——设备断网，用户按 prev 落到一首没缓存的歌，**第一首**取链
+     * 就废（streak=1，前一首本地文件播成功把计数清了零），旧判据没拦住，
+     * 照旧往后跳，用户锁屏拖进度条亲眼看着歌被跳掉。DNS 都解析不了的时刻，
+     * 「歌没有」的判定不能当数。
      */
-    let net_storm = (streak >= NET_STREAK_MAX && relay_net_fail(err))
-        || (streak >= 2 && crate::srchost::net_storm_recent(90_000));
+    let net_storm = judge_net_storm(streak, err, crate::srchost::net_storm_recent(90_000));
     if net_storm {
         log_line(&format!(
             "relay 连续 {streak} 首没出声（{err}）：按断网处理，停在原地不往后跳"
@@ -5665,5 +5682,38 @@ mod tests {
         /* 6 过期 → 丢掉；7 还热 → 用它 */
         assert_eq!(take_next_prefetch(&sh).map(|i| i.index), Some(7));
         assert_eq!(sh.prefetch.lock().unwrap().len(), 0);
+    }
+
+    /// 「取链失败 → 按断网还是按歌没有」的判据（`judge_net_storm`）。
+    ///
+    /// 三种真实形状，全部来自真机日志（2026-12-09 / 2026-12-14）：
+    #[test]
+    fn net_storm_judgment() {
+        /* 形状一：设备断网（21:47 实锤串）——轻量源秒答了「未找到可播链接
+         * HTTP 410」，聚合源全是「取链超时」，且 90s 内 DNS 风暴确凿。
+         * streak=1（前一首本地文件刚播成功清了零）也必须按断网处理。 */
+        let dead_net = "音质 128k: 当前歌曲未找到可播链接：kg-mobile:128k: 酷狗 playInfo 没有返回播放地址；wwwweb:kg:128k: HTTP 410；星海音乐源: 取链超时；星澜聚合音源 (StellarWave): 取链超时；杰翔聚合音源: 取链超时";
+        assert!(
+            judge_net_storm(1, dead_net, true),
+            "设备级断网信号 + 超时：第一首就该按断网处理（batch19 漏的形状）"
+        );
+        /* 形状二：网活着但歌真的没有——源全部**秒答**空地址，串里没有超时。
+         * 就算某个源域名 DNS 挂了（风暴信号还在），也照旧跳过这一首，
+         * 别让一首死歌把歌单拖死。 */
+        let dead_song = "音质 128k: 当前歌曲未找到可播链接：kg-mobile:128k: 酷狗 playInfo 没有返回播放地址；wwwweb:kg:128k: HTTP 410；星海音乐源: 音质 128k 返回了空地址；星澜聚合音源 (StellarWave): 音质 128k 返回了空地址";
+        assert!(!judge_net_storm(1, dead_song, true));
+        assert!(!judge_net_storm(2, dead_song, true));
+        /* 形状三：纯网络词（DNS 失败）——老判据：连 3 首才按断网；
+         * 但设备级信号在场时不用等 3 首。 */
+        let net_err = "星海音乐源: Dns Failed: resolve dns name 'api.xinghai.com:443' failed";
+        assert!(!judge_net_storm(1, net_err, false));
+        assert!(judge_net_storm(3, net_err, false));
+        assert!(judge_net_storm(1, net_err, true));
+        /* 12-09 老判据不受影响：storm=false 时连 3 首 + 网络词 */
+        assert!(judge_net_storm(
+            3,
+            "杰翔聚合音源: Connection Failed: Connect error: connection timed out",
+            false
+        ));
     }
 }
