@@ -68,6 +68,30 @@ unsafe impl objc2::Encode for CGSizeRaw {
     );
 }
 
+/// `CGRect` 的裸结构：给 `drawViewHierarchyInRect:` 按值传参用（同 `CGSizeRaw`）。
+#[cfg(target_os = "ios")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGRectRaw {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+#[cfg(target_os = "ios")]
+unsafe impl objc2::Encode for CGRectRaw {
+    const ENCODING: objc2::Encoding = objc2::Encoding::Struct(
+        "CGRect",
+        &[
+            <f64 as objc2::Encode>::ENCODING,
+            <f64 as objc2::Encode>::ENCODING,
+            <f64 as objc2::Encode>::ENCODING,
+            <f64 as objc2::Encode>::ENCODING,
+        ],
+    );
+}
+
 /// 拉起系统分享面板。
 ///
 /// `text` 是唯一一条分享内容；`title` / `chooser` 只为对齐安卓那条命令的参数表
@@ -410,6 +434,31 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     } else {
         obj_desc(vc_view, "frame")
     };
+    /*
+     * **给专窗垫一张主窗口快照。**
+     *
+     * 专窗成为 key 窗口后，主窗口的 WebView 内容并不从透明专窗底下透出来
+     * （真机看到的是黑的一片）。把主窗口画面截一张图垫在专窗最底层——先于
+     * 锚点视图创建，锚点与面板自然落在它上面。只读渲染，不碰主窗口层级。
+     */
+    if !pw.is_null() {
+        let old_snap = SHARE_SNAP.load(std::sync::atomic::Ordering::SeqCst) as *mut AnyObject;
+        if !old_snap.is_null() {
+            let _: () = msg_send![old_snap, removeFromSuperview];
+            SHARE_SNAP.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+        let snap = snapshot_main_view(base);
+        if !snap.is_null() {
+            let pw_vc: *mut AnyObject = msg_send![pw, rootViewController];
+            if !pw_vc.is_null() {
+                let pwv: *mut AnyObject = msg_send![pw_vc, view];
+                if !pwv.is_null() {
+                    let _: () = msg_send![pwv, addSubview: &*snap];
+                    SHARE_SNAP.store(snap as usize, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+    }
     /* 专窗亮相：必须先可见、成 key，present 才会被接受 */
     if !pw.is_null() {
         let _: () = msg_send![pw, setHidden: false];
@@ -819,6 +868,11 @@ static SHARE_WIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 #[cfg(target_os = "ios")]
 static SHARE_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// 专窗里垫着的那张主窗口快照（UIImageView）。每次弹面板换一张新的，
+/// 旧的先从专窗上摘掉。面板收起时随专窗一起藏，不用清理。
+#[cfg(target_os = "ios")]
+static SHARE_SNAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// 取（或造）分享专窗。造不了（主窗口没绑 scene）返回 null，调用方退回
 /// 主窗口呈现的老路。
 #[cfg(target_os = "ios")]
@@ -877,4 +931,80 @@ unsafe fn ensure_share_window(base: *mut AnyObject, scr: *mut AnyObject) -> *mut
     let _: () = msg_send![w, setHidden: true];
     SHARE_WIN.store(w as usize, std::sync::atomic::Ordering::SeqCst);
     w
+}
+
+/// 把主窗口当前画面截成一张图（返回挂着图的 `UIImageView`，失败返回 null）。
+///
+/// 为什么要它：专窗成为 key 窗口盖在主窗口上之后，真机（2026-12-14 截图）
+/// 专窗底下看到的是黑的一片——主窗口的 WebView 内容并没有从透明专窗底下
+/// 透出来。分享面板底黑看起来像「App 死了」。修主窗口层级是被真机三连否决
+/// 的死路（运行期 setScreen 崩 / 启动 dance 黑屏），所以不修，改为**把主窗口
+/// 的画面截一张图垫在专窗最底层**：面板浮在「App 的照片」上，视觉与原生
+/// 分享一致；面板自己的浮层遮罩还会在上面压一层系统的暗化。
+///
+/// 为什么用 `UIGraphicsImageRenderer` + `drawViewHierarchyInRect:`：
+/// `renderInContext:` 抓不到 WKWebView（进程外渲染）；`drawViewHierarchy`
+ /// 是官方快照通道，能抓到。全程 ObjC 消息，不新增 C 符号链接负担
+/// （`UIGraphicsBeginImageContextWithOptions` 那族是 C 函数，链接不去保准）。
+/// `afterScreenUpdates:NO`：只取当前帧，不逼 WebView 重排（NO 不会闪）。
+///
+/// 只读渲染，不碰主窗口的视图层级——这正是 batch16 教训划下的红线。
+#[cfg(target_os = "ios")]
+unsafe fn snapshot_main_view(base: *mut AnyObject) -> *mut AnyObject {
+    use objc2::{class, msg_send};
+
+    if base.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mvc: *mut AnyObject = msg_send![base, rootViewController];
+    if mvc.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mv: *mut AnyObject = msg_send![mvc, view];
+    if mv.is_null() {
+        return std::ptr::null_mut();
+    }
+    /* 尺寸从 KVC 描述里抠（本文件的既有惯例：结构体返回值不直接 msg_send） */
+    let bn = nums_of(&obj_desc(mv, "bounds"));
+    if bn.len() < 4 || bn[2] <= 1.0 || bn[3] <= 1.0 {
+        return std::ptr::null_mut();
+    }
+    let rect = CGRectRaw {
+        x: 0.0,
+        y: 0.0,
+        w: bn[2],
+        h: bn[3],
+    };
+
+    let fmt: *mut AnyObject = msg_send![class!(UIGraphicsImageRendererFormat), defaultFormat];
+    if fmt.is_null() {
+        return std::ptr::null_mut();
+    }
+    let r: *mut AnyObject = msg_send![class!(UIGraphicsImageRenderer), alloc];
+    let r: *mut AnyObject = msg_send![r, initWithFormat: &*fmt];
+    if r.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mv_addr = mv as usize;
+    let blk = block2::StackBlock::new(move |rctx: *mut AnyObject| {
+        let mv2 = mv_addr as *mut AnyObject;
+        let _ok: bool = msg_send![
+            mv2,
+            drawViewHierarchyInRect: rect,
+            afterScreenUpdates: 0i8
+        ];
+        let _ = rctx;
+    });
+    let img: *mut AnyObject = msg_send![r, imageWithActions: &blk];
+    if img.is_null() {
+        return std::ptr::null_mut();
+    }
+    let iv: *mut AnyObject = msg_send![class!(UIImageView), alloc];
+    let iv: *mut AnyObject = msg_send![iv, initWithImage: &*img];
+    if iv.is_null() {
+        return std::ptr::null_mut();
+    }
+    /* 快照不吃触摸：整块画面都让给面板手势 */
+    let _: () = msg_send![iv, setUserInteractionEnabled: 0i8];
+    iv
 }

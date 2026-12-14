@@ -1942,6 +1942,8 @@ mod apple {
                 );
             }
             "next" | "prev" => {
+                /* 用户切歌意图：清熔断冷却（同 Player::resume 的注释，2026-12-14） */
+                crate::srchost::clear_health_cooldown();
                 /* 后台 / 窗口收起：前端接不住时原生自己接（见 `next_prev_native`） */
                 if next_prev_native(app, cmd) {
                     return;

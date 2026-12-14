@@ -3346,6 +3346,17 @@ impl Player {
         if self.shared.relay_target.load(Ordering::SeqCst) != usize::MAX {
             return self.shared.has_sink.load(Ordering::SeqCst);
         }
+        /*
+         * **用户点播放 = 明确的意图：清一次音源熔断冷却。**
+         *
+         * 熔断（连续网络失败 → 源冷静 5/10/20/30 分钟）是给后台自动接歌省时间
+         * 的；断网期间所有源会被熔进冷却（2026-12-14 上午实测：网络死了约 70
+         * 分钟，源全进 10 分钟熔断，网络恢复后用户按播放还背着冷却，照样
+         * 「一首也放不了」）。resume 只会由用户意图（锁屏/耳机/界面点播放）或
+         * 打断恢复走到，这里清掉冷却让本轮全量重试；真挂的源这一次失败会
+         * 重新熔断，代价可控。
+         */
+        crate::srchost::clear_health_cooldown();
         let has = self.shared.has_sink.load(Ordering::SeqCst);
         if has {
             /*
@@ -4699,7 +4710,25 @@ fn relay_fail(
      * 停在原地反而会让后面的好歌全放不出来。
      */
     let streak = sh.dead_streak.fetch_add(1, Ordering::SeqCst) + 1;
-    let net_storm = streak >= NET_STREAK_MAX && relay_net_fail(err);
+    /*
+     * 断网判定有两条证据，任一成立就「停在原地等网」：
+     *
+     * ① 错误串本身是纯网络错（`relay_net_fail`）——12-09 的老判据；
+     * ② **设备级信号**：最近 90 秒内发生过 DNS 解析失败 / TCP 连接超时
+     *    （`srchost::net_storm_recent`）且连着 2 首没出声。
+     *
+     * 为什么光靠①不够：聚合错误串是「多源子错误拼接」，轻量源明确答
+     * 「未找到可播链接（HTTP 410）」、聚合源报「取链超时」，白名单词和
+     * 网络词混在一根串里。2026-12-14 下午真断网（yy.zddyr.top DNS 全挂 +
+     * 星海/星澜/杰翔连接超时）就是这个形状——按①判成「歌没有」，relay
+     * 顺着歌单 31→32→33→34 一路吃下去，吃完置 `ended`，前端在后台冻着
+     * 没人接，用户听到的就是「放着放着停了，打开 App 又立马播」。
+     * DNS 都解析不了的时刻，轻量源那句「410」本身也是半死网络里的话，
+     * 不能当数——所以设备级信号一票否决。
+     * （12-09 的取舍不变：网活着、源明确答 404，照旧跳过这一首。）
+     */
+    let net_storm = (streak >= NET_STREAK_MAX && relay_net_fail(err))
+        || (streak >= 2 && crate::srchost::net_storm_recent(90_000));
     if net_storm {
         log_line(&format!(
             "relay 连续 {streak} 首没出声（{err}）：按断网处理，停在原地不往后跳"
@@ -4786,14 +4815,37 @@ fn relay_retry_later(sh: Arc<Shared>, tx: Sender<Cmd>, same: bool) {
     if sh.relay_retrying.swap(true, Ordering::SeqCst) {
         return;
     }
+    /*
+     * 断网等待（`same=true`）要配得上「网断了」：15s×6=90 秒只够电梯门
+     * 一开一关，地铁过隧道、进地下车库几分钟很平常（2026-12-14 实测断了
+     * 约 20 分钟）——旧预算试满之后彻底沉默，用户打开 App 才续上。
+     * 断网轮拉长到 30s×12=6 分钟。
+     *
+     * **每轮续静默保活**：iOS 一旦没有音频输出就把进程挂起，这个重试线程
+     * 跟着冻死，「等网」就是空话。30s 续一次远短于 HOLD_MS(240s)，到点
+     * 收手的 tick 永远等不到，进程就一直活着。用户中途按了暂停则不续
+     * （他已经不需要「自动接上」了），保活到点自然收手，别空转耗电。
+     * 非断网（真没歌）维持旧预算：6×15s 试满就收。
+     */
+    let (tries, gap) = if same {
+        (12usize, 30u64)
+    } else {
+        (RELAY_RETRY_MAX, RELAY_RETRY_SECS)
+    };
     std::thread::spawn(move || {
-        for _ in 0..RELAY_RETRY_MAX {
-            std::thread::sleep(Duration::from_secs(RELAY_RETRY_SECS));
+        for _ in 0..tries {
+            std::thread::sleep(Duration::from_secs(gap));
             if sh.playing.load(Ordering::SeqCst) {
                 break; /* 已经放起来了（可能是前端醒来接的） */
             }
             if sh.index.load(Ordering::SeqCst) == usize::MAX {
                 break; /* 用户停掉了 / 队列被清空 */
+            }
+            #[cfg(target_os = "ios")]
+            if sh.want_play.load(Ordering::SeqCst)
+                && sh.pause_hold_until.load(Ordering::SeqCst) == 0
+            {
+                sh.hold_until.store(now_ms() + HOLD_MS, Ordering::SeqCst);
             }
             /*
              * `same` = 排这一轮的时候判出来是断网（见 `relay_fail` 的

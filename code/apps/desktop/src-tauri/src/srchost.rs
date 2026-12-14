@@ -252,6 +252,16 @@ mod health {
     }
 }
 
+/// 用户主动要播（锁屏/耳机按键、界面点播放/切歌）时清一次熔断冷却。
+///
+/// 熔断是给「没人管的后台自动接歌」省时间用的；用户点了播放就是明确的意图——
+/// 2026-12-14 上午实测：断网期间所有源被熔进 10 分钟冷却，网络恢复后用户
+/// 按播放，如果背着冷却再试，还是「一首也放不了」。清掉冷却让这一轮全量重试，
+/// 真挂的源这一次失败后会重新熔断，代价可控。
+pub fn clear_health_cooldown() {
+    health::reset_all();
+}
+
 /// 这条失败像不像「网络不通」——只有这种才进熔断。
 ///
 /// 日志里的形状（2026-12-08）：`音质 master 返回了空地址（已超时）`、
@@ -278,6 +288,45 @@ pub(crate) fn net_like(e: &str) -> bool {
 /// 一轮轮地打满 25 次，一次也没被冷落过。
 pub(crate) fn dead_like(e: &str) -> bool {
     net_like(e) || e.contains("无效URL") || e.contains("无效 URL")
+}
+
+/* ------------------------------------------------------------------ */
+/* 设备级网络故障信号                                                    */
+/* ------------------------------------------------------------------ */
+
+/// 最近一次「设备级网络故障」的时刻（墙钟毫秒，0 = 开机以来没有过）。
+///
+/// 只记**整机层面**的错：DNS 解析失败、TCP 连接超时/不可达。源服务器
+/// 正常应答的 404 / 空地址不算——那是「这首歌没货」，不是网断了。
+///
+/// 为什么需要它：`player.rs` 的 `relay_fail` 判「断网还是歌没有」靠聚合
+/// 错误串，但串里白名单词和网络词经常混在一起（轻量源说「未找到可播链接」、
+/// 聚合源说「取链超时」——2026-12-09 与 2026-12-14 两场事故一个形状，
+/// 字符串层面分不出来，白名单先判就把 12-14 那场真断网漏成了「歌没有」，
+/// relay 顺着歌单一路吃下去，最后后台永久静音）。设备级信号是第二证据：
+/// **DNS 都解析不了，什么源都别想通**，这时候聚合串怎么说都不算数。
+pub(crate) static NET_STORM_AT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// http 宿主的失败文本里有没有「整机上不了网」的指纹。
+///
+/// 只收 DNS / TCP 连接层；读超时（`timed out reading response`）不收——
+/// 那是服务器活着但很慢，单凭它判断网会误伤慢源。
+fn device_net_dead(e: &str) -> bool {
+    const NEEDLES: [&str; 5] = [
+        "Dns Failed",
+        "failed to lookup address",
+        "Connect error",
+        "Connection Failed",
+        "network unreachable",
+    ];
+    NEEDLES.iter().any(|n| e.contains(n))
+}
+
+/// 最近 `window_ms` 毫秒内出现过设备级网络故障？
+pub(crate) fn net_storm_recent(window_ms: u64) -> bool {
+    let at = NET_STORM_AT.load(std::sync::atomic::Ordering::SeqCst);
+    at > 0 && wall_ms().saturating_sub(at) < window_ms
 }
 
 /* ------------------------------------------------------------------ */
@@ -1229,6 +1278,12 @@ fn http_bridge(req: &str, jar: &HashMap<String, String>, log: &LogFn) -> String 
              */
             let ms = t0.elapsed().as_millis();
             log(&format!("srchost http {host} {ms}ms 失败: {e}"));
+            /* 设备级网络故障留痕：DNS 解析不了 / TCP 连不上，给 relay_fail
+             * 的「断网判定」当第二证据（见 NET_STORM_AT 的注释）。 */
+            let es = e.to_string();
+            if device_net_dead(&es) {
+                NET_STORM_AT.store(wall_ms(), std::sync::atomic::Ordering::SeqCst);
+            }
             return serde_json::json!({ "error": format!("网络请求失败: {e}") }).to_string();
         }
     };
@@ -2451,5 +2506,25 @@ mod tests {
         assert!(!net_like("音质 320k 返回了空地址"));
         assert!(!net_like("音源未声明支持 wy"));
         assert!(!net_like("脚本正文是空的"));
+    }
+
+    /// 设备级网络故障指纹：只认 DNS / TCP 连接层。
+    /// 样例取自 2026-12-14 真机断网日志；读超时（服务器活着但慢）不收。
+    #[test]
+    fn device_net_dead_fingerprints() {
+        assert!(device_net_dead(
+            "https://yy.zddyr.top/lx/api/?source=kg: Dns Failed: resolve dns name 'yy.zddyr.top:443': failed to lookup address information: nodename nor servname provided, or not known"
+        ));
+        assert!(device_net_dead(
+            "https://api.xinghai.com/lx/api/?source=kg: Connection Failed: Connect error: connection timed out"
+        ));
+        assert!(device_net_dead("Network Error: network unreachable"));
+        /* 服务器活着但读响应慢：不算设备级故障 */
+        assert!(!device_net_dead(
+            "Network Error: Error encountered in the status line: timed out reading response"
+        ));
+        /* 源正常应答的业务错误：不算 */
+        assert!(!device_net_dead("HTTP 410"));
+        assert!(!device_net_dead("音质 128k 返回了空地址"));
     }
 }
