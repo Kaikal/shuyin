@@ -1840,6 +1840,9 @@ impl Player {
                                     sh.playing.store(true, Ordering::SeqCst);
                                     /* 出声了：连续失败计数清零（断网那段过去了） */
                                     sh.dead_streak.store(0, Ordering::SeqCst);
+                                    /* 出声了：「断网等待」结束（快照里那个标清掉，
+                                     * 回前台自动续播的资格只属于真正在等网的时刻） */
+                                    crate::resume::mark_net_wait(false);
                                     /*
                                      * 真的出声了才记历史：加载失败的那一首不该出现在
                                      * 「最近播放」里（和前端那条口径一致）。
@@ -2079,6 +2082,17 @@ impl Player {
                     Ok(Cmd::Pause { hold }) => {
                         /* 用户明确说「别放了」：状态式保活从此不再接管 */
                         sh.want_play.store(false, Ordering::SeqCst);
+                        /*
+                         * 用户主动暂停 ≠ 断网等待：快照里的「断网等待」标当场清掉。
+                         * 不清的话 restore 会把「我按了暂停」误解成「我在等网」，
+                         * 打开 App 自己就播起来（2026-12-06 用户明令：卡上不可有
+                         * 「正在播放」的假象，自动续播同样只许服务真正的等网时刻）。
+                         * 只在 hold=true（用户按的）清：hold=false 是让路/定时，
+                         * probeFocusRecovery 马上会抢回来，不算「别放了」。
+                         */
+                        if hold {
+                            crate::resume::mark_net_wait(false);
+                        }
                         if let Some(s) = sink.as_ref() {
                             s.pause();
                         }
@@ -4751,6 +4765,13 @@ fn relay_fail(
             "relay 连续 {streak} 首没出声（{err}）：按断网处理，停在原地不往后跳"
         ));
         /* 挂起的目标留着：重试的就是这一首 */
+        /*
+         * 打上「断网等待」标：写进断点快照（`netWait`），进程被 iOS 回收之后
+         * 用户再打开 App，restore 看到这个标就自动续播——「停在原地等网」
+         * 不是用户按的暂停，不该让他回来还得手动按播放（2026-12-15 日志：
+         * 10:27 停在原地，12:32 用户打开 App 只见暂停态）。
+         */
+        crate::resume::mark_net_wait(true);
     } else if tries < RELAY_SKIP_MAX && relay_dir(&sh, &tx, tries + 1, dir, announce, false) {
         return;
     }

@@ -1653,20 +1653,31 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                */
               const snap = await bridge.resumeState()
               let snapPlaying = false
+              /*
+               * 断网等待标：原生取链被按断网处理、停在原地等网的那段时间，
+               * 快照里带着 `netWait=true`（见 resume.rs）。进程被 iOS 回收之后
+               * 用户再打开 App，快照的 playing 必然是 false（停原地本来就没声），
+               * 老逻辑就恢复成暂停态——用户得手动按一下播放。可「停在原地等网」
+               * 不是他按的暂停，他要的是「网回来接着放」：带了这个标就当
+               * wasPlaying 处理（`autoResume` 设置仍然作门槛）。用户真正按过
+               * 暂停的话原生会当场把标清掉（Cmd::Pause { hold: true }），不会误续。
+               */
+              let snapNetWait = false
               if (snap && Number.isFinite(snap.at) && Date.now() - snap.at < 30 * 60_000) {
                 const sameSong = Math.abs((snap.dur || 0) - dur) <= 3
                 const sane = snap.pos > 1 && (dur <= 0 || snap.pos < dur - 1)
                 if (sameSong && sane) {
                   pos = snap.pos
                   snapPlaying = !!snap.playing
+                  snapNetWait = !!snap.netWait
                 }
               }
               diag('player.resume.restore', {
                 index: idx, dur, hadNative: !!live && live.index >= 0,
                 nativeDur: live?.duration ?? 0, nativePlaying: !!live?.playing,
-                snapPos: snap?.pos ?? -1, snapAt: snap?.at ?? 0, snapPlaying,
+                snapPos: snap?.pos ?? -1, snapAt: snap?.at ?? 0, snapPlaying, snapNetWait,
               })
-              const wasPlaying = snapPlaying || !!(await settings.get<boolean>(KEYS.wasPlaying))
+              const wasPlaying = snapPlaying || snapNetWait || !!(await settings.get<boolean>(KEYS.wasPlaying))
               const autoResume = !!(await settings.get<boolean>(KEYS.autoResume))
               const autoplay = wasPlaying && autoResume
               restored.current = true
