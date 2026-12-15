@@ -1096,7 +1096,7 @@ unsafe fn snapshot_then_present(
     let items_addr = items as usize;
     let base_addr = base as usize;
     let app_cb = app.clone();
-    let extra_cb = extra;
+    let extra_cb = extra.clone();
     let handler = block2::RcBlock::new(move |img: *mut AnyObject, _err: *mut AnyObject| {
         unsafe {
             /* 快照没拍到（WebView 忙等）：不用垫图，直接弹（暗底兜底路径） */
