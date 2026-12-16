@@ -270,6 +270,8 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
     if ui.is_null() {
         return Err("UIApplication 拿不到".into());
     }
+    /* 本轮分享的代号：同一轮里快照回调与 2.5s 兜底都带着它，谁先弹谁登记 */
+    let seq = SHARE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
 
     /* 屏幕的 frame：量画布用。`{{0, 0}, {w, h}}` → 后两个数是宽高。 */
     let scr: *mut AnyObject = msg_send![class!(UIScreen), mainScreen];
@@ -421,6 +423,7 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
             screen_w,
             screen_h,
             format!("pw=0 screen={screen_desc} base={base_desc} fixed={fixed} win{win_note}"),
+            seq,
         );
     }
     snapshot_then_present(
@@ -431,6 +434,7 @@ unsafe fn present_items(app: &tauri::AppHandle, items: *mut AnyObject) -> Result
         screen_w,
         screen_h,
         format!("pw=1 screen={screen_desc} base={base_desc} fixed={fixed} win{win_note}"),
+        seq,
     );
     Ok(())
 }
@@ -453,20 +457,22 @@ unsafe fn show_panel(
     screen_w: f64,
     screen_h: f64,
     extra: String,
+    seq: usize,
 ) -> Result<(), String> {
     /*
-     * **防双弹**：快照回调与 2.5s 兜底是竞态关系，谁先到谁弹，后到的直接走人。
-     * 标志在面板收起（completionWithItemsHandler）、present 被拒（verify_sheet）
-     * 时清零，保证下次分享还能弹；present 失败返回 Err 也清零。
+     * **防双弹（按请求代号，不按面板在屏）**：快照回调与 2.5s 兜底是竞态关系，
+     * 谁先到谁弹，后到的直接走人——**哪怕先弹的那次已经被用户关掉了**。
+     * 面板收起不再把代号清掉：同一轮分享的 items 在第一次
+     * `initWithActivityItems:` 之后已经 release（见 show_panel_inner），
+     * 再弹一次就是拿野指针去用（2026-12-16 22:03 点面板外关闭即闪退的死因）。
+     * 下一轮分享由 `present_items` 递增 `SHARE_SEQ`，代号天然不同，照常能弹。
+     * （只允许在主线程调用，load/store 天然串行。）
      */
-    if SHARE_PRESENTED.swap(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+    if SHARE_SHOWN_SEQ.load(std::sync::atomic::Ordering::SeqCst) == seq {
         return Ok(());
     }
-    let r = show_panel_inner(app, items, base, pw, screen_w, screen_h, extra);
-    if r.is_err() {
-        SHARE_PRESENTED.store(0, std::sync::atomic::Ordering::SeqCst);
-    }
-    r
+    SHARE_SHOWN_SEQ.store(seq, std::sync::atomic::Ordering::SeqCst);
+    show_panel_inner(app, items, base, pw, screen_w, screen_h, extra)
 }
 
 #[cfg(target_os = "ios")]
@@ -623,9 +629,9 @@ unsafe fn show_panel_inner(
     let app_cb = app.clone();
     let blk = block2::StackBlock::new(
         move |_act: *mut AnyObject, _done: i8, _items: *mut AnyObject, _err: *mut AnyObject| {
-            /* 面板收起：防双弹标志清零，下次分享还能弹。
-             * 无条件清——非专窗老路（pw_addr=0）也要清，show_panel 两条路都置位了。 */
-            SHARE_PRESENTED.store(0, std::sync::atomic::Ordering::SeqCst);
+            /* 面板收起不再清「已弹」代号：同一轮分享的 items 已经被 release，
+             * 清掉会让同轮 2.5s 兜底线程拿野指针再弹一次（2026-12-16 22:03 闪退）。
+             * 防双弹改按请求代号（SHARE_SHOWN_SEQ），见 show_panel。 */
             if pw_addr != 0 {
                 unsafe {
                     let pw2 = pw_addr as *mut AnyObject;
@@ -680,7 +686,9 @@ unsafe fn show_panel_inner(
      */
     {
         let app2 = app.clone();
-        let av_addr = av as usize;
+        /* retain：1.4s 内用户可能已经关掉面板，av 被系统释放，复核要拿得住 */
+        let av_keep: *mut AnyObject = msg_send![av, retain];
+        let av_addr = av_keep as usize;
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(1400));
             let app3 = app2.clone();
@@ -776,8 +784,23 @@ unsafe fn ensure_anchor_vc(root_vc: *mut AnyObject, root_view: *mut AnyObject) -
 }
 
 /// 复核分享面板的几何，**只记日志，绝不收面板**。
+///
+/// 调用方（1.4s 复核线程）传进来的是 **retain 过** 的 av 地址：用户 1 秒内
+/// 就把面板关掉时，UIActivityViewController 可能已被释放，拿原地址去问
+/// `presentingViewController` 就是野指针闪退。这里用完 release。
 #[cfg(target_os = "ios")]
 unsafe fn verify_sheet(app: &tauri::AppHandle, av: *mut AnyObject) {
+    use objc2::msg_send;
+
+    if av.is_null() {
+        return;
+    }
+    verify_sheet_body(app, av);
+    let _: () = msg_send![av, release];
+}
+
+#[cfg(target_os = "ios")]
+unsafe fn verify_sheet_body(app: &tauri::AppHandle, av: *mut AnyObject) {
     use objc2::{class, msg_send};
 
     if av.is_null() {
@@ -812,10 +835,6 @@ unsafe fn verify_sheet(app: &tauri::AppHandle, av: *mut AnyObject) {
                 crate::append_log(app, "share: check present 被拒，专窗已收、主窗已还原");
             }
         }
-        /* present 被拒（或面板已被正常收走）= completionWithItemsHandler 可能
-         * 永远不来，防双弹标志必须在这里救回，否则下次分享永远弹不出来。
-         * 放在分支级（不限于专窗路径）：两条路的 show_panel 都置位了标志。 */
-        SHARE_PRESENTED.store(0, std::sync::atomic::Ordering::SeqCst);
         crate::append_log(app, "share: check presenting=0 且面板无 window（未挂载或已收起）");
         return;
     }
@@ -942,14 +961,22 @@ static SHARE_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 #[cfg(target_os = "ios")]
 static SHARE_SNAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// 面板是否已弹（防双弹）。
+/// 本次分享请求的代号：`present_items` 每进来一次 +1。
 ///
-/// `snapshot_then_present` 的快照回调与 2.5s 兜底是竞态关系：谁先到谁弹，
-/// 后到的走人。置 1 的唯一入口是 `show_panel` 开头的 swap；清零的出口有三个：
-/// 面板收起（completionWithItemsHandler）、present 被拒（verify_sheet）、
-/// present 失败返回 Err（show_panel 包装层）。不清零下次分享就弹不出来。
+/// **不能再拿「面板当前是否在屏」当防双弹判据**（2026-12-16 22:03 实锤）：
+/// 快照回调先弹了面板，用户 2 秒内点面板外关掉 → completionWithItemsHandler
+/// 把「已弹」标志清 0 → 同一轮 share 的 2.5s 兜底线程醒来看到标志是 0，
+/// 以为快照没回来，拿**已经 release 掉的 items** 再弹一次 → EXC_BAD_ACCESS
+/// 闪退（日志：`面板收起` 同秒紧跟 `快照 2.5s 未回，暗底兜底直接弹面板`，
+/// 随后 `app.start`）。所以防双弹改成按「请求代号」认，面板收起不清零：
+/// 同一轮里快照回调/兜底谁先弹谁把代号记进 `SHARE_SHOWN_SEQ`，另一个看到
+/// 代号相等直接走人；下一轮分享代号本来就变了，照常能弹。
 #[cfg(target_os = "ios")]
-static SHARE_PRESENTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SHARE_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 已经弹过面板的那一轮分享的代号（见 `SHARE_SEQ`）。只在主线程读写。
+#[cfg(target_os = "ios")]
+static SHARE_SHOWN_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// 取（或造）分享专窗。造不了（主窗口没绑 scene）返回 null，调用方退回
 /// 主窗口呈现的老路。
@@ -1039,8 +1066,8 @@ unsafe fn ensure_share_window(base: *mut AnyObject, scr: *mut AnyObject) -> *mut
 /// 面板出现的那一刻底下已是完整的 App 画面，全程没有暗色阶段。
 ///
 /// 兜底：2.5 秒快照没回（WebView 忙 / 页面没渲染完 / 回调失败）就主线程直接
-/// `show_panel`，暗色底顶着——好过纯黑一片。回调与兜底由 `SHARE_PRESENTED`
-/// 防双弹，谁先到谁弹。
+/// `show_panel`，暗色底顶着——好过纯黑一片。回调与兜底按请求代号
+/// `SHARE_SHOWN_SEQ` 防双弹，谁先到谁弹、后到的（哪怕面板已关）都空跑。
 ///
 /// 只读渲染：只往专窗里插视图，主窗口零接触。
 #[cfg(target_os = "ios")]
@@ -1052,27 +1079,28 @@ unsafe fn snapshot_then_present(
     screen_w: f64,
     screen_h: f64,
     extra: String,
+    seq: usize,
 ) {
     use objc2::runtime::AnyClass;
     use objc2::{class, msg_send};
 
     if base.is_null() || pw.is_null() {
-        let _ = show_panel(app, items, base, pw, screen_w, screen_h, extra);
+        let _ = show_panel(app, items, base, pw, screen_w, screen_h, extra, seq);
         return;
     }
     let mvc: *mut AnyObject = msg_send![base, rootViewController];
     if mvc.is_null() {
-        let _ = show_panel(app, items, base, pw, screen_w, screen_h, extra);
+        let _ = show_panel(app, items, base, pw, screen_w, screen_h, extra, seq);
         return;
     }
     let mv: *mut AnyObject = msg_send![mvc, view];
     if mv.is_null() {
-        let _ = show_panel(app, items, base, pw, screen_w, screen_h, extra);
+        let _ = show_panel(app, items, base, pw, screen_w, screen_h, extra, seq);
         return;
     }
     let Some(wk_cls) = AnyClass::get(&CString::new("WKWebView").unwrap_or_default()) else {
         crate::append_log(app, "share: WKWebView 类不在（WebKit 未加载？），暗底兜底");
-        let _ = show_panel(app, items, base, pw, screen_w, screen_h, extra);
+        let _ = show_panel(app, items, base, pw, screen_w, screen_h, extra, seq);
         return;
     };
     /* 在主窗口的视图树里找 WKWebView（wry 的 WebView 挂在根视图下某一层） */
@@ -1103,7 +1131,7 @@ unsafe fn snapshot_then_present(
             app,
             &format!("share: 主窗口里没找到 WKWebView（扫了 {visited} 个视图），暗底兜底"),
         );
-        let _ = show_panel(app, items, base, pw, screen_w, screen_h, extra);
+        let _ = show_panel(app, items, base, pw, screen_w, screen_h, extra, seq);
         return;
     }
 
@@ -1134,6 +1162,7 @@ unsafe fn snapshot_then_present(
                             screen_w,
                             screen_h,
                             extra2,
+                            seq,
                         );
                     });
                 });
@@ -1182,6 +1211,7 @@ unsafe fn snapshot_then_present(
                             screen_w,
                             screen_h,
                             extra2,
+                            seq,
                         );
                     });
                 });
@@ -1192,7 +1222,8 @@ unsafe fn snapshot_then_present(
     crate::append_log(app, "share: 已请求 WebView 快照（拍完再弹面板）");
 
     /* 兜底：2.5 秒快照还没弹（回调没来 / 来了没拍到）就主线程直接弹面板，
-     * 暗色底顶着——好过一直黑着。SHARE_PRESENTED 防双弹，回调先到就是空跑。 */
+     * 暗色底顶着——好过一直黑着。按请求代号防双弹（SHARE_SHOWN_SEQ）：
+     * 本轮只要已经弹过（哪怕已被用户关掉）这里就空跑，绝不拿释放过的 items 再弹。 */
     {
         let app2 = app.clone();
         let items_addr = items as usize;
@@ -1201,13 +1232,13 @@ unsafe fn snapshot_then_present(
         let extra2 = extra;
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(2500));
-            if SHARE_PRESENTED.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+            if SHARE_SHOWN_SEQ.load(std::sync::atomic::Ordering::SeqCst) == seq {
                 return;
             }
             let app3 = app2.clone();
             let extra3 = extra2;
             let _ = app2.run_on_main_thread(move || unsafe {
-                if SHARE_PRESENTED.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+                if SHARE_SHOWN_SEQ.load(std::sync::atomic::Ordering::SeqCst) == seq {
                     return;
                 }
                 crate::append_log(&app3, "share: 快照 2.5s 未回，暗底兜底直接弹面板");
@@ -1219,6 +1250,7 @@ unsafe fn snapshot_then_present(
                     screen_w,
                     screen_h,
                     extra3,
+                    seq,
                 );
             });
         });
