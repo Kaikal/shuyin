@@ -4000,6 +4000,17 @@ fn relay_net_fail(err: &str) -> bool {
 /// * 其余（源秒答「没这首歌」，哪怕风暴信号还在）→ 歌真的没有，跳过这一首，
 ///   别让一首死歌把歌单拖死。
 fn judge_net_storm(streak: usize, err: &str, storm_recent: bool) -> bool {
+    /*
+     * 「取链超时」是没结论（脚本在预算内没答出来），不是「歌没有」：
+     * 不管设备级信号在不在、第几首，都停在原地等网/等重试。
+     *
+     * 2026-12-16 13:18 实锤：三聚合源 9s 预算内被 `pump` 强制收尾，却被报成
+     * 「空地址」（见 srchost::call_handler），判据当成「歌没有」连跳四首；
+     * 修好超时上报后这里也要把它当断网兜住，不能押在 storm_recent 上。
+     */
+    if err.contains("取链超时") {
+        return true;
+    }
     if storm_recent && (err.contains("超时") || relay_net_fail(err)) {
         return true;
     }
@@ -4854,6 +4865,16 @@ fn relay_retry_later(sh: Arc<Shared>, tx: Sender<Cmd>, same: bool) {
         return;
     }
     /*
+     * 记下排这一轮时的「代次」。等待期间只要有人接手了（前端醒来加载并播放：
+     * `Cmd::Play` 会清掉 `ended` 并抬 `load_gen`），这轮自愈就必须作废——
+     * 否则它会按「当前没在播」继续往后接歌，甚至把用户刚暂停的歌顶掉。
+     *
+     * 2026-12-16 13:19 实锤：13:19:41 relay 全废排了 15 秒后的自愈；13:19:47 前端
+     * 醒来加载《朵》并播放，13:19:54 用户按暂停，13:19:55 切后台；13:19:56 自愈
+     * 线程只看 `playing=false` 就把 idx=48《此生过半》当下一首接上并自动出声。
+     */
+    let gen0 = sh.load_gen.load(Ordering::SeqCst);
+    /*
      * 断网等待（`same=true`）要配得上「网断了」：15s×6=90 秒只够电梯门
      * 一开一关，地铁过隧道、进地下车库几分钟很平常（2026-12-14 实测断了
      * 约 20 分钟）——旧预算试满之后彻底沉默，用户打开 App 才续上。
@@ -4878,6 +4899,23 @@ fn relay_retry_later(sh: Arc<Shared>, tx: Sender<Cmd>, same: bool) {
             }
             if sh.index.load(Ordering::SeqCst) == usize::MAX {
                 break; /* 用户停掉了 / 队列被清空 */
+            }
+            /*
+             * 自愈只服务「曲终没接上、仍在等」这一个状态。期间任何人接手过
+             * 都不该再插一脚：
+             *   · `ended` 被清（有 `Cmd::Play` 落地了）或 `load_gen` 变了
+             *     → 前端已经醒来加载/换了别的歌；
+             *   · `pause_at` 有值 → 用户按过暂停（他说了别放）。
+             */
+            if !sh.ended.load(Ordering::SeqCst)
+                || sh.load_gen.load(Ordering::SeqCst) != gen0
+                || sh
+                    .pause_at
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(true)
+            {
+                break;
             }
             #[cfg(target_os = "ios")]
             if sh.want_play.load(Ordering::SeqCst)
@@ -5726,6 +5764,12 @@ mod tests {
         assert!(!judge_net_storm(2, dead_song, true));
         /* 形状三：纯网络词（DNS 失败）——老判据：连 3 首才按断网；
          * 但设备级信号在场时不用等 3 首。 */
+        /* 形状二·补：超时但有明确「取链超时」字样（预算到点被强收）→ 没结论，
+         * 哪怕风暴信号不在、只废了 1 首，也不能当「歌没有」往后跳。
+         * 2026-12-16 13:18 就是三聚合源全「取链超时」被误报成「空地址」连跳四首。 */
+        let timed_out = "轻量音源: 音质 128k: 当前歌曲未找到可播链接：wwwweb:kg:128k: HTTP 410；星海音乐源: 音质 flac: 取链超时；星澜聚合音源 (StellarWave): 音质 flac: 取链超时；杰翔聚合音源: 音质 flac: 取链超时";
+        assert!(judge_net_storm(1, timed_out, false));
+        assert!(judge_net_storm(1, timed_out, true));
         let net_err = "星海音乐源: Dns Failed: resolve dns name 'api.xinghai.com:443' failed";
         assert!(!judge_net_storm(1, net_err, false));
         assert!(judge_net_storm(3, net_err, false));

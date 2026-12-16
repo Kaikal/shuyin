@@ -125,7 +125,14 @@ unsafe fn present(app: &tauri::AppHandle, text: &str) -> Result<(), String> {
      *
      * 参数一律写 `&*ptr`：objc2 只给 `&T` / `&mut T` 实现了 `Encode`，裸
      * `*mut AnyObject` **不能**直接当参数用（接收者可以）。 */
-    let items: *mut AnyObject = msg_send![class!(NSMutableArray), array];
+    /* **必须是 alloc+init（持有 +1），不能用 `NSMutableArray array`**：
+     * 后者是 autorelease 的，present 现在是异步延后（先拍快照/再弹），
+     * 等 show_panel 真正跑起来时当前 autorelease pool 早已排空 → items 变成
+     * 野指针，initWithActivityItems: 直接 EXC_BAD_ACCESS。batch22 真机闪退
+     * 就死在「快照垫底 ok」之后、`share: geom` 之前。所有权在
+     * show_panel_inner 里 initWithActivityItems: 之后还给 UIKit（release）。 */
+    let items: *mut AnyObject = msg_send![class!(NSMutableArray), alloc];
+    let items: *mut AnyObject = msg_send![items, init];
     let _: () = msg_send![items, addObject: &*text_obj];
     present_items(app, items)
 }
@@ -236,7 +243,9 @@ unsafe fn present_image(app: &tauri::AppHandle, path: &str, text: &str) -> Resul
         return Err("图片读不出来".into());
     }
 
-    let items: *mut AnyObject = msg_send![class!(NSMutableArray), array];
+    /* 同 present()：必须 +1 持有，等异步 show_panel 用完后由它释放给 UIKit */
+    let items: *mut AnyObject = msg_send![class!(NSMutableArray), alloc];
+    let items: *mut AnyObject = msg_send![items, init];
     let _: () = msg_send![items, addObject: &*img];
     /*
      * **不再把 text 当成第二个 activity item。**
@@ -536,6 +545,11 @@ unsafe fn show_panel_inner(
         initWithActivityItems: &*items,
         applicationActivities: None::<&AnyObject>
     ];
+    /* items 是我们 alloc+init 的 +1 引用（见 present / present_image）：
+     * initWithActivityItems: 已经让控制器持有它用到的内容，这里把我们的
+     * 那一份还掉，避免每分享一次就漏一张全屏快照的内存。
+     * 失败（av 为 null）也照样 release：不留野引用、不泄漏。 */
+    let _: () = msg_send![items, release];
     if av.is_null() {
         return Err("分享面板建不起来".into());
     }
@@ -1115,7 +1129,7 @@ unsafe fn snapshot_then_present(
 
     /* 回调块：completionHandler 是异步调用的，必须用堆块（RcBlock），
      * 栈块（StackBlock）出了这个函数就死了。ObjC 侧在注册时会 copy 一份。
-     * 回调在主线程执行，垫完图直接弹面板。 */
+     * 回调里只垫图记账，弹面板走「线程 + run_on_main_thread」调度（见下）。 */
     let pw_addr = pw as usize;
     let items_addr = items as usize;
     let base_addr = base as usize;
@@ -1128,16 +1142,20 @@ unsafe fn snapshot_then_present(
                 crate::append_log(&app_cb, "share: 快照回调失败（暗底兜底）");
                 let app2 = app_cb.clone();
                 let extra2 = extra_cb.clone();
-                let _ = app_cb.run_on_main_thread(move || {
-                    let _ = show_panel(
-                        &app2,
-                        items_addr as *mut AnyObject,
-                        base_addr as *mut AnyObject,
-                        pw_addr as *mut AnyObject,
-                        screen_w,
-                        screen_h,
-                        extra2,
-                    );
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    let app3 = app2.clone();
+                    let _ = app2.run_on_main_thread(move || {
+                        let _ = show_panel(
+                            &app3,
+                            items_addr as *mut AnyObject,
+                            base_addr as *mut AnyObject,
+                            pw_addr as *mut AnyObject,
+                            screen_w,
+                            screen_h,
+                            extra2,
+                        );
+                    });
                 });
                 return;
             }
@@ -1158,24 +1176,34 @@ unsafe fn snapshot_then_present(
                 return;
             }
             crate::append_log(&app_cb, "share: 快照垫底 ok，弹面板");
-            /* 拍到了：面板出现时底下已是 App 画面，没有暗色过渡。
-             * **present 必须挪出回调**：这个回调跑在 UIKit 快照机制执行的中途，
-             * 在这里 present 会让分享扩展的枚举被打断——面板就成了「只有备忘录」
-             * 的残缺样子（2026-12-15 22:00 截图实锤，batch18 回调路径外 present
-             * 时应用列表是全的）。丢回主线程下一轮 runloop 再弹。 */
+            /* **present 必须彻底离开 WebKit 快照回调的调度栈。**
+             *
+             * batch22 直接在回调里 `run_on_main_thread` 丢回主线程：真机
+             * （iPhone iOS 18.7）2026-12-15 22:41 三连闪退——每次都死在
+             * 「快照垫底 ok」之后 ~1 秒、`share: geom` 之前（append_log 同步
+             * write_all 不丢行 → 弹面板整段没跑完）；四次分享一次幸存，纯竞态。
+             * batch21 在回调栈里直接 present 倒是从不崩（面板残缺是另一回事）。
+             *
+             * 修法走「普通线程 + 60ms + run_on_main_thread」——与 2.5s 兜底
+             * 完全同款，batch20/21 反复验证过的稳定调度形态：present 发生在
+             * WebKit 快照机制完全退场之后的干净 runloop 轮次上。 */
             {
                 let app2 = app_cb.clone();
                 let extra2 = extra_cb.clone();
-                let _ = app_cb.run_on_main_thread(move || {
-                    let _ = show_panel(
-                        &app2,
-                        items_addr as *mut AnyObject,
-                        base_addr as *mut AnyObject,
-                        pw_addr as *mut AnyObject,
-                        screen_w,
-                        screen_h,
-                        extra2,
-                    );
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    let app3 = app2.clone();
+                    let _ = app2.run_on_main_thread(move || {
+                        let _ = show_panel(
+                            &app3,
+                            items_addr as *mut AnyObject,
+                            base_addr as *mut AnyObject,
+                            pw_addr as *mut AnyObject,
+                            screen_w,
+                            screen_h,
+                            extra2,
+                        );
+                    });
                 });
             }
         }

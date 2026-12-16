@@ -966,7 +966,24 @@ fn call_handler(
     pump(ctx, deadline_at);
     let done: bool = ctx.eval("globalThis.__lx_state.done").unwrap_or(false);
     if !done {
-        return Err("处理器没有在预算内返回".into());
+        return Err("取链超时".into());
+    }
+    /*
+     * 预算到点是被 `pump` **强制**置 `done = true` 的：这时 `value` 还是空的，
+     * 以前会被当成「脚本答了空地址」返回 `Ok("")`，于是 relay 拿到的失败串是
+     * 「音质 128k 返回了空地址」——被 `relay_net_fail` 的白名单判成「歌没有」，
+     * 断网/超时也照样往后跳。
+     *
+     * 2026-12-16 13:18 实锤：三聚合源每次都在 9003ms（9s 预算分三档 × 3s）报
+     * 「音质 128k 返回了空地址」，relay 连跳 朵→此生过半→下辈子→春天里 四首，
+     * 又重试一轮再吃四首；用户一打开 App 前台 1.5s 就出链了。
+     *
+     * 超时是「没结论」，不是「没这首歌」：必须报成错，而且带「取链超时」字样，
+     * 让 `relay_fail`/`judge_net_storm` 按断网停原地，别动歌单。
+     */
+    let timed_out: bool = ctx.eval("!!globalThis.__lx_state.timedout").unwrap_or(false);
+    if timed_out {
+        return Err("取链超时".into());
     }
     let err: String = ctx.eval("globalThis.__lx_state.error").unwrap_or_default();
     if !err.is_empty() {
@@ -997,8 +1014,11 @@ fn pump(ctx: &Ctx<'_>, deadline_at: u64) {
             return;
         }
         if wall_ms() >= deadline_at {
-            // 超时也把状态标成已决，免得下一轮读到上一首的残留
-            let _ = ctx.eval::<(), _>("globalThis.__lx_state.done = true");
+            /* 超时也把状态标成已决，免得下一轮读到上一首的残留；
+             * `timedout` 让 `call_handler` 能区分「超时」和「脚本真的答了空地址」 */
+            let _ = ctx.eval::<(), _>(
+                "globalThis.__lx_state.timedout = true; globalThis.__lx_state.done = true",
+            );
             return;
         }
         // 有请求在路上时别睡太久：4ms 一拍能早点把结果交回脚本
@@ -1347,7 +1367,7 @@ const HOST_SHIM: &str = r#"
 (function () {
   var handlers = [];
   globalThis.__lx_handlers = handlers;
-  globalThis.__lx_state = { done: true, value: '', error: '' };
+  globalThis.__lx_state = { done: true, value: '', error: '', timedout: false };
   globalThis.__lx_inited = null;
   globalThis.__lx_logs = [];
   globalThis.self = globalThis;
@@ -1953,7 +1973,7 @@ const HOST_SHIM: &str = r#"
   globalThis.__lx_start = function (payload) {
     /* 上一轮的等待者一律作废：留着只会被这一轮的结果错配掉 */
     waiters = {};
-    globalThis.__lx_state = { done: false, value: '', error: '', waiters: waiters };
+    globalThis.__lx_state = { done: false, value: '', error: '', timedout: false, waiters: waiters };
     var st = globalThis.__lx_state;
     try {
       if (!handlers.length) throw new Error('该音源没有注册 request 处理器');
@@ -2506,6 +2526,32 @@ mod tests {
         assert!(!net_like("音质 320k 返回了空地址"));
         assert!(!net_like("音源未声明支持 wy"));
         assert!(!net_like("脚本正文是空的"));
+    }
+
+    /// 预算到点必须报「取链超时」，不能把空 value 伪装成「音质 X 返回了空地址」。
+    ///
+    /// 2026-12-16 13:18 实锤：三个聚合源每次都在 9s（分三档各 3s）被 pump 强收，
+    /// 却全报「空地址」→ relay 判成「歌没有」连跳四首。这里钉死：超时 = Err(取链超时)，
+    /// 只有脚本真的 resolve 了空串才算「空地址」。
+    #[test]
+    fn handler_timeout_is_not_empty_answer() {
+        let rt = Runtime::new().unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            ctx.eval::<(), _>(HOST_SHIM.as_bytes()).unwrap();
+            ctx.eval::<(), _>(
+                "globalThis.__lx_handlers.push(function(){ return new Promise(function(){}); })",
+            )
+            .unwrap();
+            let r = call_handler(&ctx, &serde_json::json!({}), wall_ms() + 120);
+            assert_eq!(r.unwrap_err(), "取链超时");
+            ctx.eval::<(), _>(
+                "globalThis.__lx_handlers[0] = function(){ return Promise.resolve(''); }",
+            )
+            .unwrap();
+            let ok = call_handler(&ctx, &serde_json::json!({}), wall_ms() + 500);
+            assert_eq!(ok.unwrap(), "");
+        });
     }
 
     /// 设备级网络故障指纹：只认 DNS / TCP 连接层。
