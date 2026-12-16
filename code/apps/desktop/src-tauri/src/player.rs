@@ -67,7 +67,7 @@ fn looks_like_trial(p: &crate::net::ProbeAudio, expect: f64) -> bool {
         || (p.duration <= 0.0 && p.total > 0 && p.total < 1_500_000 && expect >= 120.0)
 }
 
-fn log_line(line: &str) {
+pub(crate) fn log_line(line: &str) {
     let Some(dir) = LOG_DIR.get() else {
         eprintln!("{line}");
         return;
@@ -729,8 +729,17 @@ const PF_PRELOAD_MS: u64 = 600;
 const PF_WAIT_MS: u64 = 2;
 /** 欠载后先用静音撑过这么多个采样，别让每个采样都去敲一次通道 */
 const PF_HOLD: u32 = 192;
-/** 连续欠载这么多轮（≈ 0.85s 静音）就认为流真断了，交给「曲终」逻辑 */
-const PF_MAX_UNDERRUN: u32 = 300;
+/**
+ * 连续欠载多久（按墙钟）才认为流真断了、交给「曲终」逻辑。
+ *
+ * 2026-12-16 21:39 实锤：以前是「300 轮欠载」——每轮吐 PF_HOLD+1 个 f32 采样，
+ * 44.1k 立体声下只有 **0.66 秒**（旧注释写 0.85s 也算错了）。打断后锁屏点播放，
+ * 重建流 seek 到断点，目标分片从网络回来常要 1~3 秒（重新握手/TLS/队列），
+ * 0.66s 就把 sink 判空 → `end short` → 同曲从断点重载 → 又 0.66s 判空，
+ * 每秒断一次，最后「换一条链重取」撞上取链全失败直接停住。
+ * 欠载期间本来就吐静音（渐隐到 0）撑着，不会出杂音，所以直接按秒给余量。
+ */
+const PF_STARVE_MAX_MS: u64 = 12_000;
 /** 欠载边界的淡出/淡入时长（秒）：太短仍有咔哒，太长会削掉正常起音 */
 const PF_FADE_SECS: f32 = 0.006;
 
@@ -749,8 +758,8 @@ struct PrefetchSource {
     sample_rate: u32,
     channels: u16,
     total: Option<Duration>,
-    /// 连续欠载轮数（成功拿到一块就清零）
-    starved: u32,
+    /// 连续欠载的起点（拿到一块就清空）；按墙钟算忍耐，见 PF_STARVE_MAX_MS
+    starve_since: Option<Instant>,
     /// >0 时直接吐静音，不去碰通道（欠载后的冷却采样数）
     hold: u32,
     /**
@@ -842,7 +851,7 @@ impl PrefetchSource {
             sample_rate,
             channels,
             total,
-            starved: 0,
+            starve_since: None,
             hold: 0,
             ramp: 1.0,
             ramp_step: 1.0 / (sample_rate as f32 * PF_FADE_SECS).max(1.0),
@@ -908,15 +917,28 @@ impl Iterator for PrefetchSource {
 
             match got {
                 Some((ep, b)) if ep == self.epoch => {
-                    self.starved = 0;
+                    if let Some(since) = self.starve_since.take() {
+                        log_line(&format!(
+                            "预取欠载恢复：等了 {}ms",
+                            since.elapsed().as_millis()
+                        ));
+                    }
                     self.cur = b;
                 }
                 // seek 之前的残留块：丢掉继续要下一块
                 Some(_) => continue,
                 None => {
-                    self.starved += 1;
-                    if self.starved > PF_MAX_UNDERRUN {
+                    let started = self.starve_since.is_none();
+                    let since = *self.starve_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= Duration::from_millis(PF_STARVE_MAX_MS) {
+                        log_line(&format!(
+                            "预取欠载 {}ms 仍无数据 -> 判流断",
+                            since.elapsed().as_millis()
+                        ));
                         return None; // 真的断了
+                    }
+                    if started {
+                        log_line("预取欠载：等解码/网络数据（吐静音撑住）");
                     }
                     self.hold = PF_HOLD;
                     // 进入欠载：这一采样先按未衰减的斜坡吐出去，后面的 hold 分支持续降
@@ -945,7 +967,7 @@ impl Source for PrefetchSource {
         self.queue.clear();
         self.cur.clear();
         self.idx = 0;
-        self.starved = 0;
+        self.starve_since = None;
         self.hold = 0;
         // 跳到新位置后从静音淡入，避免接缝处的爆音
         self.ramp = 0.0;
@@ -5518,6 +5540,17 @@ mod tests {
             path: None,
             fav: false,
         }
+    }
+
+    /// 欠载忍耐必须按「秒」而不是按轮数：300 轮 × 193 采样 / 44.1k 立体声只有 0.66s，
+    /// 打断后重建流 seek 断点时目标分片常要 1~3s 才回来 → 过去每 0.66s 报一次曲终
+    /// （2026-12-16 21:39 实锤，锁屏点播放 → end → 续播 → end → 换源失败）。
+    #[test]
+    fn underrun_grace_is_seconds_not_fraction() {
+        assert!(
+            PF_STARVE_MAX_MS >= 10_000,
+            "欠载宽限又缩回 {PF_STARVE_MAX_MS}ms，会回到 0.66s 断流的老毛病"
+        );
     }
 
     /// 短曲终（断流）不能再把位置写成时长：进度条跳尾 + silent-end 切歌

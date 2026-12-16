@@ -540,6 +540,9 @@ impl SegStore {
     }
 
     fn mark_failed(&self, idx: u64, err: String) {
+        /* 分片彻底失败只有这一处出口：不记日志的话，「重建流 0.6s 后 end」
+         * 只能靠猜（2026-12-16 21:39 就吃了这个亏，连错因都拿不到）。 */
+        crate::player::log_line(&format!("音频分片 {idx} 拉取失败：{err}"));
         if let Ok(mut g) = self.failed.lock() {
             g.insert(idx, err);
         }
