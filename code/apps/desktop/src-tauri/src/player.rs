@@ -2324,6 +2324,40 @@ impl Player {
                                 }
                             }
                         }
+                        /*
+                         * **sink 已经放空（短曲终/断流后停在断点，没被丢掉）：
+                         * 别拿它直接 play。**
+                         *
+                         * 空 sink 一 `play()` 就会被曲终检测立刻再报一次 `end`
+                         * （位置还在断点、离结尾差得远）；这是同一首的第三/四次
+                         * 报空时，会被当成「连续断流 → 真曲终」自动切下一首
+                         * —— 用户再点一次播放，歌又跳走了。
+                         * 按断点重装一遍当前曲目（走内部 `Cmd::Play`，epoch=0），
+                         * 网络还断着就正常报错停在原地，网络好了就从断点续上。
+                         */
+                        if let Some(s) = sink.as_ref() {
+                            if s.empty() {
+                                let (pos, _) =
+                                    *sh.played.lock().unwrap_or_else(|e| e.into_inner());
+                                let dur = *sh.duration.lock().unwrap_or_else(|e| e.into_inner());
+                                let src = sh.cur_src.lock().ok().and_then(|g| g.clone());
+                                if (dur <= 0.0 || pos + 3.0 < dur) && src.is_some() {
+                                    log_line(&format!(
+                                        "resume on empty sink -> reload at {pos:.1}/{dur:.1}"
+                                    ));
+                                    let _ = tx_self.send(Cmd::Play {
+                                        src: src.unwrap(),
+                                        index: sh.index.load(Ordering::SeqCst),
+                                        duration_hint: dur,
+                                        start_at: pos,
+                                        autoplay: true,
+                                        /* 内部自救：不带代号 */
+                                        epoch: 0,
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
                         if let Some(s) = sink.as_ref() {
                             s.play();
                             *sh.started_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
@@ -2782,8 +2816,21 @@ impl Player {
                              */
                             sh.hold_spent.store(false, Ordering::SeqCst);
                         }
-                        *sh.position_base.lock().unwrap_or_else(|e| e.into_inner()) = dur0;
-                        *sh.played.lock().unwrap_or_else(|e| e.into_inner()) = (dur0, Instant::now());
+                        let idx0 = sh.index.load(Ordering::SeqCst);
+                        let short = dur0 > 45.0 && pos0 + 15.0 < dur0;
+                        /*
+                         * **短曲终（流被掐断）不是真放完：位置钉在断点，绝不甩到末尾。**
+                         *
+                         * 2026-12-16 21:18 实锤：被打断后锁屏点播放，重建出来的流 0.7 秒后
+                         * 因断网报空 → 这里把位置写成 dur0=292 → 锁屏进度条瞬间跑到末尾；
+                         * 接着前端 silent-end 看见「暂停 + 贴在末尾」4 秒后自动切下一首并
+                         * 起播。用户看到的「点播放 → 进度条跑最后 → 打开就暂停 → 跳下一首」
+                         * 三步全由这一行串起来。断流只停断点等重取 / 用户再点播放；只有
+                         * 真曲终才落 dur。
+                         */
+                        let rest_pos = end_resting_pos(short, pos0, dur0);
+                        *sh.position_base.lock().unwrap_or_else(|e| e.into_inner()) = rest_pos;
+                        *sh.played.lock().unwrap_or_else(|e| e.into_inner()) = (rest_pos, Instant::now());
                         *sh.started_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         /*
                          * **定时关闭「播完这首」：曲终就是「播完」的准点。**
@@ -2827,8 +2874,6 @@ impl Player {
                          * 离结尾还差 15 秒以上，就按断流处理，先同曲续播。
                          */
                         {
-                            let idx0 = sh.index.load(Ordering::SeqCst);
-                            let short = dur0 > 45.0 && pos0 + 15.0 < dur0;
                             if short {
                                 let n = {
                                     let mut g = sh.short_end.lock().unwrap_or_else(|e| e.into_inner());
@@ -3999,6 +4044,19 @@ fn relay_net_fail(err: &str) -> bool {
 /// * 纯网络词 + 连 3 首没出声 → 断网（12-09 老判据，storm=false 时兜底）。
 /// * 其余（源秒答「没这首歌」，哪怕风暴信号还在）→ 歌真的没有，跳过这一首，
 ///   别让一首死歌把歌单拖死。
+/// 曲终/断流那一刻，界面与锁屏卡应该停在哪儿。
+///
+/// 真曲终 → 钉在时长（dur）；短曲终（流被掐断，pos 离结尾还差 15 秒以上）→
+/// 必须钉在断点 pos。写成 dur 会让进度条瞬间到末尾，还会触发前端
+/// `silent-end`（暂停 + 贴末尾 4 秒）自动切下一首。
+fn end_resting_pos(short: bool, pos: f64, dur: f64) -> f64 {
+    if short {
+        pos
+    } else {
+        dur
+    }
+}
+
 fn judge_net_storm(streak: usize, err: &str, storm_recent: bool) -> bool {
     /*
      * 「取链超时」是没结论（脚本在预算内没答出来），不是「歌没有」：
@@ -5460,6 +5518,15 @@ mod tests {
             path: None,
             fav: false,
         }
+    }
+
+    /// 短曲终（断流）不能再把位置写成时长：进度条跳尾 + silent-end 切歌
+    /// 都是它引出来的（2026-12-16 21:18 实锤）。
+    #[test]
+    fn short_end_rests_at_breakpoint_not_duration() {
+        assert_eq!(end_resting_pos(true, 67.15, 292.0), 67.15);
+        assert_eq!(end_resting_pos(false, 292.0, 292.0), 292.0);
+        assert_eq!(end_resting_pos(false, 66.5, 292.0), 292.0);
     }
 
     /// 前端约定：items 按播放顺序排，第一项是当前这首。

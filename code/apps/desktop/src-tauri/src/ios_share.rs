@@ -465,7 +465,6 @@ unsafe fn show_panel(
     let r = show_panel_inner(app, items, base, pw, screen_w, screen_h, extra);
     if r.is_err() {
         SHARE_PRESENTED.store(0, std::sync::atomic::Ordering::SeqCst);
-        SHARE_LIVE.store(0, std::sync::atomic::Ordering::SeqCst);
     }
     r
 }
@@ -625,10 +624,8 @@ unsafe fn show_panel_inner(
     let blk = block2::StackBlock::new(
         move |_act: *mut AnyObject, _done: i8, _items: *mut AnyObject, _err: *mut AnyObject| {
             /* 面板收起：防双弹标志清零，下次分享还能弹。
-             * 无条件清——非专窗老路（pw_addr=0）也要清，show_panel 两条路都置位了。
-             * 快照定时刷新一并停掉。 */
+             * 无条件清——非专窗老路（pw_addr=0）也要清，show_panel 两条路都置位了。 */
             SHARE_PRESENTED.store(0, std::sync::atomic::Ordering::SeqCst);
-            SHARE_LIVE.store(0, std::sync::atomic::Ordering::SeqCst);
             if pw_addr != 0 {
                 unsafe {
                     let pw2 = pw_addr as *mut AnyObject;
@@ -650,12 +647,10 @@ unsafe fn show_panel_inner(
         animated: true,
         completion: None::<&AnyObject>
     ];
-    /* 面板起来了：开快照定时刷新——背后是「活的」App 画面（用户需求）。
-     * 只挂专窗路径；present 被拒/面板收起时 SHARE_LIVE 清零，循环自己退场。 */
-    if !pw.is_null() {
-        SHARE_LIVE.store(1, std::sync::atomic::Ordering::SeqCst);
-        start_live_refresh(app);
-    }
+    /* 面板背后的画面**定格**：只在弹出前拍一张静态快照当底。
+     * 2026-12-16 21:21 用户反馈：之前每秒重拍换图，看起来一卡一卡的，不好看 ——
+     * 「分享的时候后面还是暂停吧」。定时刷新（SHARE_LIVE / start_live_refresh）
+     * 已整段撤掉，别再往回加。 */
     /*
      * **面板到底挂上去没有**——只记日志，不当失败判据。
      *
@@ -819,10 +814,8 @@ unsafe fn verify_sheet(app: &tauri::AppHandle, av: *mut AnyObject) {
         }
         /* present 被拒（或面板已被正常收走）= completionWithItemsHandler 可能
          * 永远不来，防双弹标志必须在这里救回，否则下次分享永远弹不出来。
-         * 放在分支级（不限于专窗路径）：两条路的 show_panel 都置位了标志。
-         * 快照定时刷新一并停掉。 */
+         * 放在分支级（不限于专窗路径）：两条路的 show_panel 都置位了标志。 */
         SHARE_PRESENTED.store(0, std::sync::atomic::Ordering::SeqCst);
-        SHARE_LIVE.store(0, std::sync::atomic::Ordering::SeqCst);
         crate::append_log(app, "share: check presenting=0 且面板无 window（未挂载或已收起）");
         return;
     }
@@ -957,17 +950,6 @@ static SHARE_SNAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 /// present 失败返回 Err（show_panel 包装层）。不清零下次分享就弹不出来。
 #[cfg(target_os = "ios")]
 static SHARE_PRESENTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// 快照定时刷新开关：面板弹出置 1，面板收起/present 被拒清 0。开着时后台
-/// 线程每 ~1.1s 让 WebView 重拍一张快照换上去——面板背后就是「活的」App
-/// 画面（唱片转动、歌词滚动看得到）。用户需求「能实现最好」，实现成本低。
-#[cfg(target_os = "ios")]
-static SHARE_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// 主窗口里的 WKWebView 地址（重拍快照用）。`snapshot_then_present` 找到就
-/// 记下，App 生命周期内不变；没找到（早退兜底路径）保持 0，定时刷新自会跳过。
-#[cfg(target_os = "ios")]
-static SHARE_WK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// 取（或造）分享专窗。造不了（主窗口没绑 scene）返回 null，调用方退回
 /// 主窗口呈现的老路。
@@ -1124,8 +1106,6 @@ unsafe fn snapshot_then_present(
         let _ = show_panel(app, items, base, pw, screen_w, screen_h, extra);
         return;
     }
-    /* 记下 WebView 地址：面板开着时定时刷新快照（start_live_refresh）用它 */
-    SHARE_WK.store(found as usize, std::sync::atomic::Ordering::SeqCst);
 
     /* 回调块：completionHandler 是异步调用的，必须用堆块（RcBlock），
      * 栈块（StackBlock）出了这个函数就死了。ObjC 侧在注册时会 copy 一份。
@@ -1248,8 +1228,8 @@ unsafe fn snapshot_then_present(
 /// 把一张快照图落到专窗底层：已垫过就换图（`setImage:`，无闪烁），没垫过就
 /// 建 `UIImageView` 插到最底层。主线程调用；成功返回 true。
 ///
-/// 定时刷新（`start_live_refresh`）与首次垫图共用这里——换图而非换视图，
-/// 避免每秒插拔 `UIImageView` 带来的闪烁和内存抖动。
+/// 每次分享首次垫图走这里；已垫过就换图（`setImage:`，无闪烁），
+/// 避免反复插拔 `UIImageView` 带来的闪烁和内存抖动。
 #[cfg(target_os = "ios")]
 unsafe fn apply_snapshot_image(v: *mut AnyObject, img: *mut AnyObject) -> bool {
     use objc2::{class, msg_send};
@@ -1282,73 +1262,4 @@ unsafe fn apply_snapshot_image(v: *mut AnyObject, img: *mut AnyObject) -> bool {
     let _: () = msg_send![v, insertSubview: &*iv, atIndex: 0i64];
     SHARE_SNAP.store(iv as usize, std::sync::atomic::Ordering::SeqCst);
     true
-}
-
-/// 面板开着期间每 ~1.1s 让 WebView 重拍一张快照换上去——面板背后就是「活的」
-/// App 画面：唱片转动、歌词滚动都看得到（用户需求「能实现最好」）。
-///
-/// 结构：后台线程只负责节拍，每拍把「重拍快照」丢回主线程执行——WKWebView
-/// 的所有 API 只许主线程碰。`takeSnapshotWithConfiguration` 的完成块里换图
-/// （`apply_snapshot_image`），面板收起（`SHARE_LIVE` 清零）后循环自己退场。
-/// `RcBlock` 是 ！Send，所以必须在 `run_on_main_thread` 的闭包**内部**创建，
-/// 不能在线程里建好再搬进去。
-#[cfg(target_os = "ios")]
-fn start_live_refresh(app: &tauri::AppHandle) {
-    use objc2::msg_send;
-    use objc2::runtime::AnyObject;
-
-    let app_bg = app.clone();
-    std::thread::spawn(move || {
-        /* 先睡一拍再动手：present 转场（0.35s）期间没必要抢 */
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-        loop {
-            if SHARE_LIVE.load(std::sync::atomic::Ordering::SeqCst) == 0
-                || SHARE_PRESENTED.load(std::sync::atomic::Ordering::SeqCst) == 0
-            {
-                break;
-            }
-            let app_tick = app_bg.clone();
-            let r = app_bg.run_on_main_thread(move || unsafe {
-                let wk = SHARE_WK.load(std::sync::atomic::Ordering::SeqCst) as *mut AnyObject;
-                if wk.is_null() {
-                    return;
-                }
-                let pw = SHARE_WIN.load(std::sync::atomic::Ordering::SeqCst) as *mut AnyObject;
-                if pw.is_null() {
-                    return;
-                }
-                let vc: *mut AnyObject = msg_send![pw, rootViewController];
-                if vc.is_null() {
-                    return;
-                }
-                let v: *mut AnyObject = msg_send![vc, view];
-                if v.is_null() {
-                    return;
-                }
-                let v_addr = v as usize;
-                let handler = block2::RcBlock::new(
-                    move |img: *mut AnyObject, _err: *mut AnyObject| {
-                        unsafe {
-                            if img.is_null() {
-                                return;
-                            }
-                            if SHARE_LIVE.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-                                return;
-                            }
-                            let v2 = v_addr as *mut AnyObject;
-                            let _ = apply_snapshot_image(v2, img);
-                        }
-                    },
-                );
-                let _: () = msg_send![wk,
-                    takeSnapshotWithConfiguration: None::<&AnyObject>,
-                    completionHandler: &*handler
-                ];
-            });
-            if r.is_err() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1100));
-        }
-    });
 }
