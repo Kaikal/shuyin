@@ -647,6 +647,21 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   /** 本轮连续失败次数（成功出声/取链成功即清零）：跳满一整圈还不行就停，别无限跳 */
   const pullFail = useRef(0)
   /**
+   * **自动跳歌的连跳护栏**（2026-12-17 10:59 实锤之后加的）。
+   *
+   * 引擎死掉时「sending on a closed channel」每首 1 秒一次，salvage 一首
+   * 重试一次就 skip，一秒一首连环吃了 26 首，整片歌从没播过——每首都有自己的
+   * `rescue`/`pullFail` 计数，谁也管不到「整体在连环跳」这个形状。
+   * 这里数的是「还没出声就又跳了一首」：连跳 6 首就熔断停手 + 明说。
+   * 只有真的出声（见 playing effect）、用户停止或重新点名才解锁，
+   * 时间窗过了不自动恢复——系统性故障不会自己好，自动恢复只会再来一轮。
+   */
+  const skipBurst = useRef({ n: 0, halted: false })
+  /** 系统性故障（引擎没起来 / 通道关闭）：
+   * 不是「这首没货」，skip 只会把整张歌单吃空。识别到就停手明说。 */
+  const isFatalReason = (reason: string) =>
+    /closed channel|音频输出|引擎未就绪/i.test(reason)
+  /**
    * 这一轮「已经确认放不了」的曲目（`trackKey`）。
    *
    * 兜底跳转靠它避开：一首失败 → 跳下一首；下一首也失败 → 再跳，
@@ -754,6 +769,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const resumeIntent = useCallback(() => {
     autoCancel.current = false
     bumpEpoch()
+    /* 用户重新点名 = 新的开始：连跳护栏解锁（熔断不是给「人主动操作」用的） */
+    skipBurst.current = { n: 0, halted: false }
     /*
      * 用户重新点名播放：把之前标死的曲目放出来重试。
      *
@@ -3800,6 +3817,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     if (snapshot.playing) {
       pullFail.current = 0
       rescue.current = { key: '', n: 0 }
+      /* 连跳护栏也解锁：这首出声说明机器是活的，之前的跳都是正常的死歌跳 */
+      skipBurst.current = { n: 0, halted: false }
       /* 出声了就说明这首能放：歌词位上那句「加载失败」必须当场撤掉 */
       setTrackError(null)
       /*
@@ -3852,6 +3871,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     /* 用户主动停止：兜底这套「标死 / 自救」记录全部作废，下一次点歌是全新的开始 */
     deadKeys.current.clear()
     rescue.current = { key: '', n: 0 }
+    skipBurst.current = { n: 0, halted: false }
     stall.current = { key: '', pos: -1, at: 0, n: 0 }
     errSeen.current = { key: '', text: '', at: 0 }
     /*
@@ -4061,6 +4081,28 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       const t = rest.queue[rest.index]
       if (!t) { cur = rest; continue }
       if (deadKeys.current.has(trackKey(t))) { jumped += 1; cur = rest; continue }
+      /*
+       * **连跳护栏**：这一首「确认放不了」要跳去下一首时先记一笔。
+       * 15 秒窗口内连跳 6 首 = 不是歌的问题，是我们自己的系统性故障
+       * （引擎死了 / 全部取链通道断掉），照这个节奏会把整张歌单吃空。
+       * 一旦熔断就不随窗口自愈，只有真的出声（playing effect 清零）或
+       * 用户停止/重新点名才解锁——见 `skipBurst` 注释。
+       */
+      {
+        const b = skipBurst.current
+        if (!b.halted) {
+          b.n += 1
+          if (b.n >= 6) {
+            b.halted = true
+            void bridge.trace(`skip 连跳熔断 n=${b.n} reason=${reason}`)
+            setLastError('连续多首都没放出来，已停止自动切歌；恢复后点播放重试')
+            return
+          }
+        } else {
+          void bridge.trace(`skip 熔断生效 reason=${reason}`)
+          return
+        }
+      }
       lastPlayedIndex.current = rest.index
       loadedRef.current = trackKey(t)
       resumePos.current = 0
@@ -4097,6 +4139,18 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     if (!here) return
     /** 用户最后一下是「停」：不许自作主张再出声 */
     if (autoCancel.current) return
+    /*
+     * **系统性故障先拦住**（2026-12-17 10:59 实锤）：
+     * 播放引擎没起来时 `play_url` 每次都报「sending on a closed channel」，
+     * 取链全是好的——如果照下面的两段式走，每一首都会 retry 一次再 skip，
+     * 一秒一首把歌单吃空。这不是「这首没货」，一次 skip 都不该发生。
+     * 停下来明说，等引擎恢复（原生侧建流失败会自动重试）或用户重开应用。
+     */
+    if (isFatalReason(reason)) {
+      void bridge.trace(`salvage halt idx=${here.index} why=${reason}`)
+      setLastError('播放引擎没有起来，暂停自动切歌；重新打开应用可恢复')
+      return
+    }
     /*
      * 「失败的那首」和「界面高亮的那首」可能已经不是同一首了。
      *

@@ -21,8 +21,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { LocalTrack } from '@shuyin/core'
-import type { CommentPage, SongComment } from '@shuyin/lx-provider'
-import { apiFor, platformName, songOf } from '../lib/online'
+import type { CommentPage, SearchSong, SongComment } from '@shuyin/lx-provider'
+import { apiFor, onlineId, platformName, songOfAsync } from '../lib/online'
 import { IconClose, IconRefresh } from './icons'
 
 const PAGE = 20
@@ -256,7 +256,23 @@ function CommentRow({ c, loadReplies }: {
 }
 
 export function Comments({ track }: { track: LocalTrack }) {
-  const song = songOf(track.id)
+  /*
+   * 注册表是**异步**从存档里读出来的（冷启动点开播放页就点评论的那一瞬，
+   * boot 还没完成），所以取歌必须走 `songOfAsync`——和播放路径同一个坑，
+   * 那边早修过了（见 online.ts 的注释）：同步的 `songOf` 返回 undefined 时
+   * 界面显示「本地歌曲没有平台评论」，请求根本没发出去（2026-12-16 实锤：
+   * 日志里一条 mcomment 请求都没有，用户看到的评论全是空的）。
+   * 三态：undefined = 还在查注册表；null = 查完真没有；有值 = 在线曲目。
+   */
+  const [song, setSong] = useState<SearchSong | null | undefined>(undefined)
+  useEffect(() => {
+    let alive = true
+    setSong(undefined)
+    void songOfAsync(track.id).then(s => {
+      if (alive) setSong(s ?? null)
+    })
+    return () => { alive = false }
+  }, [track.id])
   const api = song ? apiFor(song.source) : undefined
   const supported = !!api?.getComments
 
@@ -307,9 +323,23 @@ export function Comments({ track }: { track: LocalTrack }) {
   /* 换歌立刻重来：不清空的话会先显示上一首的评论，看着像「评论错位」 */
   useEffect(() => {
     setList([]); setHot([]); setTotal(0); setPage(1); setHasMore(false); setError(null)
-    if (supported) load(1, false)
-  }, [track.id, supported, load])
+    /*
+     * 注册表还没查回来（song 三态见组件顶部）时这里自然不 load；
+     * 另外要确认 song 就是这一首——换歌瞬间 render 里 song 还是上一首的
+     * （异步 setSong 还没生效），不比对 id 会朝上一首白白发一发请求。
+     */
+    if (supported && song && onlineId(song) === track.id) load(1, false)
+  }, [track.id, supported, load, song])
 
+  /* 还在查注册表：给个加载态，别闪「暂不支持评论」（song 三态见上） */
+  if (song === undefined) {
+    return (
+      <div className="cm-loading">
+        <span className="sr-ring sm" aria-hidden="true"><i /><i /><i /></span>
+        <span>正在读取评论…</span>
+      </div>
+    )
+  }
   if (!song) {
     return <div className="cm-empty">本地歌曲没有平台评论</div>
   }

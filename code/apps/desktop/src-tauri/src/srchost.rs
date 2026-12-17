@@ -323,8 +323,34 @@ fn device_net_dead(e: &str) -> bool {
     NEEDLES.iter().any(|n| e.contains(n))
 }
 
+/// 最近一次「任意 HTTP 请求拿到完整应答」的时刻（墙钟毫秒，0 = 没有过）。
+///
+/// 4xx/5xx 也算——`HTTP 410` 说明 DNS、TCP、TLS、HTTP 全链路都是通的，
+/// 只是那台服务器说「没这首歌」。这是「网到底活没活着」的铁证，专门用来
+/// 防设备级信号被单个死域名污染（2026-12-17 实锤：`yy.zddyr.top` 域名早死，
+/// 每 30 秒刷一次 DNS 失败，把 NET_STORM_AT 一直顶在 90 秒窗口里，网明明
+/// 通着，relay 却把「歌没有」判成断网，同一首死歌原地重试 24 分钟不放歌）。
+pub(crate) static HTTP_OK_AT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// 最近 `window_ms` 毫秒内有任意 HTTP 请求拿到过完整应答？
+///
+/// 这是「网络活着」的正向证据：只要有一条请求收到了应答（哪怕 4xx），
+/// 「设备断网」就不成立——断网时一条应答都不会有。
+pub(crate) fn net_alive_recent(window_ms: u64) -> bool {
+    let at = HTTP_OK_AT.load(std::sync::atomic::Ordering::SeqCst);
+    at > 0 && wall_ms().saturating_sub(at) < window_ms
+}
+
 /// 最近 `window_ms` 毫秒内出现过设备级网络故障？
+///
+/// **被网络活着的铁证一票否决**：最近 30 秒内有任意 HTTP 应答完成，
+/// 说明 DNS/TCP/HTTP 全通，所谓「设备级故障」必然是单个死域名在刷屏
+/// （见 HTTP_OK_AT 注释），不能当断网证据用。
 pub(crate) fn net_storm_recent(window_ms: u64) -> bool {
+    if net_alive_recent(30_000) {
+        return false;
+    }
     let at = NET_STORM_AT.load(std::sync::atomic::Ordering::SeqCst);
     at > 0 && wall_ms().saturating_sub(at) < window_ms
 }
@@ -1287,9 +1313,16 @@ fn http_bridge(req: &str, jar: &HashMap<String, String>, log: &LogFn) -> String 
     };
 
     let resp = match resp {
-        Ok(v) => v,
+        Ok(v) => {
+            /* 拿到完整应答 = 网络活着的铁证（4xx/5xx 也算），见 HTTP_OK_AT */
+            HTTP_OK_AT.store(wall_ms(), std::sync::atomic::Ordering::SeqCst);
+            v
+        }
         // 4xx/5xx 也是「正常响应」：脚本要读 body 里的 error_code
-        Err(ureq::Error::Status(_, v)) => v,
+        Err(ureq::Error::Status(_, v)) => {
+            HTTP_OK_AT.store(wall_ms(), std::sync::atomic::Ordering::SeqCst);
+            v
+        }
         Err(e) => {
             /*
              * 失败必须留痕：带上 host 和耗时。

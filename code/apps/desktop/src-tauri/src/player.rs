@@ -1498,13 +1498,38 @@ impl Player {
         let tx_self = tx.clone();
 
         std::thread::spawn(move || {
-            let mut stream = match OutputStreamBuilder::open_default_stream() {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("音频输出初始化失败：{e}");
-                    return;
+            /*
+             * 建流失败**必须重试，不能让线程死掉**（2026-12-17 10:59 实锤）：
+             *
+             * iOS 杀掉挂起进程后重启的那次冷启动（日志同秒 `setActive 失败：
+             * Session activation failed`），`open_default_stream()` 失败 →
+             * 线程 `return` → rx drop → 此后**每一次** `play_url` 都报
+             * 「sending on a closed channel」，前端 salvage 把它当「这首歌没货」
+             * 一秒一首连环 skip 了 26 首，整片歌从没播过 —— 用户看到的
+             * 「放着放着就停了」。取链全是好的（pick 正常），死的只是输出。
+             *
+             * 所以这里永不放弃：前 10 次 3 秒一试，之后 15 秒一试。
+             * rx 活着，通道就永远不关；session 恢复后总能建成。
+             * 每次失败都要 log_line 留痕——以前只 eprintln，日志里一行都没有，
+             * 只能靠「closed channel」倒推。
+             */
+            let mut stream = None;
+            for attempt in 1u32.. {
+                match OutputStreamBuilder::open_default_stream() {
+                    Ok(v) => {
+                        stream = Some(v);
+                        break;
+                    }
+                    Err(e) => {
+                        log_line(&format!(
+                            "音频输出初始化失败(第{attempt}次)：{e}，{}秒后重试",
+                            if attempt < 10 { 3 } else { 15 }
+                        ));
+                        std::thread::sleep(Duration::from_secs(if attempt < 10 { 3 } else { 15 }));
+                    }
                 }
-            };
+            }
+            let mut stream = stream.expect("建流循环只在成功后 break");
             // stream 必须活在线程内；drop 日志别往 stderr 刷（后台应用看着像出错）
             stream.log_on_drop(false);
             /*
@@ -4053,19 +4078,6 @@ fn relay_net_fail(err: &str) -> bool {
     crate::srchost::net_like(err) || err.contains("冷却中")
 }
 
-/// 「取链失败 → 要不要按断网处理（停在原地等网，不往后跳）」的判据。
-///
-/// 纯函数方便单测；`storm_recent` = 设备级信号（最近 90s 内发生过 DNS 解析
-/// 失败 / TCP 连接超时，`srchost::net_storm_recent` 的结果）。
-///
-/// * **设备级信号 + 「超时」或网络词 → 哪怕只废了 1 首也按断网处理**。
-///   关键词是「超时」：网活着时源答「没有这首歌」是**秒答**的，错误串里
-///   不会出现超时；等满预算才废的串是半死网络里的话，不能当数——2026-12-14
-///   21:47 实锤（见 relay_fail 里的注释），batch19 的 streak>=2 在「断网后
-///   第一首就废」时漏了，用户锁屏拖进度条亲眼看着歌被跳掉。
-/// * 纯网络词 + 连 3 首没出声 → 断网（12-09 老判据，storm=false 时兜底）。
-/// * 其余（源秒答「没这首歌」，哪怕风暴信号还在）→ 歌真的没有，跳过这一首，
-///   别让一首死歌把歌单拖死。
 /// 曲终/断流那一刻，界面与锁屏卡应该停在哪儿。
 ///
 /// 真曲终 → 钉在时长（dur）；短曲终（流被掐断，pos 离结尾还差 15 秒以上）→
@@ -4079,16 +4091,49 @@ fn end_resting_pos(short: bool, pos: f64, dur: f64) -> f64 {
     }
 }
 
-fn judge_net_storm(streak: usize, err: &str, storm_recent: bool) -> bool {
-    /*
-     * 「取链超时」是没结论（脚本在预算内没答出来），不是「歌没有」：
-     * 不管设备级信号在不在、第几首，都停在原地等网/等重试。
-     *
-     * 2026-12-16 13:18 实锤：三聚合源 9s 预算内被 `pump` 强制收尾，却被报成
-     * 「空地址」（见 srchost::call_handler），判据当成「歌没有」连跳四首；
-     * 修好超时上报后这里也要把它当断网兜住，不能押在 storm_recent 上。
-     */
-    if err.contains("取链超时") {
+/// 这一轮错误串里，有没有哪个源给了**确定性结论**「这首歌没货」。
+///
+/// 与「超时 / DNS / 连接」不同——那些是「没答上来」，这个是「答了：没有」。
+/// 判定细节见 `judge_net_storm`。
+fn hard_no_answer(err: &str) -> bool {
+    err.contains("未找到可播链接")
+        || err.contains("没有返回播放地址")
+        || err.contains("接口没有返回播放地址")
+        || err.contains("没有找到歌名、歌手和版本一致的备用歌曲")
+        || err.contains("HTTP 410")
+        || err.contains("返回了空地址")
+}
+
+/// 「取链失败 → 要不要按断网处理（停在原地等网，不往后跳）」的判据。
+///
+/// 纯函数方便单测。三个证据：
+/// · `storm_recent` = 设备级信号（`srchost::net_storm_recent`，已被「最近有
+///   HTTP 应答完成」一票否决——死域名刷 DNS 失败不再算数）；
+/// · `net_alive` = 最近 30s 有任意 HTTP 请求拿到过完整应答
+///   （`srchost::net_alive_recent`，4xx 也算——能应答就证明网是通的）；
+/// · `hard` = 错误串里有源**明确答了「这首歌没货」**（`hard_no_answer`）。
+///
+/// * **硬结论 + 网络活着 → 歌没有，跳过这一首。**
+///   2026-12-17 09:57 实锤（停歌 24 分钟的元凶）：《同床知己 (幸福版)》轻量
+///   音源**秒答**「HTTP 410 / 没有返回播放地址 / 没有备用歌曲」（酷狗酷我
+///   服务器都正常应答了 = 网是通的），星海/杰翔两个半死源却每次拖满预算报
+///   「取链超时」，死域名 yy.zddyr.top 一直刷 DNS 失败把断网信号顶在窗口里
+///   ——batch23 的「取链超时一律停原地」被这两个噪音劫持，同一首死歌原地
+///   重试 37 次，把整个歌单堵死。反过来，真断网时一条 HTTP 应答都不会有
+///   （net_alive=false），硬结论不算数，照旧停在原地。
+/// * **「取链超时」且没有硬结论 → 没结论，停原地。**
+///   2026-12-16 13:18 实锤：三聚合源 9s 预算内被 `pump` 强制收尾（修好上报后
+///   报「取链超时」），没有任何源答过「没货」——可能就是网断了，等重试。
+///   （有硬结论时这条不拦——上面 net_alive && hard 已放行走「跳过」路线。）
+/// * 设备级信号 + 「超时」或网络词 → 哪怕只废了 1 首也按断网处理
+///   （2026-12-14 21:47 实锤的老判据，storm_recent 现在已自带活网否决）。
+/// * 纯网络词 + 连 3 首没出声 → 断网（12-09 老判据兜底）。
+fn judge_net_storm(streak: usize, err: &str, storm_recent: bool, net_alive: bool) -> bool {
+    let hard = hard_no_answer(err);
+    if net_alive && hard {
+        return false;
+    }
+    if err.contains("取链超时") && !hard {
         return true;
     }
     if storm_recent && (err.contains("超时") || relay_net_fail(err)) {
@@ -4850,7 +4895,12 @@ fn relay_fail(
      * 照旧往后跳，用户锁屏拖进度条亲眼看着歌被跳掉。DNS 都解析不了的时刻，
      * 「歌没有」的判定不能当数。
      */
-    let net_storm = judge_net_storm(streak, err, crate::srchost::net_storm_recent(90_000));
+    let net_storm = judge_net_storm(
+        streak,
+        err,
+        crate::srchost::net_storm_recent(90_000),
+        crate::srchost::net_alive_recent(30_000),
+    );
     if net_storm {
         log_line(&format!(
             "relay 连续 {streak} 首没出声（{err}）：按断网处理，停在原地不往后跳"
@@ -5845,40 +5895,73 @@ mod tests {
 
     /// 「取链失败 → 按断网还是按歌没有」的判据（`judge_net_storm`）。
     ///
-    /// 三种真实形状，全部来自真机日志（2026-12-09 / 2026-12-14）：
+    /// 形状全部来自真机日志（2026-12-09 / 12-14 / 12-16 / 12-17）：
     #[test]
     fn net_storm_judgment() {
-        /* 形状一：设备断网（21:47 实锤串）——轻量源秒答了「未找到可播链接
-         * HTTP 410」，聚合源全是「取链超时」，且 90s 内 DNS 风暴确凿。
+        /* 形状一：真断网（2026-12-14 21:47 实锤串）——轻量源秒答了「未找到可播
+         * 链接 HTTP 410」，聚合源全是「取链超时」，90s 内 DNS 风暴确凿，
+         * 且**没有任何 HTTP 应答完成**（net_alive=false）。
          * streak=1（前一首本地文件刚播成功清了零）也必须按断网处理。 */
         let dead_net = "音质 128k: 当前歌曲未找到可播链接：kg-mobile:128k: 酷狗 playInfo 没有返回播放地址；wwwweb:kg:128k: HTTP 410；星海音乐源: 取链超时；星澜聚合音源 (StellarWave): 取链超时；杰翔聚合音源: 取链超时";
         assert!(
-            judge_net_storm(1, dead_net, true),
-            "设备级断网信号 + 超时：第一首就该按断网处理（batch19 漏的形状）"
+            judge_net_storm(1, dead_net, true, false),
+            "设备级断网信号 + 超时 + 无 HTTP 应答：第一首就该按断网处理"
+        );
+        /* 形状一·补（2026-12-17 09:57 实锤，同一形状、相反结论）：《同床知己
+         * (幸福版)》轻量源秒答「HTTP 410 / 没有返回播放地址 / 没有备用歌曲」
+         * （酷狗酷我服务器都正常应答了 = 网是通的），星海/杰翔拖满预算报
+         * 「取链超时」，死域名 yy.zddyr.top 刷 DNS 失败把风暴信号顶在窗口里。
+         * 网活着（net_alive=true）+ 有源明确答「没货」→ 歌没有，跳过这一首——
+         * batch26 原地重试同一首 37 次、停歌 24 分钟就是死在这个形状上。 */
+        assert!(
+            !judge_net_storm(1, dead_net, true, true),
+            "网活着 + 硬结论：歌没有，跳过去，别把歌单堵死"
         );
         /* 形状二：网活着但歌真的没有——源全部**秒答**空地址，串里没有超时。
          * 就算某个源域名 DNS 挂了（风暴信号还在），也照旧跳过这一首，
          * 别让一首死歌把歌单拖死。 */
         let dead_song = "音质 128k: 当前歌曲未找到可播链接：kg-mobile:128k: 酷狗 playInfo 没有返回播放地址；wwwweb:kg:128k: HTTP 410；星海音乐源: 音质 128k 返回了空地址；星澜聚合音源 (StellarWave): 音质 128k 返回了空地址";
-        assert!(!judge_net_storm(1, dead_song, true));
-        assert!(!judge_net_storm(2, dead_song, true));
-        /* 形状三：纯网络词（DNS 失败）——老判据：连 3 首才按断网；
+        assert!(!judge_net_storm(1, dead_song, true, false));
+        assert!(!judge_net_storm(2, dead_song, true, true));
+        /* 形状三：只有超时、没有任何硬结论（2026-12-16 13:18 的形状——修好
+         * call_handler 上报后三个聚合源全「取链超时」）→ 没结论，停在原地等重试，
+         * 不能当「歌没有」往后跳。 */
+        let all_timeout = "星海音乐源: 音质 flac: 取链超时；星澜聚合音源 (StellarWave): 音质 flac: 取链超时；杰翔聚合音源: 音质 flac: 取链超时";
+        assert!(judge_net_storm(1, all_timeout, false, false));
+        assert!(judge_net_storm(1, all_timeout, false, true));
+        /* 形状四：纯网络词（DNS 失败）——老判据：连 3 首才按断网；
          * 但设备级信号在场时不用等 3 首。 */
-        /* 形状二·补：超时但有明确「取链超时」字样（预算到点被强收）→ 没结论，
-         * 哪怕风暴信号不在、只废了 1 首，也不能当「歌没有」往后跳。
-         * 2026-12-16 13:18 就是三聚合源全「取链超时」被误报成「空地址」连跳四首。 */
-        let timed_out = "轻量音源: 音质 128k: 当前歌曲未找到可播链接：wwwweb:kg:128k: HTTP 410；星海音乐源: 音质 flac: 取链超时；星澜聚合音源 (StellarWave): 音质 flac: 取链超时；杰翔聚合音源: 音质 flac: 取链超时";
-        assert!(judge_net_storm(1, timed_out, false));
-        assert!(judge_net_storm(1, timed_out, true));
         let net_err = "星海音乐源: Dns Failed: resolve dns name 'api.xinghai.com:443' failed";
-        assert!(!judge_net_storm(1, net_err, false));
-        assert!(judge_net_storm(3, net_err, false));
-        assert!(judge_net_storm(1, net_err, true));
+        assert!(!judge_net_storm(1, net_err, false, false));
+        assert!(judge_net_storm(3, net_err, false, false));
+        assert!(judge_net_storm(1, net_err, true, false));
         /* 12-09 老判据不受影响：storm=false 时连 3 首 + 网络词 */
         assert!(judge_net_storm(
             3,
             "杰翔聚合音源: Connection Failed: Connect error: connection timed out",
+            false,
             false
+        ));
+    }
+
+    /// 硬结论识别（`hard_no_answer`）：轻量源的四种「明确答了没货」都要认，
+    /// 且不能被聚合源的「取链超时」片段带偏（12-17 实锤串是混着的）。
+    #[test]
+    fn hard_no_answer_shapes() {
+        assert!(hard_no_answer(
+            "轻量音源: 音质 128k: 当前歌曲未找到可播链接：wwwweb:kg:128k: HTTP 410"
+        ));
+        assert!(hard_no_answer(
+            "kg-mobile:128k: 酷狗 playInfo 没有返回播放地址；星海音乐源: 取链超时"
+        ));
+        assert!(hard_no_answer(
+            "same-song:kuwo-direct:128k: 没有找到歌名、歌手和版本一致的备用歌曲"
+        ));
+        assert!(hard_no_answer("星海音乐源: 音质 128k 返回了空地址"));
+        /* 只有超时/网络词 = 没结论，不算硬结论 */
+        assert!(!hard_no_answer("星海音乐源: 取链超时；杰翔聚合音源: 取链超时"));
+        assert!(!hard_no_answer(
+            "星海音乐源: Dns Failed: resolve dns name 'api.xinghai.com:443' failed"
         ));
     }
 }
