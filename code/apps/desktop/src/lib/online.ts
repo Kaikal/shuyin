@@ -1608,11 +1608,15 @@ type LaneWin =
 /**
  * 拿这首歌的搜索信息；注册表里没有就按歌名/歌手重搜一次并**按队列 id 写回**。
  *
- * 注册表只保留最近 300 条，队列里的老歌会被挤出去。取链和取歌词都需要这份
+ * 注册表只保留最近 [REG_KEEP] 条，队列里的老歌会被挤出去。取链和取歌词都需要这份
  * 信息（歌词要 `songmid`），所以两条路都要过这一关——以前只有取链做了兜底，
  * 结果「歌能响但歌词是空的」，而且冷启动必现。
+ *
+ * **评论面板也要走这里**（2026-12-18 实锤）：用户洛雪歌单里的歌大都是几天前
+ * 导入的，早被后续搜索/播放活动挤出注册表——歌能响（播放路径过 ensureSong），
+ * 评论却直接 `songOfAsync` 查空显示「本地歌曲没有平台评论」，请求根本没发。
  */
-async function ensureSong(track: LocalTrack, bail?: () => void): Promise<SearchSong | null> {
+export async function ensureSong(track: LocalTrack, bail?: () => void): Promise<SearchSong | null> {
   const hit = songOf(track.id) ?? await songOfAsync(track.id)
   if (hit) return hit
   const found = await findSongByTrack(track, bail)

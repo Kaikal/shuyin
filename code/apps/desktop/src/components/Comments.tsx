@@ -22,7 +22,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { LocalTrack } from '@shuyin/core'
 import type { CommentPage, SearchSong, SongComment } from '@shuyin/lx-provider'
-import { apiFor, onlineId, platformName, songOfAsync } from '../lib/online'
+import { apiFor, ensureSong, onlineId, platformName } from '../lib/online'
 import { IconClose, IconRefresh } from './icons'
 
 const PAGE = 20
@@ -257,18 +257,17 @@ function CommentRow({ c, loadReplies }: {
 
 export function Comments({ track }: { track: LocalTrack }) {
   /*
-   * 注册表是**异步**从存档里读出来的（冷启动点开播放页就点评论的那一瞬，
-   * boot 还没完成），所以取歌必须走 `songOfAsync`——和播放路径同一个坑，
-   * 那边早修过了（见 online.ts 的注释）：同步的 `songOf` 返回 undefined 时
-   * 界面显示「本地歌曲没有平台评论」，请求根本没发出去（2026-12-16 实锤：
-   * 日志里一条 mcomment 请求都没有，用户看到的评论全是空的）。
-   * 三态：undefined = 还在查注册表；null = 查完真没有；有值 = 在线曲目。
+   * 取歌必须过 `ensureSong`（含按歌名/歌手重搜的兜底），不能只查注册表——
+   * 注册表只留最近 1500 条，歌单里搁置几天的老歌早被挤出去了：歌能响
+   * （播放路径走 ensureSong），评论却查空显示「本地歌曲没有平台评论」，
+   * 请求根本没发出去（2026-12-18 实锤，batch28 之后用户再报「有的歌评论空」）。
+   * 三态：undefined = 还在查（含重搜）；null = 查完真没有；有值 = 在线曲目。
    */
   const [song, setSong] = useState<SearchSong | null | undefined>(undefined)
   useEffect(() => {
     let alive = true
     setSong(undefined)
-    void songOfAsync(track.id).then(s => {
+    void ensureSong(track).then(s => {
       if (alive) setSong(s ?? null)
     })
     return () => { alive = false }
