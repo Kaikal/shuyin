@@ -9,7 +9,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/version-1.0.4-blue.svg)](https://shuyin.pages.dev/#download)
+[![Version](https://img.shields.io/badge/version-1.0.5-blue.svg)](https://shuyin.pages.dev/#download)
 [![License](https://img.shields.io/github/license/Kaikal/shuyin)](https://github.com/Kaikal/shuyin/blob/main/LICENSE)
 [![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB.svg)](https://tauri.app/)
 [![React](https://img.shields.io/badge/React-19-61DAFB.svg)](https://react.dev/)
@@ -431,6 +431,14 @@ python code/apps/site/tools/publish-gitee.py   # 上传安装包至 Gitee Releas
 界面「关于」中显示的是原生 `app_version`，无需手动填写。发布后需同步 `code/apps/site/downloads.json` 与更新清单 `version.json`（tag 格式为 `v<版本>`）。
 
 ## 更新日志
+
+**1.0.5**（2026-12-19）
+
+- 修复 iOS 后台/锁屏播放一会儿就停、自动接下一首失败：后台接歌不再原地重复同一批歌，取链超时不再被误判成断网，进程被系统回收后重开自动续播
+- 后台断网或弱网恢复后自动续播同一首；等待重试期间回到前台按播放会立即重试当前曲，不再被吞掉
+- 新增歌曲分享卡片与原平台链接、iOS 系统分享面板；歌单广场、评论与锁屏歌词同步改进
+- 修复 QQ 音乐搜索请求失败 500；修复洛雪歌单里酷狗歌曲取不到评论与歌词
+- 版本号统一为 1.0.5，应用内更新保持强制更新
 
 **1.0.4**（2026-12-06）
 

@@ -1,16 +1,19 @@
 {
-  "version": "1.0.4",
-  "android": "1.0.4",
-  "car": "1.0.4",
-  "date": "2026-12-06",
+  "version": "1.0.5",
+  "android": "1.0.5",
+  "car": "1.0.5",
+  "date": "2026-12-19",
   "notes": [
-    "部分安卓机型上「歌自己停了、按播放也没反应」：播放器在准备阶段卡死时，25 秒内自动识别、换源重载，后台也会接上下一首",
-    "弱网缓冲不会被误判成卡死：断网恢复后照常续播；换歌、停止时也不会再被卡死的播放器拖住"
+    "修复 iOS 后台/锁屏播放一会儿就停、自动接下一首失败：后台接歌不再原地重复同一批歌，取链超时不再被误判成断网，进程被系统回收后重开自动续播",
+    "后台断网或弱网恢复后自动续播同一首；等待重试期间回到前台按播放会立即重试当前曲，不再被吞掉",
+    "新增歌曲分享卡片与原平台链接、iOS 系统分享面板；歌单广场、评论与锁屏歌词同步改进",
+    "修复 QQ 音乐搜索请求失败 500；修复洛雪歌单里酷狗歌曲取不到评论与歌词",
+    "版本号统一为 1.0.5，应用内更新保持强制更新"
   ],
   "url": "https://shuyin.pages.dev/#download",
-  "android_url": "https://gitee.com/ghpgitee/shuyin-update/releases/download/v1.0.4/shuyin-android-1.0.4.apk",
-  "android_url_alt": "https://github.com/Kaikal/shuyin/releases/download/v1.0.4/shuyin-android-1.0.4.apk",
-  "car_url": "https://gitee.com/ghpgitee/shuyin-update/releases/download/v1.0.4/shuyin-car-1.0.4.apk",
-  "car_url_alt": "https://github.com/Kaikal/shuyin/releases/download/v1.0.4/shuyin-car-1.0.4.apk",
+  "android_url": "https://gitee.com/ghpgitee/shuyin-update/releases/download/v1.0.5/shuyin-android-1.0.5.apk",
+  "android_url_alt": "https://github.com/Kaikal/shuyin/releases/download/v1.0.5/shuyin-android-1.0.5.apk",
+  "car_url": "https://gitee.com/ghpgitee/shuyin-update/releases/download/v1.0.5/shuyin-car-1.0.5.apk",
+  "car_url_alt": "https://github.com/Kaikal/shuyin/releases/download/v1.0.5/shuyin-car-1.0.5.apk",
   "force": true
 }
