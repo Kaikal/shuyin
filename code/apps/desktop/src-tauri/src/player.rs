@@ -1339,6 +1339,30 @@ pub struct Shared {
     /// 但引擎还在放上一首，`sh.index` 还没动。这期间用户再按一次下一曲，
     /// 不能还从旧下标算，否则两下只前进一首、中间那首被跳过。
     pub relay_target: AtomicUsize,
+    /// relay 这一轮已经试到第几首（失败后下一轮从这里**往后**接）。
+    ///
+    /// 2026-12-18 实锤的死循环：relay 对 idx=17/18/19/20 四首连续失败，
+    /// 整轮全废时把 `relay_target` 清成 MAX；15 秒后 `relay_retry_later`
+    /// 从 `sh.index`（最后成功出声的 16）重新算，于是又取 17→18→19→20，
+    /// 每轮 51 秒、永远不往前挪一步。用户听到的就是「播一会儿就停，
+    /// 停了再也不动」。游标记住「试到哪儿了」，下一轮从它往后接。
+    ///
+    /// 只在 relay 失败链里用：成功出声 / 用户重新点歌 / 换队列都会清掉，
+    /// 不会把用户按的「下一曲」带偏。
+    pub relay_cursor: AtomicUsize,
+    /// 当前有几条 relay 取链线程还在飞（0 = 没有）。
+    ///
+    /// 8 秒看门狗原来不管 relay 死活就立 `ended`，前端一看立刻 `advance` +
+    /// `startLoad`，和原生同时取链——日志里 9 秒预算还没回来，8 秒就抢跑了。
+    /// 有了这个计数，看门狗只在「确实没有 relay 在跑」时才交棒。
+    pub relay_inflight: AtomicUsize,
+    /// 这一轮「取链全废 → 等一会儿再试」已经排过几轮（跨轮次持久）。
+    ///
+    /// 以前 `relay_retrying` 每轮结束都复位，`relay_retry_later` 的
+    /// 12×30s / 6×15s 预算形同虚设：`relay_dir` 一起线程就返回 true，
+    /// 循环立刻 break，失败后再排下一轮，永远试不完。这个计数让「试满就停」
+    /// 真的生效，避免后台无限打平台。
+    pub relay_rounds: AtomicUsize,
     /// 最近播过的那几首的音源（index → 直链/本地路径），给锁屏「上一曲」用。
     ///
     /// 上一曲的目标歌刚刚还在响，它那条地址我们已经拿到过（预告表递来的，
@@ -1411,6 +1435,9 @@ impl Default for Shared {
             rebuild_at: AtomicU64::new(0),
             rebuilding: AtomicBool::new(false),
             relay_target: AtomicUsize::new(usize::MAX),
+            relay_cursor: AtomicUsize::new(usize::MAX),
+            relay_inflight: AtomicUsize::new(0),
+            relay_rounds: AtomicUsize::new(0),
             recent_src: Mutex::new(Vec::new()),
             rebind_at: Mutex::new(None),
             dead_streak: AtomicUsize::new(0),
@@ -1427,6 +1454,15 @@ struct RebuildGuard<'a>(&'a AtomicBool);
 impl Drop for RebuildGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// relay 取链线程的「在飞」计数守卫：任何出口（正常回来 / 提前作废 / panic）
+/// 都保证把 `relay_inflight` 减回去，否则 8 秒看门狗会永远以为还有 relay 在跑。
+struct RelayGuard(Arc<Shared>);
+impl Drop for RelayGuard {
+    fn drop(&mut self) {
+        self.0.relay_inflight.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1821,8 +1857,10 @@ impl Player {
                                 sh.index.store(index, Ordering::SeqCst);
                                 /* 记下这首的地址：锁屏「上一曲」要立刻切回来，别再等取链 */
                                 remember_src(&sh, index, src.clone());
-                                /* 声音已经换到这首：挂起的 relay 目标作废 */
+                                /* 声音已经换到这首：挂起的 relay 目标 / 失败游标 / 重试轮数都作废 */
                                 sh.relay_target.store(usize::MAX, Ordering::SeqCst);
+                                sh.relay_cursor.store(usize::MAX, Ordering::SeqCst);
+                                sh.relay_rounds.store(0, Ordering::SeqCst);
                                 sh.remote.store(remote, Ordering::SeqCst);
                                 *sh.track.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
 
@@ -1890,6 +1928,7 @@ impl Player {
                                     /* 出声了：「断网等待」结束（快照里那个标清掉，
                                      * 回前台自动续播的资格只属于真正在等网的时刻） */
                                     crate::resume::mark_net_wait(false);
+                                    crate::resume::mark_stalled(false);
                                     /*
                                      * 真的出声了才记历史：加载失败的那一首不该出现在
                                      * 「最近播放」里（和前端那条口径一致）。
@@ -1993,14 +2032,23 @@ impl Player {
                                 /* 用户自己点的那首失败：前端会提示并重试，不参与计数 */
                                 0
                             };
+                            /*
+                             * 和 `judge_net_storm` 同一把尺子：网活着时的超时
+                             * 不算断网——否则连续三首拉流超时（某个 CDN/域名
+                             * 慢）会把整条队列钉在原地等「网」，其实换一首/换源
+                             * 就能放。
+                             */
                             let net_storm = auto_chain
                                 && streak >= NET_STREAK_MAX
-                                && crate::srchost::net_like(&msg);
+                                && crate::srchost::net_like(&msg)
+                                && !crate::srchost::net_alive_recent(30_000);
                             if net_storm {
                                 log_line(&format!(
                                     "play 失败 idx={index} 连续 {streak} 首没出声：停在原地等网"
                                 ));
                                 sh.ended.store(true, Ordering::SeqCst);
+                                crate::resume::mark_net_wait(true);
+                                crate::resume::mark_stalled(false);
                                 relay_retry_later(sh.clone(), tx_self.clone(), true);
                             } else if expired
                                 && allow_rebind(&sh, index)
@@ -2139,6 +2187,7 @@ impl Player {
                          */
                         if hold {
                             crate::resume::mark_net_wait(false);
+                            crate::resume::mark_stalled(false);
                         }
                         if let Some(s) = sink.as_ref() {
                             s.pause();
@@ -2345,9 +2394,33 @@ impl Player {
                          * `relay_target != MAX` 正好就是「换歌挂起中」：取到链的
                          * `Cmd::Play` 会把它清掉并自动起播，这里什么都不用做。
                          */
-                        if sh.relay_target.load(Ordering::SeqCst) != usize::MAX {
-                            log_line("resume ignored: waiting for next track");
-                            continue;
+                        let pend = sh.relay_target.load(Ordering::SeqCst);
+                        if pend != usize::MAX {
+                            if sh.relay_inflight.load(Ordering::SeqCst) > 0 {
+                                log_line("resume ignored: waiting for next track");
+                                continue;
+                            }
+                            /*
+                             * 挂着目标、但没有取链线程在飞 = 上一轮已经失败、
+                             * 正在等 `relay_retry_later` 的 15/30 秒。用户按了
+                             * 播放就是「我现在就要听」：立刻重试这一首，不能让
+                             * Resume 被一个停着不动的目标长期吞掉（用户点播放
+                             * 毫无反应，只能干等重试）。
+                             */
+                            log_line(&format!(
+                                "resume: 等重试中的目标 idx={pend} 立即重试"
+                            ));
+                            /*
+                             * 用户明确点了播放：暂停记号当场清掉（否则自愈线程
+                             * 醒来看到 `pause_at` 有值就收手，重试一次后又停）。
+                             */
+                            *sh.pause_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            sh.relay_target.store(pend, Ordering::SeqCst);
+                            if relay_dir(&sh, &tx_self, 0, Dir::Next, true, true) {
+                                continue;
+                            }
+                            /* 链里连这一首都没有：清掉目标退回普通 resume */
+                            sh.relay_target.store(usize::MAX, Ordering::SeqCst);
                         }
                         *sh.pause_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         /* 用户要听了：状态式保活重新生效，额度也重新给满 */
@@ -2754,7 +2827,13 @@ impl Player {
                      * 必须在音频线程里写——前端 JS 后台冻着的时候它那条根本跑不到，
                      * 而「被杀前最后几秒」恰恰只有这里在跑（内部按 3 秒节流）。
                      */
-                    {
+                    /*
+                     * 换歌取链挂起期间不写断点：此刻 `index` 还是旧歌，`duration`
+                     * 已被 `HaltForSwitch` / `Cmd::Play` 换成新歌提示值，位置也被
+                     * 归零，写出去就是一份「旧下标 + 新时长」的畸形快照。
+                     * 保留上一份有效进度比写坏它有用得多。
+                     */
+                    if sh.relay_target.load(Ordering::SeqCst) == usize::MAX {
                         let (p, _) = *sh.played.lock().unwrap_or_else(|e| e.into_inner());
                         let dur_s = *sh.duration.lock().unwrap_or_else(|e| e.into_inner());
                         crate::resume::note(sh.index.load(Ordering::SeqCst), p, dur_s, playing);
@@ -3058,28 +3137,77 @@ impl Player {
                              * 前端唯一能用的「卡死检测」要求 `playing=true`——谁都
                              * 不管，用户听到的就是「放着放着停了」。
                              *
-                             * 8 秒还没接上就把 `ended` 立起来：
-                             *   · 前端活着 → 它看到 `ended` 立刻走完整兜底（三级
-                             *     取链 + 换源 + 跳下一首），比干等原生快得多；
-                             *   · 前端被冻 → 醒来那一帧也能看到 `ended`，不会傻等。
-                             * 真接上了 `Cmd::Play` 会把 `ended` 清掉，两边不打架。
+                             * 看门狗不能抢跑：
+                             *   · 2026-12-18 日志：relay 还在取链（12s 预算），
+                             *     8 秒就 `end: relay 8s 没接上 -> 立 ended 交给前端`，
+                             *     前端立刻 `advance` + `startLoad`，和原生同时取链
+                             *     ——两边的结果互相顶掉，用户听到的是「切歌卡一下
+                             *     又停」；而且 `ended` 抢先置位会把还在飞的 relay
+                             *     结果作废，白烧一轮预算。
+                             *   · 所以现在看门狗**先看 `relay_inflight`**：有取链
+                             *     线程在跑就继续等（每 2 秒看一次，最多 24 秒）；等它
+                             *     真回来（成功会出声 / 失败会自己走 relay_fail 的重试
+                             *     或立 ended）。只有既没在飞、又没出声、也没人接手，
+                             *     才由看门狗补一个 `ended` 交棒。
                              */
                             let sh3 = sh.clone();
                             let gen3 = sh.load_gen.load(Ordering::SeqCst);
                             let idx3 = sh.index.load(Ordering::SeqCst);
                             std::thread::spawn(move || {
-                                std::thread::sleep(std::time::Duration::from_secs(8));
-                                if sh3.load_gen.load(Ordering::SeqCst) != gen3 {
+                                for _ in 0..12 {
+                                    std::thread::sleep(std::time::Duration::from_secs(2));
+                                    if sh3.load_gen.load(Ordering::SeqCst) != gen3 {
+                                        return;
+                                    }
+                                    if sh3.playing.load(Ordering::SeqCst) {
+                                        return;
+                                    }
+                                    if sh3.index.load(Ordering::SeqCst) != idx3 {
+                                        return;
+                                    }
+                                    /*
+                                     * relay 已经自己收尾（`relay_fail` 立了 ended 并排了
+                                     * 重试）：不用再补刀，也别把看门狗跑成空转。
+                                     */
+                                    if sh3.ended.load(Ordering::SeqCst) {
+                                        return;
+                                    }
+                                    /* relay 还在取链 / 探活：别和它抢 */
+                                    if sh3.relay_inflight.load(Ordering::SeqCst) > 0 {
+                                        continue;
+                                    }
+                                    /*
+                                     * relay 线程刚把 `Cmd::Play` 塞进通道、还没被音频
+                                     * 线程取走：挂起目标仍在（`Cmd::Play` 开头才清），
+                                     * 这时候补一刀 `ended` 会让前端抢先去换歌。
+                                     */
+                                    if sh3.relay_target.load(Ordering::SeqCst) != usize::MAX {
+                                        continue;
+                                    }
+                                    /*
+                                     * 没有在飞的 relay、也没出声：可能是 relay 刚
+                                     * 失败并已自己置了 ended / 排了重试。已置就
+                                     * 不用重复；没置才补一刀交棒。
+                                     */
+                                    if !sh3.ended.swap(true, Ordering::SeqCst) {
+                                        log_line("end: relay 24s 没接上且无在飞取链 -> 立 ended 交给前端");
+                                    }
                                     return;
                                 }
-                                if sh3.playing.load(Ordering::SeqCst) {
-                                    return;
+                                /*
+                                 * 24 秒还没走完正常退出：至少说明 relay 一直在飞；
+                                 * 若此刻没有在飞取链，还是补一刀交棒，避免静音。
+                                 */
+                                if sh3.relay_inflight.load(Ordering::SeqCst) == 0
+                                    && sh3.load_gen.load(Ordering::SeqCst) == gen3
+                                    && sh3.index.load(Ordering::SeqCst) == idx3
+                                    && !sh3.playing.load(Ordering::SeqCst)
+                                    && !sh3.ended.swap(true, Ordering::SeqCst)
+                                {
+                                    log_line("end: relay 24s 看门狗兜底 -> 立 ended 交给前端");
+                                } else {
+                                    log_line("end: relay 看门狗超时（24s 仍有取链在飞）");
                                 }
-                                if sh3.index.load(Ordering::SeqCst) != idx3 {
-                                    return;
-                                }
-                                sh3.ended.store(true, Ordering::SeqCst);
-                                log_line("end: relay 8s 没接上 -> 立 ended 交给前端");
                             });
                             continue;
                         }
@@ -3150,6 +3278,9 @@ impl Player {
          */
         self.shared.auto.store(-1, Ordering::SeqCst);
         self.shared.relayed.store(-1, Ordering::SeqCst);
+        /* 前端/用户发起的新一次播放：整轮失败的自愈预算重新给满 */
+        self.shared.relay_rounds.store(0, Ordering::SeqCst);
+        self.shared.relay_cursor.store(usize::MAX, Ordering::SeqCst);
         /*
          * 发出去之前就把「最新代号」抬起来：音频线程可能正卡在上一条的建流里，
          * 等它抬头看这一条时，这里已经是最新值——它就能立刻作废。
@@ -3180,6 +3311,8 @@ impl Player {
          * 都按旧下标算的，留着会让「上一曲」跳到新队列里一首不相干的歌。
          */
         self.shared.relay_target.store(usize::MAX, Ordering::SeqCst);
+        self.shared.relay_cursor.store(usize::MAX, Ordering::SeqCst);
+        self.shared.relay_rounds.store(0, Ordering::SeqCst);
         if let Ok(mut v) = self.shared.recent_src.lock() {
             v.clear();
         }
@@ -3449,7 +3582,18 @@ impl Player {
          * `Cmd::Play` 会看 `audio_interrupted` 决定要不要重建；`route_flapped`
          * 留给下一轮真正的 resume。
          */
-        if self.shared.relay_target.load(Ordering::SeqCst) != usize::MAX {
+        let pending = self.shared.relay_target.load(Ordering::SeqCst);
+        if pending != usize::MAX {
+            if self.shared.relay_inflight.load(Ordering::SeqCst) > 0 {
+                return self.shared.has_sink.load(Ordering::SeqCst);
+            }
+            /*
+             * 等重试中的目标（没有在飞取链）：用户点播放 = 现在就重试这一首。
+             * 以前这里一律直接 return，等待窗口里点播放毫无反应（被吞掉），
+             * 用户只能干等 15/30 秒一轮的自愈。
+             */
+            crate::srchost::clear_health_cooldown();
+            let _ = self.tx.send(Cmd::Resume);
             return self.shared.has_sink.load(Ordering::SeqCst);
         }
         /*
@@ -4121,25 +4265,46 @@ fn hard_no_answer(err: &str) -> bool {
 ///   ——batch23 的「取链超时一律停原地」被这两个噪音劫持，同一首死歌原地
 ///   重试 37 次，把整个歌单堵死。反过来，真断网时一条 HTTP 应答都不会有
 ///   （net_alive=false），硬结论不算数，照旧停在原地。
-/// * **「取链超时」且没有硬结论 → 没结论，停原地。**
+/// * **「取链超时」且没有硬结论 → 只有 `net_alive=false` 才停原地。**
 ///   2026-12-16 13:18 实锤：三聚合源 9s 预算内被 `pump` 强制收尾（修好上报后
-///   报「取链超时」），没有任何源答过「没货」——可能就是网断了，等重试。
-///   （有硬结论时这条不拦——上面 net_alive && hard 已放行走「跳过」路线。）
-/// * 设备级信号 + 「超时」或网络词 → 哪怕只废了 1 首也按断网处理
-///   （2026-12-14 21:47 实锤的老判据，storm_recent 现在已自带活网否决）。
-/// * 纯网络词 + 连 3 首没出声 → 断网（12-09 老判据兜底）。
+///   报「取链超时」），没有任何源答过「没货」——真断网时就是等重试。
+///   但 2026-12-18 同一形状发生在**网活着**时（前台 1 秒出链）：那是脚本/域名
+///   慢或挂了，不是断网；再按断网处理就会原地钉死一首歌（四脚本全超时 →
+///   停在原地不往后跳，永远不换源）。所以 `net_alive=true` 时这条不成立，
+///   交给 `relay_fail` 换源 / 往后接。
+/// * 设备级信号 + 「超时」或网络词 → 同样要 `net_alive=false`（活网时死域名
+///   刷 DNS 是噪音，不能把「歌没有」带成「网断了」）。
+/// * 纯网络词 + 连 3 首没出声 → 断网（12-09 老判据兜底，同样只在 `!net_alive`）。
 fn judge_net_storm(streak: usize, err: &str, storm_recent: bool, net_alive: bool) -> bool {
     let hard = hard_no_answer(err);
     if net_alive && hard {
         return false;
     }
+    /*
+     * **网活着时的纯超时不是断网。**
+     *
+     * 2026-12-18 日志：relay 对 idx=20 的四个脚本全是「取链超时」，
+     * `judge_net_storm` 的 `取链超时 && !hard` 分支不看 `net_alive`，
+     * 直接判成断网 → 停在原地只重试同一首、永不换源/跳下一首；可同一时刻
+     * 网是通的（前台 30 秒后同一首 1 秒出链）。这类超时是某个脚本/域名慢或
+     * 挂了，应该**换源 / 往后接**，不该把整条队列钉死在一首上。
+     * 只有 `net_alive=false`（最近 30 秒一条完整 HTTP 应答都没有）才算真断网。
+     */
+    if net_alive && err.contains("取链超时") {
+        return false;
+    }
     if err.contains("取链超时") && !hard {
         return true;
     }
-    if storm_recent && (err.contains("超时") || relay_net_fail(err)) {
+    /*
+     * 设备级断网信号 / 连 3 首失败这两条老判据同样要服从 `net_alive`：
+     * 活网时死域名刷 DNS 失败（`yy.zddyr.top`）或个别域名超时是噪音，
+     * 不该让「歌没有」被判成「网断了」。
+     */
+    if !net_alive && storm_recent && (err.contains("超时") || relay_net_fail(err)) {
         return true;
     }
-    streak >= NET_STREAK_MAX && relay_net_fail(err)
+    streak >= NET_STREAK_MAX && relay_net_fail(err) && !net_alive
 }
 
 /// 取链失败后最多往后跳几首再试（连跳三首都废，就当这轮真没得放了）
@@ -4169,9 +4334,15 @@ const LIVE_CAP: &str = "flac";
 /// 代价只是「重载后头 4 秒内一次迟到的旧请求也可能被执行」——旧前端已经死了，
 /// 不会真有迟到的请求。
 const EPOCH_RESET_GRACE_MS: u64 = 4_000;
-/// 全失败之后自愈重试：次数与间隔（6 次 × 15 秒 ≈ 一分半的断网容错）
+/// 全失败之后自愈重试：轮数（跨轮次累计，不再是每轮重开的假预算）与间隔。
+///
+/// · 非断网（歌/源此刻没货）：6 轮 × 15 秒 ≈ 一分半；
+///   每轮最多往后试 4 首（`RELAY_SKIP_MAX + 1`），不会把整张歌单在后台吃空；
+/// · 断网等待：12 轮 × 30 秒 ≈ 6 分钟（地铁过隧道 / 进车库够用）。
 const RELAY_RETRY_MAX: usize = 6;
 const RELAY_RETRY_SECS: u64 = 15;
+/// 断网等待的最大自愈轮数（原 12×30s 的预算，现在靠持久计数真正生效）
+const RELAY_NET_RETRY_MAX: usize = 12;
 
 /// 曲终兜底：直链表空了，**原生自己现场取链**接下一首。
 ///
@@ -4695,22 +4866,26 @@ fn relay_dir(
     let sh2 = sh.clone();
     let tx2 = tx.clone();
     let gen = sh.load_gen.load(Ordering::SeqCst);
+    sh.relay_inflight.fetch_add(1, Ordering::SeqCst);
     std::thread::spawn(move || {
+        /* 线程退出（含提前 return / panic）自动把在飞计数减回去 */
+        let _relay_guard = RelayGuard(sh2.clone());
         /*
-         * 9s：这是**整条链**的等待上限。
+         * 12s：这是**整条链**的等待上限。
          *
-         * 2026-12-05 从 15s 收到 9s。锁屏点「下一曲」时用户能立刻感到这段等待
-         * ——旧歌还在响、卡上已经换了名，看着就像「点了没反应」。而
-         * `srchost` 那边已经改成每档均分预算、单请求 5 秒，9 秒足够把
-         * 主档位 + 降档都试一遍；再久就是这条链本身有问题，早点认输
-         * 往后跳一首，比死磕一首强。
+         * 2026-12-05 从 15s 收到 9s；2026-12-18 的日志又把它加回 12s：
+         * 9s 在三档音质（请求档 + 320k + 128k）之间每档只剩 3 秒，四个脚本
+         * 全在「取链超时」边界上回不来，而前台同一首 1 秒就拿到链。多给
+         * 3 秒让主档位把正常慢请求跑完，比「全部超时 → 整轮判废」划算。
+         * 看门狗已经改成等 relay 真回来再交棒（见 `relay_inflight`），
+         * 不会再出现 8 秒抢跑、和这里同时取链的打架。
          */
         let q = crate::srchost::cap_quality(&item.quality, LIVE_CAP);
         log_line(&format!(
             "relay 取链 idx={} \"{}\" q={q}",
             item.index, item.title
         ));
-        let r = host.resolve(&scripts, &item.platform, &q, &raw, &cookies, 9_000);
+        let r = host.resolve(&scripts, &item.platform, &q, &raw, &cookies, 12_000);
         // 期间用户自己点了别的歌：这次结果作废，绝不能把新歌顶掉
         if sh2.load_gen.load(Ordering::SeqCst) != gen {
             return;
@@ -4880,6 +5055,8 @@ fn relay_fail(
      * 停在原地反而会让后面的好歌全放不出来。
      */
     let streak = sh.dead_streak.fetch_add(1, Ordering::SeqCst) + 1;
+    /* 刚废掉的是哪一首（在下面清 `relay_target` 之前记下来当游标） */
+    let failed = sh.relay_target.load(Ordering::SeqCst);
     /*
      * 断网判定有两条证据，任一成立就「停在原地等网」（判据细节见
      * `judge_net_storm`，那里有单测钉住三种形状）：
@@ -4919,13 +5096,17 @@ fn relay_fail(
     sh.ended.store(true, Ordering::SeqCst);
     /*
      * 整轮废 = **非用户暂停的意外停**：断网等网（上面已打标）和「跳满三首 +
-     * 自愈重试都接不上」都算。快照带 `netWait` 标，iOS 回收进程后用户再打开
-     * App 才会自动续播（restore 那边按 wasPlaying 处理），而不是面对一个
-     * 不知道为什么停了的暂停态（2026-12-18 实锤：酷狗接口整晚拿不到地址，
+     * 自愈重试都接不上」都算。两种标记分开写（`netWait` / `stalled`），
+     * restore 任一为真就当作「上次还在听」自动续播，而不是面对一个不知道
+     * 为什么停了的暂停态（2026-12-18 实锤：酷狗接口整晚拿不到地址，
      * 23 分钟循环重试后被 iOS 杀进程，用户回来是暂停态，当作「又停了」上报）。
      * 出声会清标、用户真按暂停（hold）会清标，不会误续。
+     *
+     * **`netWait` 只在真断网（`net_storm`）时打**：网活着、只是这批源没货
+     * 是另一种语义（`stalled`），日志上必须能一眼分清，不能都写成「等网」。
      */
-    crate::resume::mark_net_wait(true);
+    crate::resume::mark_net_wait(net_storm);
+    crate::resume::mark_stalled(!net_storm);
     /*
      * 把卡上的名字恢复成**实际在播的这一首**。
      *
@@ -4948,6 +5129,13 @@ fn relay_fail(
          * （见下面 `relay_retry_later(..., true)`）。
          */
         if !net_storm {
+            /*
+             * 游标 = 刚试废的那一首：下一轮自愈重试从它的**下一首**接，
+             * 不再退回 `engine_cur` 把 17→18→19→20 重放一遍（无限循环）。
+             */
+            if failed != usize::MAX {
+                sh.relay_cursor.store(failed, Ordering::SeqCst);
+            }
             sh.relay_target.store(usize::MAX, Ordering::SeqCst);
         }
         let cur = sh.index.load(Ordering::SeqCst);
@@ -5004,6 +5192,27 @@ fn relay_retry_later(sh: Arc<Shared>, tx: Sender<Cmd>, same: bool) {
         return;
     }
     /*
+     * **跨轮次持久预算。**
+     *
+     * `relay_retrying` 是「此刻有没有线程在跑」，每轮结束都会复位；拿它当
+     * 总预算等于没有预算：`relay_dir` 一起取链线程就返回 true，下面循环立刻
+     * break，取链失败后再排下一轮，6×15s / 12×30s 永远试不完（2026-12-18
+     * 日志里的无限循环就是它）。`relay_rounds` 只在真正出声 / 用户重新点歌 /
+     * 换队列时清零，试满就**明确终态**：留 `ended` + 快照标记等系统回收后
+     * restore 自动续播，不在后台空转打平台。
+     */
+    let max_rounds = if same { RELAY_NET_RETRY_MAX } else { RELAY_RETRY_MAX };
+    let round = sh.relay_rounds.fetch_add(1, Ordering::SeqCst) + 1;
+    if round > max_rounds {
+        sh.relay_retrying.store(false, Ordering::SeqCst);
+        /* 终态：清掉挂起目标，别让 tick 写断点被永久挡住 */
+        sh.relay_target.store(usize::MAX, Ordering::SeqCst);
+        log_line(&format!(
+            "relay 自愈重试已满 {max_rounds} 轮：停止后台重试，等回前台/系统 restore（same={same}）"
+        ));
+        return;
+    }
+    /*
      * 记下排这一轮时的「代次」。等待期间只要有人接手了（前端醒来加载并播放：
      * `Cmd::Play` 会清掉 `ended` 并抬 `load_gen`），这轮自愈就必须作废——
      * 否则它会按「当前没在播」继续往后接歌，甚至把用户刚暂停的歌顶掉。
@@ -5013,6 +5222,12 @@ fn relay_retry_later(sh: Arc<Shared>, tx: Sender<Cmd>, same: bool) {
      * 线程只看 `playing=false` 就把 idx=48《此生过半》当下一首接上并自动出声。
      */
     let gen0 = sh.load_gen.load(Ordering::SeqCst);
+    /* 断网重试的这一首目标：循环内每轮重新放回去（relay_dir 没接住时会被清掉） */
+    let same_target = if same {
+        sh.relay_target.load(Ordering::SeqCst)
+    } else {
+        usize::MAX
+    };
     /*
      * 断网等待（`same=true`）要配得上「网断了」：15s×6=90 秒只够电梯门
      * 一开一关，地铁过隧道、进地下车库几分钟很平常（2026-12-14 实测断了
@@ -5065,10 +5280,29 @@ fn relay_retry_later(sh: Arc<Shared>, tx: Sender<Cmd>, same: bool) {
             /*
              * `same` = 排这一轮的时候判出来是断网（见 `relay_fail` 的
              * `net_storm`）。断网就只重试当前这首，别每 15 秒吃掉一首。
+             *
+             * 非断网：从**上一轮停下的游标**往后接（`relay_cursor`），
+             * 不能退回 `engine_cur`——那正是 17→18→19→20→17 死循环的根。
              */
+            if same {
+                sh.relay_target.store(same_target, Ordering::SeqCst);
+            } else {
+                let c = sh.relay_cursor.load(Ordering::SeqCst);
+                let eng = sh.index.load(Ordering::SeqCst);
+                if c != usize::MAX && c >= eng {
+                    /* 让 relay_dir 把 c 当「刚试废的那首」，一步走到 c+1 */
+                    sh.relay_target.store(c, Ordering::SeqCst);
+                }
+            }
             if relay_dir(&sh, &tx, 0, Dir::Next, false, same) {
                 break; /* 安排上了（本地文件或新一轮取链） */
             }
+            /*
+             * 没安排上（链里没有下一项 / 挂起目标不在表里）：清掉占位，
+             * 别让一个没人接的目标长期挡住 tick 写断点和 Resume。
+             * `same` 的目标下一轮开头会按 `same_target` 放回去再试。
+             */
+            sh.relay_target.store(usize::MAX, Ordering::SeqCst);
         }
         sh.relay_retrying.store(false, Ordering::SeqCst);
     });
@@ -5458,7 +5692,14 @@ fn load(
 /// 判据只认连接层：HTTP 403/404、解码失败、内容不是音频这些**重试也没用**，
 /// 必须让它们原样上报，别把时间浪费在重试上。
 fn stream_err_transient(e: &str) -> bool {
-    const NEEDLES: [&str; 12] = [
+    /*
+     * **超时不重试**（2026-12-18 补）：`load_remote` 是在音频线程同步跑的，
+     * `HttpRangeReader::open` 首包超时已经是 10 秒；再带着 "timed out" 重试
+     * 两次就是 30 秒音频线程不 tick、不保活、不写断点，iOS 切后台后大概率
+     * 被挂起（日志里前台 pick 成功后进后台再无 `pos played`）。超时交给上层
+     * 换源/下一首，比在同一个死地址上死等三遍强。
+     */
+    const NEEDLES: [&str; 10] = [
         "Socket is not connected",
         "os error 57",
         "Connection reset",
@@ -5467,8 +5708,6 @@ fn stream_err_transient(e: &str) -> bool {
         "os error 32",
         "connection closed",
         "connection aborted",
-        "timed out",
-        "timeout",
         "UnexpectedEof",
         "unexpected end of file",
     ];
@@ -5826,9 +6065,10 @@ mod tests {
     fn transient_stream_errors() {
         assert!(stream_err_transient("拉流失败：Socket is not connected (os error 57)"));
         assert!(stream_err_transient("Connection reset by peer"));
-        assert!(stream_err_transient("拉流失败：timed out"));
         assert!(stream_err_transient("Broken pipe (os error 32)"));
-        /* 这些重试也没用，必须原样上报 */
+        /* 这些重试也没用，必须原样上报（超时也算：音频线程同步建流，
+         * 10 秒 × 3 次会把 tick/保活全冻住；交给上层换源/下一首） */
+        assert!(!stream_err_transient("拉流失败：timed out"));
         assert!(!stream_err_transient("HTTP 403 Forbidden"));
         assert!(!stream_err_transient("解码失败（可能不是音频文件）：unsupported"));
         assert!(!stream_err_transient("拉流失败：HTTP 404 "));
@@ -5933,11 +6173,19 @@ mod tests {
         assert!(!judge_net_storm(1, dead_song, true, false));
         assert!(!judge_net_storm(2, dead_song, true, true));
         /* 形状三：只有超时、没有任何硬结论（2026-12-16 13:18 的形状——修好
-         * call_handler 上报后三个聚合源全「取链超时」）→ 没结论，停在原地等重试，
-         * 不能当「歌没有」往后跳。 */
+         * call_handler 上报后三个聚合源全「取链超时」）。
+         * · 真断网（net_alive=false）→ 停在原地等网/等重试；
+         * · 网活着（net_alive=true）→ **不是断网**，换源 / 往后接，别把整条
+         *   队列钉死在一首上（2026-12-18 四脚本全超时误判断网、原地重试不挪窝）。 */
         let all_timeout = "星海音乐源: 音质 flac: 取链超时；星澜聚合音源 (StellarWave): 音质 flac: 取链超时；杰翔聚合音源: 音质 flac: 取链超时";
         assert!(judge_net_storm(1, all_timeout, false, false));
-        assert!(judge_net_storm(1, all_timeout, false, true));
+        assert!(!judge_net_storm(1, all_timeout, false, true));
+        /* 2026-12-18 实锤串：relay 对 idx=20 全超时，设备级信号还在（死域名刷 DNS），
+         * 可同一时刻前台 1 秒就拿到链 → 网活着，绝不能判断网停在原地。 */
+        assert!(!judge_net_storm(1, all_timeout, true, true));
+        assert!(!judge_net_storm(3, all_timeout, true, true));
+        /* 同一串在真断网时（无任何 HTTP 应答）照旧停原地等网 */
+        assert!(judge_net_storm(1, all_timeout, true, false));
         /* 形状四：纯网络词（DNS 失败）——老判据：连 3 首才按断网；
          * 但设备级信号在场时不用等 3 首。 */
         let net_err = "星海音乐源: Dns Failed: resolve dns name 'api.xinghai.com:443' failed";

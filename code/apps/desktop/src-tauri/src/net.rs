@@ -666,10 +666,20 @@ pub struct HttpRangeReader {
 impl HttpRangeReader {
     pub fn open(url: &str) -> Result<Self, String> {
         let a = agent();
+        /*
+         * 首包超时 10s（原 20s）。
+         *
+         * `HttpRangeReader::open` 是在音频线程的 `Cmd::Play` 里**同步**调的：
+         * 等满 20s 意味着这 20 秒 tick 不跑、断点不写、保活/看门狗全停，iOS
+         * 在前台切后台后很可能把进程挂起（2026-12-18 日志：前台 pick 成功后
+         * 进后台，再没有任何 `pos played`，一小时后进程已重建）。正常 CDN
+         * 首包 1~3 秒就回；10 秒还拿不到首包的源，与其拖死音频线程不如早点
+         * 认失败交给上层换源 / 下一首（超时不走拉流重试，见 `stream_err_transient`）。
+         */
         let resp = a
             .get(url)
             .set("Range", &format!("bytes=0-{}", SEG_BYTES - 1))
-            .timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(10))
             .call();
 
         let resp = match resp {
@@ -741,7 +751,7 @@ impl HttpRangeReader {
             match agent()
                 .get(url)
                 .set("Range", "bytes=0-0")
-                .timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(5))
                 .call()
             {
                 Ok(r) => r
@@ -761,7 +771,8 @@ impl HttpRangeReader {
          */
         if total == 0 {
             let mut all = first;
-            if let Ok(r) = agent().get(url).timeout(Duration::from_secs(60)).call() {
+            /* 无总长度时整份读：30s 封顶（原 60s），同样是为了别把音频线程按住太久 */
+            if let Ok(r) = agent().get(url).timeout(Duration::from_secs(30)).call() {
                 let mut full = Vec::new();
                 let _ = r.into_reader().take(128 * 1024 * 1024).read_to_end(&mut full);
                 if full.len() > all.len() {

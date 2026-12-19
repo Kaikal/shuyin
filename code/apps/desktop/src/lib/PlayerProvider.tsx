@@ -1671,32 +1671,50 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
               const snap = await bridge.resumeState()
               let snapPlaying = false
               /*
-               * 断网等待标：原生取链被按断网处理、停在原地等网的那段时间，
-               * 快照里带着 `netWait=true`（见 resume.rs）。进程被 iOS 回收之后
-               * 用户再打开 App，快照的 playing 必然是 false（停原地本来就没声），
-               * 老逻辑就恢复成暂停态——用户得手动按一下播放。可「停在原地等网」
-               * 不是他按的暂停，他要的是「网回来接着放」：带了这个标就当
-               * wasPlaying 处理（`autoResume` 设置仍然作门槛）。用户真正按过
-               * 暂停的话原生会当场把标清掉（Cmd::Pause { hold: true }），不会误续。
+               * 断网等待 / 整轮全废标：
+               *
+               * 原生取链被按断网处理、停在原地等网（`netWait`），或整轮取链
+               * 全废、非用户暂停（`stalled`）——见 resume.rs。进程被 iOS 回收
+               * 之后快照的 playing 必然是 false（停原地本来就没声），老逻辑就
+               * 恢复成暂停态，用户得手动按一下播放。可这不是他按的暂停，他要的
+               * 是「网回来接着放」；用户真正按过暂停原生会当场把标清掉
+               * （`Cmd::Pause { hold: true }`），不会误续。
+               *
+               * **这两个标不受 `sameSong` / `sane` 门槛牵连**：2026-12-18 日志里
+               * 快照还是旧歌 idx=19（dur=331/pos=328.65），而队列已经被「下一曲」
+               * 推到 idx=20（dur=267）。旧判据 `sameSong=|331-267|<=3` 为假，
+               * 把 `netWait` 一并丢掉了（restore 日志 `snapNetWait:false`）——
+               * 位置当然不能拿来用（不是同一首），但「刚才在等网/整轮废」是
+               * 全局事实，跟这首歌能不能续进度是两件事。
                */
               let snapNetWait = false
+              let snapSame = false
               if (snap && Number.isFinite(snap.at) && Date.now() - snap.at < 30 * 60_000) {
-                const sameSong = Math.abs((snap.dur || 0) - dur) <= 3
+                const snapIdx = typeof snap.index === 'number' ? snap.index : -1
+                const sameSong = snapIdx >= 0
+                  ? snapIdx === idx
+                  : Math.abs((snap.dur || 0) - dur) <= 3
                 const sane = snap.pos > 1 && (dur <= 0 || snap.pos < dur - 1)
-                if (sameSong && sane) {
-                  pos = snap.pos
-                  snapPlaying = !!snap.playing
-                  snapNetWait = !!snap.netWait
-                }
+                snapSame = sameSong
+                if (sameSong && sane) pos = snap.pos
+                snapPlaying = sameSong && !!snap.playing
+                snapNetWait = !!snap.netWait || !!snap.stalled
               }
               diag('player.resume.restore', {
                 index: idx, dur, hadNative: !!live && live.index >= 0,
                 nativeDur: live?.duration ?? 0, nativePlaying: !!live?.playing,
-                snapPos: snap?.pos ?? -1, snapAt: snap?.at ?? 0, snapPlaying, snapNetWait,
+                snapPos: snap?.pos ?? -1, snapAt: snap?.at ?? 0, snapIdx: snap?.index ?? -1,
+                snapSame, snapPlaying, snapNetWait,
               })
               const wasPlaying = snapPlaying || snapNetWait || !!(await settings.get<boolean>(KEYS.wasPlaying))
               const autoResume = !!(await settings.get<boolean>(KEYS.autoResume))
-              const autoplay = wasPlaying && autoResume
+              /*
+               * `snapNetWait` 是「系统回收进程时它正在等网/正在自愈」——用户从没
+               * 按过暂停，不能让他回来面对一个暂停态、还得手动点播放（这正是
+               * 「播一会儿就暂停」的最后一环）。所以这一种**不受 autoResume
+               * 开关门槛限制**；普通退出/重启恢复仍按 `wasPlaying && autoResume`。
+               */
+              const autoplay = snapNetWait || (wasPlaying && autoResume)
               restored.current = true
               resumePos.current = pos
               /*

@@ -327,9 +327,9 @@ export const bridge = {
    *
    * 安卓没有这条命令；读不到就返回 null，恢复逻辑按原来的走。
    */
-  async resumeState(): Promise<{ index: number; pos: number; dur: number; playing: boolean; netWait?: boolean; at: number } | null> {
+  async resumeState(): Promise<{ index: number; pos: number; dur: number; playing: boolean; netWait?: boolean; stalled?: boolean; at: number } | null> {
     if (!isTauri) return null
-    return invoke<{ index: number; pos: number; dur: number; playing: boolean; netWait?: boolean; at: number } | null>('resume_state')
+    return invoke<{ index: number; pos: number; dur: number; playing: boolean; netWait?: boolean; stalled?: boolean; at: number } | null>('resume_state')
       .catch(() => null)
   },
 
