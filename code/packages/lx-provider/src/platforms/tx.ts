@@ -1,7 +1,7 @@
 /**
  * QQ 音乐（tx）
  *
- * **单曲搜索走 `c.y.qq.com/soso/fcgi-bin/search_for_qq_cp`，不是 musicu。**
+ * **单曲搜索走 `c.y.qq.com/soso/fcgi-bin/client_search_cp`，不是 musicu。**
  * 这条是 2026-10 实测出来的关键结论，之前踩了很大的坑：
  *
  *   · `u.y.qq.com/cgi-bin/musicu.fcg` 的 `DoSearchForQQMusicDesktop` **匿名态限流极狠**：
@@ -9,14 +9,17 @@
  *     （空列表），再等两分钟才恢复。它与参数无关——换 `comm.ct/cv`、加 `grp`、换查询词、
  *     GET 还是 POST，结果都一样。所以「改参数能绕过去」是错的，当初把它当参数问题去调，
  *     导致 QQ 搜索在用户侧长期表现为「一直不可用」。
- *   · `search_for_qq_cp` 是网页版搜索接口，**实测连打 5 次 + 分页 + 换词全部 code 0**，
- *     一次 20~30 条、`totalnum` 600+。字段是老格式（`songname/songmid/albumname/albummid`），
- *     `normalize()` 本来就兼容。
+ *
+ * 2026-12-19 更新：原来用的 `search_for_qq_cp` 已经下线——任何参数（连最简 `w + format=json`）
+ * 都直接回 HTTP 500 空 body，用户看到的就是「QQ 音乐搜索请求失败 500」（本机已复现）。
+ * 改回 `client_search_cp` 实测正常：`format=json&...&cr=1`（不带 `new_json`）回老字段格式
+ * （`songname/songmid/albummid/size128/size320/sizeflac/strMediaMid`），`normalize()` 直接能吃，
+ * 分页、换词、连打都是 `code 0`、`totalnum` 600+、一次 20~30 条。
+ * 以前记的「`client_search_cp` 返回 0 条」应是当时参数没带 `cr=1`（或切了 `new_json` 字段变了），
+ * 别再切回 `search_for_qq_cp`。
  *
  * `musicu` 只留给**歌单搜索**（`search_type: 3`）——那个接口别处拿不到，且用户搜歌单的频率
  * 远低于搜歌，配上长缓存与长冷却就够了。
- *
- * 旧接口 `client_search_cp` 已经返回 0 条，别用。
  */
 import { clean, commentText, emojiCode, getJson, getText, imageUrlsOf, postJson } from '../http'
 import { PlatformBusyError, asRankId, isRankId, rankRawId } from '../types'
@@ -33,7 +36,7 @@ const HEADERS: Record<string, string> = {
 }
 
 const MUSICU = 'https://u.y.qq.com/cgi-bin/musicu.fcg'
-const SEARCH_CP = 'https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp'
+const SEARCH_CP = 'https://c.y.qq.com/soso/fcgi-bin/client_search_cp'
 
 const https = (u?: string) => (u ? String(u).replace(/^http:\/\//, 'https://') : undefined)
 
@@ -54,7 +57,7 @@ const coverUrl = (albumMid?: string) => {
    * **`albummid` 是数字 0（或空串）时不能拼地址。**
    *
    * 2026-12-12 日志里三条 `resource.error IMG .../T002R500x500M0000.jpg`：
-   * `search_for_qq_cp` 对没有专辑信息的歌回 `albummid: 0`，`String(0)` 是
+   * `client_search_cp` 对没有专辑信息的歌回 `albummid: 0`，`String(0)` 是
    * `"0"`、被当成真值拼出 `M000` + `0` + `.jpg`，图床必定 404 —— 列表里还要
    * 再走一次「换域名重试」，一首歌白打六次请求。
    *
@@ -68,7 +71,7 @@ const coverUrl = (albumMid?: string) => {
 /**
  * 这首歌真实可用的档位。
  *
- * `search_for_qq_cp` 每首歌都带 `size128` / `size320` / `sizeflac` / `sizeape`，
+ * `client_search_cp`（老字段格式）每首歌都带 `size128` / `size320` / `sizeflac` / `sizeape`，
  * **值为 0 就是没有这一档**（不是「还没算出来」——同一批里别的歌是有值的）。
  * QQ 没有 192k 这一档，所以不给 `192k`，UI 上那颗就该消失。
  */
@@ -95,7 +98,7 @@ function normalize(s: any): SearchSong {
     interval: Number(s.interval ?? 0) || 0,
     img: coverUrl(album?.mid ?? s.albummid),
     qualities: qualitiesOf(s),
-    // `search_for_qq_cp` 用的是老字段名（`songid` 而不是 `id`），两个都兜一下：
+    // 老字段格式用 `songid` 而不是 `id`，两个都兜一下：
     // 音源脚本取直链时 `songmid` 是主键，`songId` 只作补充
     raw: {
       ...s,

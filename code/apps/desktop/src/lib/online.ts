@@ -2149,7 +2149,7 @@ export async function onlineLyric(track: LocalTrack): Promise<{ text: string; ex
     const api = apiFor(song.source)
     if (api?.getLyric) {
       try {
-        const r = await withTimeout(api.getLyric(song.songmid ?? song.id, song.id), 8000, '歌词请求超时')
+        const r = await withTimeout(api.getLyric(song.songmid ?? song.id, song.id, song.raw), 8000, '歌词请求超时')
         own = r.lyric ?? ''
       } catch {
         /* 本平台问不出来：交给下面的跨平台兜底，别直接判定「没有歌词」 */
@@ -2204,7 +2204,7 @@ async function lyricElsewhere(track: LocalTrack, skip?: PlatformSource): Promise
         if (sc > bestScore) { bestScore = sc; best = c }
       }
       if (!best || bestScore < MATCH_MIN) continue
-      const r = await withTimeout(api.getLyric(best.songmid ?? best.id, best.id), 6000, '歌词请求超时')
+      const r = await withTimeout(api.getLyric(best.songmid ?? best.id, best.id, best.raw), 6000, '歌词请求超时')
       if (r.lyric?.trim()) return r.lyric
     } catch {
       /* 这家没有 / 超时：换下一家 */

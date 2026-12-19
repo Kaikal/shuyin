@@ -347,6 +347,60 @@ function normalizeDetail(s: any): SearchSong {
 /** 手机站评论接口的固定客户端码（网页端 JS 里写死的那一串，不是身份凭据） */
 const CMT_CODE = 'fc4be23b4e972707f36b8a828a93ba8a'
 
+/** 酷狗 hash 固定是 32 位十六进制（FileHash / 320k / flac 各档都是） */
+const KG_HASH_RE = /^[0-9a-f]{32}$/i
+
+/** 从任意候选里挑第一个像酷狗 hash 的串 */
+function pickKgHash(...vals: unknown[]): string {
+  for (const v of vals) {
+    if (typeof v !== 'string') continue
+    const s = v.trim()
+    if (KG_HASH_RE.test(s)) return s
+  }
+  return ''
+}
+
+/**
+ * 取这首歌评论 / 歌词要用的酷狗 hash。
+ *
+ * 搜索结果的 `songmid` 本来就是 `FileHash`；但**洛雪音乐导入的 kg 曲目**
+ * `songmid` 是数字 `Audioid`（`meta.songId`），真正的 hash 藏在
+ * `raw.hash` / `raw._qualitys[档位].hash` / `raw.qualitys[].hash` 里
+ * （2026-12-19 实报「洛雪歌单里的酷狗歌曲取不到评论，搜索出的同一首可以」）。
+ *
+ * 评论接口只认 hash：拿数字音频 id 当 `extdata` 打过去照样 HTTP 200 + `err_code:0`，
+ * 但 `count` 恒为 0、`list` 为空（实测《晴天》audioid=20505418 → 0 条，
+ * 128k FileHash → 714300 条），界面就显示成「没有评论」。
+ */
+function kgHashOfParts(songmid: string, id: string | undefined, raw: unknown): string {
+  const r: any = raw ?? {}
+  const q = r?._qualitys
+  const direct = pickKgHash(
+    songmid,
+    r?.hash,
+    q?.['128k']?.hash,
+    q?.['320k']?.hash,
+    q?.flac?.hash,
+    q?.flac24bit?.hash,
+    id,
+  )
+  if (direct) return direct
+  if (Array.isArray(r?.qualitys)) {
+    const hit = pickKgHash(...r.qualitys.map((x: any) => x?.hash))
+    if (hit) return hit
+  }
+  if (q && typeof q === 'object') {
+    const hit = pickKgHash(...Object.values(q).map((x: any) => x?.hash))
+    if (hit) return hit
+  }
+  // 实在没有合法 hash：原样返回调用方给的标识，让上层报「取不到」而不是静默空评论
+  return String(songmid || id || '')
+}
+
+function kgHashOfSong(song: SearchSong): string {
+  return kgHashOfParts(song.songmid ?? '', song.id, song.raw)
+}
+
 /**
  * 评论接口要手机 UA + 手机站 Referer。
  * 用桌面 UA 打过去会被 `Access Deny`（不是空列表，是 15 字节的纯文本），
@@ -721,9 +775,10 @@ export function createKgApi(client: HttpClient): PlatformApi {
      * 歌词要两步：先用 hash 换 `{id, accesskey}`，再下载。
      * 下载回来的 `content` 是 base64 的 LRC，**必须按 UTF-8 解**（直接 atob 会得到乱码中文）。
      */
-    async getLyric(songmid) {
+    async getLyric(songmid, id, raw) {
+      const hash = kgHashOfParts(songmid, id, raw)
       const s1 = await getJson(client,
-        `https://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword=&duration=&hash=${encodeURIComponent(songmid)}`,
+        `https://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword=&duration=&hash=${encodeURIComponent(hash)}`,
         { headers: HEADERS })
       const cand = s1?.candidates?.[0]
       if (!cand?.id || !cand?.accesskey) return { lyric: '' }
@@ -748,7 +803,7 @@ export function createKgApi(client: HttpClient): PlatformApi {
      * 所以 `hot` 一直是空数组，UI 自动只显示一组列表。
      */
     async getComments(song, page = 1, limit = 20): Promise<CommentPage> {
-      const hash = String(song.songmid || song.id || '')
+      const hash = kgHashOfSong(song)
       if (!hash) throw new Error('这条酷狗记录没有 hash，取不到评论')
       const j = await getJson(client,
         `https://mcomment.kugou.com/index.php?r=commentsv2/getCommentWithLike`
@@ -774,6 +829,7 @@ export function createKgApi(client: HttpClient): PlatformApi {
         comment.raw?.special_child_id
         ?? (song.raw as any)?.Audioid
         ?? (song.raw as any)?.audio_id
+        ?? (song.raw as any)?.songId
         ?? '',
       )
       if (!tid || !scid) throw new Error('这条评论取不到楼层回复')

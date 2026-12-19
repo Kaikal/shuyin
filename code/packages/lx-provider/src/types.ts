@@ -263,7 +263,13 @@ export interface PlatformApi {
   /** 通知平台注销当前会话（退出登录时调，别只删本地 cookie） */
   logout?(): Promise<void>
   getPlaylistDetail?(id: string, page?: number, limit?: number): Promise<PlaylistDetail>
-  getLyric?(songmid: string, id?: string): Promise<{ lyric: string; tlyric?: string }>
+  /**
+   * 平台歌词。
+   *
+   * 前两个参是 `songmid` / `id`；再带一份 `raw`：洛雪歌单导入的酷狗曲目
+   * `songmid` 是数字 AudioID，真正的 hash 只藏在 `raw.hash` / `raw._qualitys` 里。
+   */
+  getLyric?(songmid: string, id?: string, raw?: unknown): Promise<{ lyric: string; tlyric?: string }>
   getPic?(song: SearchSong): Promise<string>
   /** 歌曲评论（含楼层回复与图片）。没有实现的平台在 UI 上说「该平台暂不支持评论」 */
   getComments?(song: SearchSong, page?: number, limit?: number): Promise<CommentPage>
