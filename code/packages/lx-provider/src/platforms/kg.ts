@@ -190,16 +190,19 @@ function normalizeEveryday(s: any): SearchSong {
   if (s.hash_128 || Number(s.filesize_128 ?? 0) > 0) q.push('128k')
   if (s.hash_320 || Number(s.filesize_320 ?? 0) > 0) q.push('320k')
   if (s.hash_flac || Number(s.filesize_flac ?? 0) > 0) q.push('flac')
-  const rawName = clean(s.filename ?? s.songname)
+  const raw = String(s.filename ?? s.songname)
   // `filename` = 「歌手 - 歌名」，只按第一个 " - " 拆（歌名自己也可能带连字符）
-  const cut = rawName.indexOf(' - ')
-  const artist = cut > 0 ? rawName.slice(0, cut).trim() : clean(s.author_name ?? '')
-  const name = cut > 0 ? rawName.slice(cut + 3).trim() : rawName
+  const cut = raw.indexOf(' - ')
+  const artist = cut > 0 ? raw.slice(0, cut).trim() : clean(s.author_name ?? '')
+  const name = cut > 0 ? raw.slice(cut + 3).trim() : raw
   const singers: string[] = Array.isArray(s.singerinfo)
     ? s.singerinfo.map((x: any) => clean(x?.name)).filter(Boolean)
     : []
   // 这个接口的 `time_length` 是**秒**（歌单详情那边是毫秒），按量级兜一下更稳
   const len = Number(s.time_length ?? s.timelength_320 ?? 0) || 0
+  const types = kgTypesOf(
+    ['128k', s.hash_128 ?? s.hash], ['320k', s.hash_320], ['flac', s.hash_flac], ['flac24bit', s.hash_high],
+  )
   return {
     id: hash,
     songmid: hash,
@@ -211,7 +214,7 @@ function normalizeEveryday(s: any): SearchSong {
     interval: len > 10_000 ? Math.round(len / 1000) : Math.round(len),
     img: cover(s.sizable_cover ?? s.trans_param?.union_cover),
     qualities: q.length ? q : undefined,
-    raw: { ...s, hash, songmid: hash, songId: hash },
+    raw: { ...s, hash, songmid: hash, songId: hash, ...(types ? { _types: types } : {}) },
   }
 }
 
@@ -249,7 +252,7 @@ function normalizeCloud(s: any): SearchSong {
     interval: len > 10_000 ? Math.round(len / 1000) : Math.round(len),
     img: cover(s.cover ?? s.trans_param?.union_cover),
     qualities: q.length ? q : undefined,
-    raw: { ...s, hash, songmid: hash, songId: hash },
+    raw: { ...s, hash, songmid: hash, songId: hash, ...(kgTypesOf(['128k', hash]) ? { _types: kgTypesOf(['128k', hash]) } : {}) },
   }
 }
 
@@ -282,9 +285,27 @@ function qualitiesOf(s: any): string[] {
   return q
 }
 
+/**
+ * 音源脚本要的 `_types[quality].hash`：每个档位各自的 32 位 hash。
+ * 搜索结果 `FileHash/HQFileHash/SQFileHash/SuperFileHash`、歌单详情
+ * `hash/320hash/sqhash/superhash` 原本散在各字段，缺 `_types` 时脚本会用
+ * 128k 的 hash 去要 flac/320k，后端自然给不出地址。
+ */
+function kgTypesOf(...pairs: Array<[string, unknown]>): Record<string, { hash: string }> | undefined {
+  const out: Record<string, { hash: string }> = {}
+  for (const [type, v] of pairs) {
+    const h = String(v ?? '').trim()
+    if (/^[0-9a-f]{32}$/i.test(h)) out[type] = { hash: h }
+  }
+  return Object.keys(out).length ? out : undefined
+}
+
 function normalize(s: any): SearchSong {
   const hash = String(s.FileHash ?? s.HQFileHash ?? '')
   const q = qualitiesOf(s)
+  const types = kgTypesOf(
+    ['128k', s.FileHash], ['320k', s.HQFileHash], ['flac', s.SQFileHash], ['flac24bit', s.SuperFileHash],
+  )
   return {
     id: hash,
     // 酷狗靠 hash 取链；音源里 K×H 认 hash/FileHash，长青只认 hash
@@ -297,7 +318,7 @@ function normalize(s: any): SearchSong {
     interval: toSeconds(s.Duration),
     img: cover(s.Image),
     qualities: q.length ? q : undefined,
-    raw: { ...s, hash, songmid: hash, songId: hash },
+    raw: { ...s, hash, songmid: hash, songId: hash, ...(types ? { _types: types } : {}) },
   }
 }
 
@@ -317,6 +338,9 @@ function normalizeDetail(s: any): SearchSong {
   // 详情接口里也会带 xxxfilesize，hash 缺失但 size>0 说明这一档其实存在
   if (!q.includes('320k') && Number(s['320filesize'] ?? 0) > 0) q.push('320k')
   if (!q.includes('flac') && Number(s.sqfilesize ?? 0) > 0) q.push('flac')
+  const types = kgTypesOf(
+    ['128k', s.hash ?? s.hash_128], ['320k', s['320hash']], ['flac', s.sqhash], ['flac24bit', s.superhash],
+  )
   return {
     id: hash,
     songmid: hash,
@@ -336,7 +360,7 @@ function normalizeDetail(s: any): SearchSong {
     img: cover(s.album_img ?? s.album_sizable_cover ?? s.img ?? s.image
       ?? s.trans_param?.union_cover),
     qualities: q.length ? q : undefined,
-    raw: { ...s, hash, songmid: hash, songId: hash },
+    raw: { ...s, hash, songmid: hash, songId: hash, ...(types ? { _types: types } : {}) },
   }
 }
 

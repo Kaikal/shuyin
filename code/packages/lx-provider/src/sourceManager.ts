@@ -35,6 +35,45 @@ export const INIT_TIMEOUT_MS = 15_000
  */
 const LOAD_WAIT_MS = 8_000
 
+/**
+ * 把洛雪歌单/平台原始对象补齐成音源脚本期待的形状。
+ *
+ * 酷狗（以及部分其他平台）的洛雪 `musicInfo` 里每个档位都有自己的 hash：
+ * 洛雪本体放的是 `_types[quality].hash`，而 `import .lxmc` 落盘的 meta 里
+ * 叫 `qualitys[] / _qualitys`。多个脚本（星海 / 星澜 / 杰翔）直接读
+ * `musicInfo._types?.[quality]?.hash` 挑无损档的 hash，读不到就退回顶层的
+ * `musicInfo.hash`（128k 的 hash）——拿 128k hash 去要 flac，后端自然没地址。
+ * 这里在递进脚本前统一补一份 `_types`，任何来源的歌曲都能被脚本正确识别。
+ * 2026-12-20：用户洛雪歌单里连续多首酷狗歌取链失败被自动跳过（离人殇→青玉恋），
+ * 日志里 `quality=flac&hash=<128k hash>` 就是这个形状。
+ */
+export function enrichMusicInfo(musicInfo: unknown): unknown {
+  if (!musicInfo || typeof musicInfo !== 'object') return musicInfo
+  const info = musicInfo as Record<string, any>
+  const existing = info._types
+  if (existing && typeof existing === 'object' && Object.keys(existing).length) return musicInfo
+  const types: Record<string, { hash?: string; size?: string }> = {}
+  const add = (t: unknown, v: any) => {
+    const k = String(t ?? '').trim()
+    const h = v?.hash
+    if (!k || !h) return
+    types[k] = {
+      ...(types[k] ?? {}),
+      hash: String(h),
+      ...(v?.size != null && String(v.size).trim() ? { size: String(v.size) } : {}),
+    }
+  }
+  for (const list of [info.qualitys, info.types, info._qualitys]) {
+    if (Array.isArray(list)) {
+      for (const q of list) add(q?.type ?? q?.quality, q)
+    } else if (list && typeof list === 'object') {
+      for (const [k, v] of Object.entries(list as Record<string, any>)) add(k, v)
+    }
+  }
+  if (!Object.keys(types).length) return musicInfo
+  return { ...info, _types: types }
+}
+
 export interface SourceManagerOptions {
   host: LxHostAdapter
   /** 默认音源目录 */
@@ -638,6 +677,7 @@ export class SourceManager {
     const sup = src.supports.find(x => x.source === platform)
     const wanted = pickQuality(sup?.qualitys ?? [], quality)
     const ladder = qualitiesToTry(sup?.qualitys ?? [], wanted)
+    const info = enrichMusicInfo(musicInfo)
     let lastErr = ''
     /**
      * 「地址出得来、只是没验过」的那一档。
@@ -652,7 +692,7 @@ export class SourceManager {
     for (const q of ladder) {
       let url = ''
       try {
-        url = await loaded.requestMusicUrl(platform, musicInfo, q, this.timeoutMs)
+        url = await loaded.requestMusicUrl(platform, info, q, this.timeoutMs)
         if (!/^https?:\/\//i.test(url)) throw new Error(`返回了非法的播放地址：${String(url).slice(0, 60)}`)
         // 出链成功不代表能播：落地验一次，坏的当这一档失败，继续降档/换源
         if (this.verify) {

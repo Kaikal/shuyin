@@ -31,13 +31,25 @@ const LIMIT = 6
 /** 面板里最多几条：再长就盖住下面的结果了 */
 const SHOW = 8
 /** 停手多久才发请求 */
-const WAIT = 200
+const WAIT = 160
 /** 同一个词 10 分钟内不再请求（打字快的人来回改字很常见） */
 const TTL = 10 * 60_000
+/** 单个平台联想最多等这么久；超时就当这家没有，不能拖住整排联想 */
+const SRC_TIMEOUT = 2_000
 
 const CACHE = new Map<string, { at: number; songs: SearchSong[] }>()
 
-/** 问一家要几首；失败/不支持都当成「这家没有」，不往上抛 */
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const t = window.setTimeout(() => reject(new Error('timeout')), ms)
+    p.then(
+      v => { window.clearTimeout(t); resolve(v) },
+      e => { window.clearTimeout(t); reject(e) },
+    )
+  })
+}
+
+/** 问一家要几首；失败/不支持/超时都当成「这家没有」，不往上抛 */
 async function askSource(source: PlatformSource, q: string): Promise<SearchSong[]> {
   const ck = `${source}:${q}`
   const hit = CACHE.get(ck)
@@ -45,11 +57,21 @@ async function askSource(source: PlatformSource, q: string): Promise<SearchSong[
   const api = apiFor(source)
   if (!api?.supportsSearch) return []
   try {
-    const r = await api.search(q, 1, LIMIT)
+    let songs: SearchSong[]
+    if (api.suggest) {
+      /* 有专门的联想接口（QQ smartbox）就别拿完整搜索当联想 */
+      try {
+        songs = await withTimeout(api.suggest(q), SRC_TIMEOUT)
+      } catch {
+        songs = (await withTimeout(api.search(q, 1, LIMIT), SRC_TIMEOUT)).list
+      }
+    } else {
+      songs = (await withTimeout(api.search(q, 1, LIMIT), SRC_TIMEOUT)).list
+    }
     /* 简单封顶，别让它变成第二个内存泄漏源 */
     if (CACHE.size > 240) CACHE.clear()
-    CACHE.set(ck, { at: Date.now(), songs: r.list })
-    return r.list
+    CACHE.set(ck, { at: Date.now(), songs })
+    return songs
   } catch {
     return []
   }
@@ -122,17 +144,24 @@ export function useSearchSuggest(
   useEffect(() => {
     const q = query.trim()
     if (!enabled || !q) { setItems([]); setLoading(false); return }
+    if (!platforms.length) { setItems(fromHistory(q, history)); setLoading(false); return }
     let dead = false
     /* 先上历史命中：这段不需要网络，晚 200ms 出现就是白等 */
     setItems(fromHistory(q, history))
     setLoading(true)
+    const rows: Array<{ source: PlatformSource; songs: SearchSong[] }> = []
+    let left = platforms.length
     const t = window.setTimeout(() => {
-      void Promise.all(platforms.map(async s => ({ source: s, songs: await askSource(s, q) })))
-        .then(rows => {
+      for (const s of platforms) {
+        void askSource(s, q).then(songs => {
           if (dead) return
-          setItems(build(q, history, rows))
-          setLoading(false)
+          /* 谁家先回来先把谁家的词条摆出来，不等最慢那家（以前四家全等了 5 秒） */
+          if (songs.length) rows.push({ source: s, songs })
+          setItems(build(q, history, [...rows]))
+          left -= 1
+          if (left <= 0) setLoading(false)
         })
+      }
     }, WAIT)
     return () => { dead = true; window.clearTimeout(t) }
     // platforms / history 只通过签名参与，对象本身每次渲染都是新引用

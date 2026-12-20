@@ -12,7 +12,7 @@
  */
 import type { LocalTrack } from '@shuyin/core'
 import {
-  PLATFORM_NAMES, SoftVerifyError, SourceManager,
+  PLATFORM_NAMES, SoftVerifyError, SourceManager, enrichMusicInfo,
   createPlatformApis,
   type PlatformApi, type PlatformSource, type PlaylistDetail, type SearchSong,
   type HotPlaylistResult, type HotPlaylistItem,
@@ -2326,7 +2326,7 @@ export function nativeChainItem(
     id: track.id,
     platform,
     quality,
-    raw: JSON.stringify(song.raw),
+    raw: JSON.stringify(enrichMusicInfo(song.raw)),
     duration: song.interval || track.duration || 0,
     title: track.title ?? song.name ?? '',
     artist: track.artist ?? song.singer?.join('/') ?? '',

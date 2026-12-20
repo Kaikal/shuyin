@@ -215,14 +215,22 @@ export function SearchPage({ onOpenPlaylist }: Props) {
       }
     })
 
-    void Promise.all(jobs).then(results => {
-      // 竞态：期间又发了新的一轮，这批结果直接丢弃
+    /*
+     * 流式回填：四家谁先回来先显示谁（以前 Promise.all 等最慢那家——QQ 500 挂
+     * 5 秒时整页搜索就必须等 5 秒以上）。`byPlatform` 按平台缓存结果，每次按
+     * targets 顺序重算一份，最终顺序和 Promise.all 一样，只是过程不空等。
+     */
+    const byPlatform = new Map<PlatformSource, { s: PlatformSource; songs?: SearchSong[]; playlists?: PlaylistSearchItem[]; err?: string; busy?: boolean }>()
+    const publish = () => {
       if (id !== reqId.current) return
       const rows: Row[] = []
       const lists: PlaylistSearchItem[] = []
       const errs: Array<{ platform: PlatformSource; message: string }> = []
       const buses: PlatformSource[] = []
-      for (const r of results) {
+      let pending = 0
+      for (const s of targets) {
+        const r = byPlatform.get(s)
+        if (!r) { pending++; continue }
         if (r.busy) { buses.push(r.s); continue }
         if (r.err) { errs.push({ platform: r.s, message: r.err }); continue }
         if (r.songs) for (const sg of r.songs) rows.push({ song: sg, platform: r.s })
@@ -232,9 +240,16 @@ export function SearchPage({ onOpenPlaylist }: Props) {
       setPlaylists(lists)
       setErrors(errs)
       setBusy(buses)
-      setLoading(false)
-      if (rows.length || lists.length) pushHistory(keyword)
-    })
+      setLoading(pending > 0)
+      if (pending === 0 && (rows.length || lists.length)) pushHistory(keyword)
+    }
+    for (const job of jobs) {
+      void job.then(r => {
+        if (id !== reqId.current) return
+        byPlatform.set(r.s, r)
+        publish()
+      })
+    }
     // nonce：同一个词再点一次「搜索」也要真发一轮（见上面 nonce 的注释）
   }, [keyword, platforms, tab, pushHistory, nonce])
 
@@ -509,7 +524,7 @@ export function SearchPage({ onOpenPlaylist }: Props) {
        * 以前只有左上角一句「正在搜索…」，四平台并发通常要 1~3 秒，
        * 这段时间整块内容是空的——看起来像页面没反应。
        */}
-      {loading && (
+      {loading && songs.length === 0 && playlists.length === 0 && (
         <div className="sr-loading" role="status" aria-live="polite">
           <span className="sr-ring" aria-hidden="true">
             <i /><i /><i />
@@ -521,7 +536,7 @@ export function SearchPage({ onOpenPlaylist }: Props) {
         </div>
       )}
 
-      {!loading && errors.length > 0 && (
+      {errors.length > 0 && (!loading || songs.length > 0 || playlists.length > 0) && (
         <div className="sr-errors">
           {errors.map(e => (
             <span key={e.platform} className="sr-error">{platformName(e.platform)}：{e.message}</span>
@@ -531,7 +546,7 @@ export function SearchPage({ onOpenPlaylist }: Props) {
         </div>
       )}
 
-      {!loading && busy.length > 0 && (
+      {busy.length > 0 && (!loading || songs.length > 0 || playlists.length > 0) && (
         <div className="sr-busy">
           {busy.map(s => platformName(s)).join(' · ')} 触发了限流，已自动跳过（稍后恢复）
         </div>

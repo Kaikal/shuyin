@@ -206,6 +206,11 @@ export interface PlatformApi {
   supportsPlaylistDetail: boolean
   supportsLyric: boolean
   search(keyword: string, page: number, limit: number): Promise<SearchResult>
+  /**
+   * 搜索联想（可选）：输入过程中快速给几个候选。
+   * 不实现的平台由调用方退回 `search(keyword, 1, 6)`。
+   */
+  suggest?(keyword: string): Promise<SearchSong[]>
   searchPlaylist?(keyword: string, page: number, limit: number): Promise<PlaylistSearchResult>
   /**
    * 平台此刻在推的歌单（歌单广场用）。

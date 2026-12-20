@@ -1,25 +1,19 @@
 /**
  * QQ 音乐（tx）
  *
- * **单曲搜索走 `c.y.qq.com/soso/fcgi-bin/client_search_cp`，不是 musicu。**
- * 这条是 2026-10 实测出来的关键结论，之前踩了很大的坑：
+ * **单曲搜索：musicu GET 为主，手机站 smartbox 兜底；不再用 client_search_cp。**
  *
- *   · `u.y.qq.com/cgi-bin/musicu.fcg` 的 `DoSearchForQQMusicDesktop` **匿名态限流极狠**：
- *     真实窗口大约「两三分钟只允许一次」，同一份 payload 隔 30s 打第二次就一路 `code 2001`
- *     （空列表），再等两分钟才恢复。它与参数无关——换 `comm.ct/cv`、加 `grp`、换查询词、
- *     GET 还是 POST，结果都一样。所以「改参数能绕过去」是错的，当初把它当参数问题去调，
- *     导致 QQ 搜索在用户侧长期表现为「一直不可用」。
+ * 2026-12-20 实网复核：
+ *   · `client_search_cp` / `search_for_qq_cp` 都已不稳定，经常挂 5 秒后 HTTP 500
+ *     （用户反复看到「QQ 音乐搜索请求失败 500」）；
+ *   · `u.y.qq.com/cgi-bin/musicu.fcg` 的 `DoSearchForQQMusicDesktop` 用 **GET + `?data=`**、
+ *     `comm.ct/cv/uin` 用字符串 `'19'/'1859'/'0'`、请求头带 `Origin`、参数带 `grp:1`
+ *     时可以正常返回 `req.data.body.song.list`（新字段 `file.size_128mp3` 等）；
+ *     但间歇性风控会回 `code 2001` 或空列表；
+ *   · 被风控时退回 `smartbox_new.fcg`（搜索框补全接口，80~200ms，只给 4 首但够点歌），
+ *     搜索页和联想都不再卡死或红 500。
  *
- * 2026-12-19 更新：原来用的 `search_for_qq_cp` 已经下线——任何参数（连最简 `w + format=json`）
- * 都直接回 HTTP 500 空 body，用户看到的就是「QQ 音乐搜索请求失败 500」（本机已复现）。
- * 改回 `client_search_cp` 实测正常：`format=json&...&cr=1`（不带 `new_json`）回老字段格式
- * （`songname/songmid/albummid/size128/size320/sizeflac/strMediaMid`），`normalize()` 直接能吃，
- * 分页、换词、连打都是 `code 0`、`totalnum` 600+、一次 20~30 条。
- * 以前记的「`client_search_cp` 返回 0 条」应是当时参数没带 `cr=1`（或切了 `new_json` 字段变了），
- * 别再切回 `search_for_qq_cp`。
- *
- * `musicu` 只留给**歌单搜索**（`search_type: 3`）——那个接口别处拿不到，且用户搜歌单的频率
- * 远低于搜歌，配上长缓存与长冷却就够了。
+ * `musicu` 的 POST + `musicu()` 限流冷却仍留给**歌单搜索**（`search_type: 3`）。
  */
 import { clean, commentText, emojiCode, getJson, getText, imageUrlsOf, postJson } from '../http'
 import { PlatformBusyError, asRankId, isRankId, rankRawId } from '../types'
@@ -36,7 +30,25 @@ const HEADERS: Record<string, string> = {
 }
 
 const MUSICU = 'https://u.y.qq.com/cgi-bin/musicu.fcg'
-const SEARCH_CP = 'https://c.y.qq.com/soso/fcgi-bin/client_search_cp'
+
+/** QQ 手机站搜索框补全：比完整搜索轻得多，也不会 500；搜不到主接口时也拿它兜底 */
+async function smartboxSongs(client: HttpClient, keyword: string): Promise<SearchSong[]> {
+  const j = await getJson(client,
+    `https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=${encodeURIComponent(keyword)}`
+    + `&format=json&g_tk=5381&inCharset=utf-8&outCharset=utf-8&platform=yqq.json`,
+    { headers: HEADERS, timeout: 3_000, retry: 0 })
+  const items: any[] = j?.data?.song?.itemlist ?? []
+  return items.map((it: any) => normalize({
+    mid: it.mid,
+    id: it.id,
+    name: it.name,
+    singer: String(it.singer ?? '')
+      .split(/[、/&,，]/).map((x: string) => x.trim()).filter(Boolean)
+      .map((name: string) => ({ name })),
+    album: {},
+    interval: 0,
+  }))
+}
 
 const https = (u?: string) => (u ? String(u).replace(/^http:\/\//, 'https://') : undefined)
 
@@ -71,15 +83,19 @@ const coverUrl = (albumMid?: string) => {
 /**
  * 这首歌真实可用的档位。
  *
- * `client_search_cp`（老字段格式）每首歌都带 `size128` / `size320` / `sizeflac` / `sizeape`，
- * **值为 0 就是没有这一档**（不是「还没算出来」——同一批里别的歌是有值的）。
- * QQ 没有 192k 这一档，所以不给 `192k`，UI 上那颗就该消失。
+ * 两套字段都要认：
+ *   · 老的 `client_search_cp` / `new_json`：顶层 `size128` / `size320` / `sizeflac` / `sizeape`；
+ *   · 新的 `musicu` 搜索（2026-12-20 起主用）：`file.size_128mp3` / `file.size_320mp3` /
+ *     `file.size_flac` / `file.size_ape`。
+ * 值为 0 就是没有这一档；QQ 没有 192k，不猜。
  */
 function qualitiesOf(s: any): string[] | undefined {
+  const f = s?.file ?? {}
+  const has = (...vals: unknown[]) => vals.some(v => Number(v ?? 0) > 0)
   const q: string[] = []
-  if (Number(s?.size128 ?? 0) > 0) q.push('128k')
-  if (Number(s?.size320 ?? 0) > 0) q.push('320k')
-  if (Number(s?.sizeflac ?? 0) > 0 || Number(s?.sizeape ?? 0) > 0) q.push('flac')
+  if (has(s?.size128, f.size_128mp3, f.size128)) q.push('128k')
+  if (has(s?.size320, f.size_320mp3, f.size320)) q.push('320k')
+  if (has(s?.sizeflac, s?.sizeape, f.size_flac, f.size_ape, f.sizeflac, f.sizeape)) q.push('flac')
   return q.length ? q : undefined
 }
 
@@ -87,6 +103,24 @@ function normalize(s: any): SearchSong {
   const album = s.album ?? {}
   const singer = (s.singer ?? []).map((a: any) => clean(a?.name)).filter(Boolean)
   const mid = String(s.mid ?? s.songmid ?? s.id ?? '')
+  const file = s.file ?? {}
+  /*
+   * 新老搜索接口字段名不同：老的顶层 `size128/size320/sizeflac`，新的在
+   * `file.size_128mp3/size_320mp3/size_flac/size_ape`；媒体 mid 也从
+   * `strMediaMid` 挪到了 `file.media_mid`。音源脚本仍按老字段读，所以把
+   * 新字段摊平补回 raw，两套并存。
+   */
+  const mediaMid = String(
+    s.strMediaMid ?? s.strmediamid ?? s.media_mid ?? s.mediaMid ?? file.media_mid ?? '',
+  ).trim()
+  const sizes: Record<string, number> = {}
+  const sizeMap: Array<[string, unknown]> = [
+    ['size128', s.size128 ?? file.size_128mp3 ?? file.size128],
+    ['size320', s.size320 ?? file.size_320mp3 ?? file.size320],
+    ['sizeflac', s.sizeflac ?? file.size_flac ?? file.sizeflac],
+    ['sizeape', s.sizeape ?? file.size_ape ?? file.sizeape],
+  ]
+  for (const [k, v] of sizeMap) if (Number(v ?? 0) > 0) sizes[k] = Number(v)
   return {
     id: mid,
     songmid: mid,
@@ -97,13 +131,18 @@ function normalize(s: any): SearchSong {
     albumId: album?.mid != null ? String(album.mid) : (s.albummid != null ? String(s.albummid) : undefined),
     interval: Number(s.interval ?? 0) || 0,
     img: coverUrl(album?.mid ?? s.albummid),
-    qualities: qualitiesOf(s),
+    qualities: qualitiesOf({ ...s, ...sizes }),
     // 老字段格式用 `songid` 而不是 `id`，两个都兜一下：
     // 音源脚本取直链时 `songmid` 是主键，`songId` 只作补充
     raw: {
       ...s,
       songmid: mid,
       songId: s.id != null ? String(s.id) : (s.songid != null ? String(s.songid) : mid),
+      ...(mediaMid
+        ? { strMediaMid: mediaMid, strmediamid: mediaMid, media_mid: mediaMid, mediaMid }
+        : {}),
+      ...sizes,
+      ...(album?.mid != null && s.albummid == null ? { albummid: String(album.mid) } : {}),
     },
   }
 }
@@ -390,14 +429,70 @@ export function createTxApi(client: HttpClient): PlatformApi {
     supportsLyric: true,
 
     async search(keyword, page, limit): Promise<SearchResult> {
-      const n = Math.min(Math.max(limit || 20, 1), 30)
-      const j = await getJson(client,
-        `${SEARCH_CP}?format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json`
-        + `&needNewCode=0&uin=0&t=0&p=${Math.max(1, page)}&n=${n}`
-        + `&w=${encodeURIComponent(keyword)}&aggr=1&cr=1&lossless=0`,
-        { headers: HEADERS })
-      const list: SearchSong[] = (j?.data?.song?.list ?? []).map(normalize)
-      return { list, total: Number(j?.data?.song?.totalnum ?? list.length), source: 'tx' }
+      /*
+       * 2026-12-20：`client_search_cp` 又稳定 500（服务端风控，客户端重试无效），
+       * 换回 **musicu GET**。之前记的「musicu 匿名限流 2001」实测是参数不对：
+       *   · 必须 GET，数据放在 `?data=`（JSON 字符串 urlencoded）；
+       *   · `comm` 里的 `ct/cv/uin` 必须是**字符串** `'19'/'1859'/'0'`；
+       *   · 请求头必须同时带 `Referer` 与 `Origin`（HEADERS 里都有）；
+       *   · 参数带 `grp: 1`、`search_type: 0`。
+       * 少了任何一条都会返回 code 2001 或空列表（见 2026-12-20 实网探测）。
+       * 返回结构在 `req.data.body.song.list`，字段是新版格式（`file.size_128mp3`
+       * 等，normalize 里已兼容）；`meta.sum` 是总数。
+       */
+      let primaryErr: unknown = null
+      try {
+        const n = Math.min(Math.max(limit || 20, 1), 30)
+        const p = Math.max(1, page)
+        const payload = {
+          comm: { ct: '19', cv: '1859', uin: '0' },
+          req: {
+            module: 'music.search.SearchCgiService',
+            method: 'DoSearchForQQMusicDesktop',
+            param: { grp: 1, num_per_page: n, page_num: p, query: keyword, search_type: 0 },
+          },
+        }
+        const url = `${MUSICU}?data=${encodeURIComponent(JSON.stringify(payload))}`
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (attempt > 0) await sleep(320)
+          const j = await getJson(client, url, { headers: HEADERS, timeout: 6_000, retry: 0 })
+          const sub = j?.req ?? {}
+          const code = Number(sub?.code ?? 0)
+          const raw = sub?.data?.body?.song?.list
+          if (code === 0 && Array.isArray(raw) && raw.length) {
+            const list: SearchSong[] = raw.map(normalize)
+            const total = Number(sub?.data?.meta?.sum ?? list.length) || list.length
+            return { list, total, source: 'tx' }
+          }
+          /* code 0 但空列表也可能是风控降级；继续重试 / 交给 smartbox 兜底 */
+          primaryErr = new Error(code ? `QQ 音乐搜索失败（code ${code}）` : 'QQ 音乐搜索返回空结果')
+        }
+      } catch (e) {
+        primaryErr = e
+      }
+      /*
+       * 主接口彻底不可用（被风控 code 2001 / 超时）：退回手机站 smartbox。
+       * 它一次只给 4 首，但 80~200ms 就回，够用户点到歌；
+       * 以前这里还有 `client_search_cp` 兜底，可那接口现在稳定挂 5 秒再 500
+       * （就是用户反复看到的「QQ 音乐搜索失败 500」），只会拖垮整页，撤掉。
+       */
+      try {
+        const list = await smartboxSongs(client, keyword)
+        return { list, total: list.length, source: 'tx' }
+      } catch (e2) {
+        const a = primaryErr instanceof Error ? primaryErr.message : String(primaryErr || '未知错误')
+        const b = e2 instanceof Error ? e2.message : String(e2)
+        throw new Error(b && b !== a ? `${a}；联想兜底也失败：${b}` : a)
+      }
+    },
+
+    /**
+     * 搜索联想：走手机站 `smartbox_new`（QQ 搜索框自己的补全接口），
+     * 一次 80~200ms，比拿完整搜索接口当联想快一个数量级，也不会 500。
+     * `itemlist` 只有 `id/mid/name/singer`，拼成 SearchSong 形状给 UI 复用。
+     */
+    async suggest(keyword) {
+      return smartboxSongs(client, keyword)
     },
 
     async searchPlaylist(keyword, page, limit): Promise<PlaylistSearchResult> {

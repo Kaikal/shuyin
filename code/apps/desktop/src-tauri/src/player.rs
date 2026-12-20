@@ -4613,6 +4613,70 @@ fn raw_for(item: &crate::srchost::ChainItem) -> Option<serde_json::Value> {
     if blank(o, "artist") && !item.artist.trim().is_empty() {
         o.insert("artist".to_string(), serde_json::json!(item.artist));
     }
+    /*
+     * 洛雪歌单（lxmc）里的酷狗歌把各档位 hash 放在 `qualitys[]` / `_qualitys`，
+     * 而音源脚本按洛雪 `musicInfo._types[quality].hash` 取档位 hash。缺 `_types` 时
+     * 脚本退回顶层 `hash`（128k 的 hash）去要 flac/320k，后端给不出地址——
+     * 2026-12-20 日志里连续多首酷狗歌取链失败被自动跳过（离人殇→青玉恋）就是这个形状。
+     * 在前端取链路径里由 `enrichMusicInfo` 补齐；原生 relay 走这里，同一套补齐。
+     */
+    let has_types = o
+        .get("_types")
+        .and_then(|x| x.as_object())
+        .map(|m| !m.is_empty())
+        .unwrap_or(false);
+    if !has_types {
+        let mut types = serde_json::Map::new();
+        let lists: Vec<(String, serde_json::Value)> = ["qualitys", "types", "_qualitys"]
+            .iter()
+            .filter_map(|k| o.get(*k).map(|v| (k.to_string(), v.clone())))
+            .collect();
+        for (key, val) in lists {
+            if key == "_qualitys" {
+                if let Some(map) = val.as_object() {
+                    for (t, v) in map {
+                        let t = t.trim();
+                        let Some(h) = v.get("hash").and_then(|x| x.as_str()).map(str::trim) else { continue };
+                        if t.is_empty() || h.is_empty() {
+                            continue;
+                        }
+                        let mut obj = types
+                            .get(t)
+                            .and_then(|x| x.as_object())
+                            .cloned()
+                            .unwrap_or_default();
+                        obj.insert("hash".to_string(), serde_json::json!(h));
+                        if let Some(s) = v.get("size") {
+                            obj.insert("size".to_string(), s.clone());
+                        }
+                        types.insert(t.to_string(), serde_json::Value::Object(obj));
+                    }
+                }
+            } else if let Some(arr) = val.as_array() {
+                for q in arr {
+                    let Some(t) = q
+                        .get("type")
+                        .or_else(|| q.get("quality"))
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                    else { continue };
+                    let Some(h) = q.get("hash").and_then(|x| x.as_str()).map(str::trim) else { continue };
+                    if t.is_empty() || h.is_empty() {
+                        continue;
+                    }
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("hash".to_string(), serde_json::json!(h));
+                    if let Some(s) = q.get("size") {
+                        obj.insert("size".to_string(), s.clone());
+                    }
+                    types.insert(t.to_string(), serde_json::Value::Object(obj));
+                }
+            }
+        }
+        if !types.is_empty() {
+            o.insert("_types".to_string(), serde_json::Value::Object(types));
+        }
+    }
     Some(v)
 }
 
@@ -6364,5 +6428,27 @@ mod tests {
         assert!(!epoch_stale(&sh, 10));
         sh.epoch_reset_at.store(now_ms(), Ordering::SeqCst);
         assert!(!epoch_stale(&sh, 1), "重载宽限窗内旧计数不算迟到");
+    }
+
+    /// 洛雪歌单酷狗歌只有 `qualitys/_qualitys` 档位 hash：原生 relay 送进音源脚本前
+    /// 必须补成洛雪契约的 `_types[quality].hash`，否则脚本拿 128k hash 去要 flac。
+    #[test]
+    fn raw_for_adds_types_from_lxmc_qualitys() {
+        let mut it = item(10);
+        it.platform = "kg".into();
+        it.raw = Some(serde_json::json!({
+            "songmid": "273954831",
+            "hash": "395EE564AD41ED861618D69CBFFACB00",
+            "qualitys": [
+                { "type": "128k", "hash": "395EE564AD41ED861618D69CBFFACB00", "size": "3.90 MiB" },
+                { "type": "flac", "hash": "FB4C5194D1B8E4D12E3B4E9F9B2C6D01", "size": "27.36 MiB" }
+            ]
+        }).to_string());
+        let v = raw_for(&it).expect("raw 应可解析");
+        assert_eq!(
+            v["_types"]["flac"]["hash"].as_str(),
+            Some("FB4C5194D1B8E4D12E3B4E9F9B2C6D01")
+        );
+        assert!(v["_types"]["128k"]["hash"].is_string());
     }
 }
