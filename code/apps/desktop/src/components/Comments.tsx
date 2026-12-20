@@ -22,7 +22,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { LocalTrack } from '@shuyin/core'
 import type { CommentPage, SearchSong, SongComment } from '@shuyin/lx-provider'
-import { apiFor, ensureSong, onlineId, platformName } from '../lib/online'
+import { apiFor, ensureSong, isOnlineTrack, platformName } from '../lib/online'
 import { IconClose, IconRefresh } from './icons'
 
 const PAGE = 20
@@ -261,17 +261,45 @@ export function Comments({ track }: { track: LocalTrack }) {
    * 注册表只留最近 1500 条，歌单里搁置几天的老歌早被挤出去了：歌能响
    * （播放路径走 ensureSong），评论却查空显示「本地歌曲没有平台评论」，
    * 请求根本没发出去（2026-12-18 实锤，batch28 之后用户再报「有的歌评论空」）。
+   *
    * 三态：undefined = 还在查（含重搜）；null = 查完真没有；有值 = 在线曲目。
+   *
+   * **重搜结果可能来自别的平台**（原平台搜不到、按歌名歌手跨平台兜底）：
+   * 旧代码用 `onlineId(song) === track.id` 当门槛，跨平台兜底回来的 song 永远
+   * 对不上队列 id，于是 `load()` 一次都不触发——明明查到了歌，评论区却是空
+   * 或一直「正在读取评论…」（2026-12-20 用户再报「还是有部分歌曲获取不到评论」）。
+   * 现在把「查回来的结果属于哪条 track」一起存进 state，用 trackId 对账，不再
+   * 要求平台 id 相同；`ensureSong` 抛错也接住（旧代码没有 `.catch`，请求一失败
+   * song 永远停在 undefined，面板永远转圈）。
    */
-  const [song, setSong] = useState<SearchSong | null | undefined>(undefined)
+  const [lookup, setLookup] = useState<
+    { trackId: string; song: SearchSong | null | undefined; err?: string } | null
+  >(null)
+  const [lookupTry, setLookupTry] = useState(0)
   useEffect(() => {
     let alive = true
-    setSong(undefined)
+    /* 本地曲目没有平台评论：不必按歌名去平台重搜一条别的歌回来 */
+    if (!isOnlineTrack(track)) {
+      setLookup({ trackId: track.id, song: null })
+      return () => { alive = false }
+    }
+    setLookup({ trackId: track.id, song: undefined })
     void ensureSong(track).then(s => {
-      if (alive) setSong(s ?? null)
+      if (alive) setLookup({ trackId: track.id, song: s ?? null })
+    }).catch(e => {
+      if (alive) {
+        setLookup({
+          trackId: track.id,
+          song: null,
+          err: e instanceof Error ? e.message : String(e),
+        })
+      }
     })
     return () => { alive = false }
-  }, [track.id])
+  }, [track.id, lookupTry])
+  const mine = lookup?.trackId === track.id ? lookup : null
+  const song = mine?.song
+  const lookupErr = mine?.err ?? null
   const api = song ? apiFor(song.source) : undefined
   const supported = !!api?.getComments
 
@@ -324,13 +352,23 @@ export function Comments({ track }: { track: LocalTrack }) {
     setList([]); setHot([]); setTotal(0); setPage(1); setHasMore(false); setError(null)
     /*
      * 注册表还没查回来（song 三态见组件顶部）时这里自然不 load；
-     * 另外要确认 song 就是这一首——换歌瞬间 render 里 song 还是上一首的
-     * （异步 setSong 还没生效），不比对 id 会朝上一首白白发一发请求。
+     * `mine` 已经按 trackId 对过账，换歌瞬间上一首的结果不会混进来。
      */
-    if (supported && song && onlineId(song) === track.id) load(1, false)
+    if (supported && song) load(1, false)
   }, [track.id, supported, load, song])
 
   /* 还在查注册表：给个加载态，别闪「暂不支持评论」（song 三态见上） */
+  if (lookupErr) {
+    return (
+      <div className="cm-empty">
+        <p>评论没取到</p>
+        <span>{lookupErr}</span>
+        <button className="link-btn" onClick={() => setLookupTry(n => n + 1)}>
+          <IconRefresh width={12} height={12} /> 重试
+        </button>
+      </div>
+    )
+  }
   if (song === undefined) {
     return (
       <div className="cm-loading">
@@ -340,7 +378,11 @@ export function Comments({ track }: { track: LocalTrack }) {
     )
   }
   if (!song) {
-    return <div className="cm-empty">本地歌曲没有平台评论</div>
+    return (
+      <div className="cm-empty">
+        {isOnlineTrack(track) ? '没有找到这首歌的平台信息，暂时取不到评论' : '本地歌曲没有平台评论'}
+      </div>
+    )
   }
   if (!supported) {
     return (

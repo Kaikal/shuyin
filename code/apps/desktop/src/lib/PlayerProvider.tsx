@@ -1083,7 +1083,19 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      */
     /*
      * `keepSound`（换音质）那一轮不按：同一首歌，旧档位继续响到新档位接上。
+     *
+     * **自动续播 / 失败重试 / 降档回退 / 试听换源也不按。**
+     * 这些轮次不是「用户点了别的歌、要把上一首掐掉」，而是上一首已经自然结束
+     * 或本来就该被换掉。2026-12-20 的事故：iOS《主角》放完自动接下一首，取链
+     * 超过 900ms，旧代码无条件挂这个定时器，到点发 `pause(why=load:ended)`——原生
+     * 当成用户暂停写死 `pause_at` / 停输出；后来链取全失败、后台冻结，回前台
+     * 已停成暂停态，看起来就是「播完就暂停、没有继续播放」。
+     * 只有「用户主动换歌且上一首确实还在响」才需要把旧声音按住。
      */
+    const autoAdvance =
+      why === 'ended' || why === 'silent-end' || why === 'retry-net' ||
+      why === 'quality-fallback' || why === 'trial' ||
+      why.startsWith('skip:') || why.startsWith('salvage:')
     let pressTimer = 0
     const cancelPress = () => {
       if (pressTimer) {
@@ -1091,12 +1103,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         pressTimer = 0
       }
     }
-    if (!opts?.restore && !opts?.keepSound) {
+    if (!opts?.restore && !opts?.keepSound && !autoAdvance && snapRef.current.playing === true) {
       pressTimer = window.setTimeout(() => {
         pressTimer = 0
         if (seq !== onlineSeq.current) return
         setSnapshot(s => (s.playing ? { ...s, playing: false } : s))
-        /* 带上代号：这一轮的暂停比之前所有操作都新，旧一轮还没落地的加载就此作废 */
+        /*
+         * 只做「换歌静音」：原生按 `why` 的 `load:` 前缀走 HaltForSwitch，
+         * 不写用户暂停、不碰 `want_play` / `pause_at`。带上代号，比它旧的加载作废。
+         */
         void bridge.pause(ep, `load:${why}`).catch(() => { /* 还没加载过 / 命令不存在：都无所谓 */ })
       }, 900)
     }

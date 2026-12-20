@@ -752,6 +752,12 @@ export function createKwApi(client: HttpClient): PlatformApi {
             .catch(() => null)
           : Promise.resolve(null),
       ])
+      /* 业务失败（result 不是 ok）别静默当成 0 条评论 */
+      const result = String(j?.result ?? '').trim()
+      if (result && result.toLowerCase() !== 'ok') {
+        const msg = clean(j?.msg ?? j?.message ?? '')
+        throw new Error(msg || `酷我评论接口返回 ${result}`)
+      }
       const rows: any[] = Array.isArray(j?.rows) ? j.rows : []
       const hot: SongComment[] = (Array.isArray(hotJ?.rows) ? hotJ.rows : []).map(kwCommentOf)
       const hotIds = new Set(hot.map(c => c.id))

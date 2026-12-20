@@ -472,6 +472,15 @@ export function createWyApi(client: HttpClient): PlatformApi {
       const j = await getJson(client,
         `https://music.163.com/api/v1/resource/comments/R_SO_4_${encodeURIComponent(song.id)}`
         + `?limit=${limit}&offset=${offset}`, { headers: HEADERS })
+      /*
+       * 风控 / 错误响应（如 code=-460）也会带 `json` 形状但没有 comments。
+       * 旧代码不查 code，会把错误静默当成「0 条评论」，用户看到「还没有评论」
+       * 还以为是歌真没评论。非 200 明确抛错，面板能显示原因并重试。
+       */
+      const code = Number(j?.code ?? 200)
+      if (code !== 200) {
+        throw new Error(clean(j?.message ?? j?.msg) || `网易云评论接口返回 ${code}`)
+      }
       const hot: SongComment[] = page === 1 ? (j?.hotComments ?? []).map(toComment) : []
       const seen = new Set(hot.map(c => c.id))
       const list: SongComment[] = (j?.comments ?? []).map(toComment).filter((c: SongComment) => {

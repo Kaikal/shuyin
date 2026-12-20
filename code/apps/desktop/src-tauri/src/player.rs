@@ -3355,6 +3355,51 @@ impl Player {
         let _ = self.tx.send(Cmd::Pause { hold: true });
     }
 
+    /// 带代号的暂停：迟到的旧暂停作废，接受的暂停把 `latest_epoch` 抬到这一轮。
+    ///
+    /// **为什么必须带代号**（2026-12-20 日志）：前端那时还是不管什么加载都挂
+    /// 900ms 的「按住上一首」，自动续播放完《主角》后链还没回来，定时器就发来
+    /// 一条 `pause why=load:ended`。旧实现无条件执行 `Cmd::Pause{hold:true}`：
+    /// 写 `pause_at` / `want_play=false` / 停 AudioUnit——用户没按暂停，歌却停在
+    /// 那里，50 分钟后回前台点播放也被当成「过时的 resume」。
+    ///
+    /// 现在前端也修了（自动续播不再按），但原生这侧仍要守住：`load:` 走
+    /// [`Player::halt_for_switch`]，只有真正的用户暂停才进 `Cmd::Pause`。
+    pub fn pause_with_epoch(&self, epoch: u64, why: &str) {
+        if epoch_stale(&self.shared, epoch) {
+            log_line(&format!(
+                "pause skipped ep={epoch} < latest={} why={why}",
+                self.shared.latest_epoch.load(Ordering::SeqCst)
+            ));
+            return;
+        }
+        if epoch > 0 {
+            self.shared.latest_epoch.fetch_max(epoch, Ordering::SeqCst);
+        }
+        self.pause();
+    }
+
+    /// 换歌取链期间「先把上一首按住」：**不是用户暂停**。
+    ///
+    /// 只发 `Cmd::HaltForSwitch`：停旧 sink、位置时长归零，不写 `pause_at`、不碰
+    /// `want_play` / `relay_target` / `hold_spent`，也不停 iOS AudioUnit（详见该命令
+    /// 的注释；停输出会让后台进程被系统挂起、把正在回来的取链线程一起冻住）。
+    /// 代号校验与 `Cmd::Play` 同款：已经被更新的操作顶掉的 halt 直接丢掉。
+    pub fn halt_for_switch(&self, epoch: u64, why: &str) {
+        if epoch_stale(&self.shared, epoch) {
+            log_line(&format!(
+                "halt skipped ep={epoch} < latest={} why={why}",
+                self.shared.latest_epoch.load(Ordering::SeqCst)
+            ));
+            return;
+        }
+        if epoch > 0 {
+            self.shared.latest_epoch.fetch_max(epoch, Ordering::SeqCst);
+        }
+        log_line(&format!("halt[switch] ep={epoch} why={why}"));
+        let _ = self.tx.send(Cmd::HaltForSwitch { duration_hint: 0.0 });
+    }
+
     /// 不作保活的暂停：把音频让出去。
     ///
     /// 来电 / 别的 App 抢音频会话（中断 Began）、定时关闭到点、需要立刻静默的
@@ -3664,6 +3709,25 @@ impl Player {
             let _ = self.tx.send(Cmd::Resume);
         }
         has
+    }
+
+    /// 带代号的恢复播放：已经被后来的暂停/换歌顶掉的旧 resume 直接丢弃。
+    ///
+    /// 事故日志里前端拿到 `pause(idx=29)` 之后仍有迟到的命令，旧实现不校验代号，
+    /// 一条旧 resume 就能把 `want_play` 重新拉起来（和 `Cmd::Play` 的迟到问题同源）。
+    /// 被丢弃时返回当前的 `has_sink`（别让前端误以为播放器没了去重新加载）。
+    pub fn resume_with_epoch(&self, epoch: u64, why: &str) -> bool {
+        if epoch_stale(&self.shared, epoch) {
+            log_line(&format!(
+                "resume skipped ep={epoch} < latest={} why={why}",
+                self.shared.latest_epoch.load(Ordering::SeqCst)
+            ));
+            return self.shared.has_sink.load(Ordering::SeqCst);
+        }
+        if epoch > 0 {
+            self.shared.latest_epoch.fetch_max(epoch, Ordering::SeqCst);
+        }
+        self.resume()
     }
 
     pub fn stop(&self) {
@@ -4334,6 +4398,21 @@ const LIVE_CAP: &str = "flac";
 /// 代价只是「重载后头 4 秒内一次迟到的旧请求也可能被执行」——旧前端已经死了，
 /// 不会真有迟到的请求。
 const EPOCH_RESET_GRACE_MS: u64 = 4_000;
+
+/// 带代号的命令（pause / resume / halt）是不是已经被后来的操作顶掉了。
+///
+/// 判据必须和 `Cmd::Play` 里那段完全一致：只有带代号（> 0）、确实比 `latest_epoch`
+/// 小、且不在「前端刚重载、epoch 从头数」的宽限窗内，才算迟到。
+fn epoch_stale(sh: &Shared, epoch: u64) -> bool {
+    if epoch == 0 {
+        return false;
+    }
+    let latest = sh.latest_epoch.load(Ordering::SeqCst);
+    let reset_at = sh.epoch_reset_at.load(Ordering::SeqCst);
+    let just_reset =
+        reset_at > 0 && now_ms().saturating_sub(reset_at) < EPOCH_RESET_GRACE_MS;
+    epoch < latest && !just_reset
+}
 /// 全失败之后自愈重试：轮数（跨轮次累计，不再是每轮重开的假预算）与间隔。
 ///
 /// · 非断网（歌/源此刻没货）：6 轮 × 15 秒 ≈ 一分半；
@@ -6220,5 +6299,70 @@ mod tests {
         assert!(!hard_no_answer(
             "星海音乐源: Dns Failed: resolve dns name 'api.xinghai.com:443' failed"
         ));
+    }
+
+    fn bare_player() -> (Player, std::sync::mpsc::Receiver<Cmd>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (Player { tx, shared: Arc::new(Shared::default()) }, rx)
+    }
+
+    /// 2026-12-20「播完《主角》就暂停、不续播」的代号守卫：
+    /// 被后来操作顶掉的旧 pause / resume / halt 一律丢弃；新的 halt 只发
+    /// `HaltForSwitch`（不写用户暂停意图），并把 latest_epoch 抬上去。
+    #[test]
+    fn epoch_guard_drops_stale_pause_resume_halt() {
+        let (p, rx) = bare_player();
+        p.shared.latest_epoch.store(5, Ordering::SeqCst);
+        p.halt_for_switch(4, "load:ended");
+        assert!(rx.try_recv().is_err(), "迟到 halt 不应入队");
+        p.pause_with_epoch(4, "toggle:pause");
+        assert!(rx.try_recv().is_err(), "迟到 pause 不应入队");
+        let _ = p.resume_with_epoch(4, "toggle:play");
+        assert!(rx.try_recv().is_err(), "迟到 resume 不应入队");
+        assert_eq!(p.shared.latest_epoch.load(Ordering::SeqCst), 5);
+
+        p.halt_for_switch(6, "load:next");
+        assert_eq!(p.shared.latest_epoch.load(Ordering::SeqCst), 6);
+        match rx.try_recv() {
+            Ok(Cmd::HaltForSwitch { duration_hint }) => assert_eq!(duration_hint, 0.0),
+            _ => panic!("接受的新 halt 应该发 HaltForSwitch"),
+        }
+
+        p.pause_with_epoch(7, "toggle:pause");
+        assert_eq!(p.shared.latest_epoch.load(Ordering::SeqCst), 7);
+        match rx.try_recv() {
+            Ok(Cmd::Pause { hold }) => assert!(hold),
+            _ => panic!("接受的新 pause 应该发 Cmd::Pause"),
+        }
+    }
+
+    /// `load:*` 的「先按住上一首」绝不能当用户暂停：不写 `pause_at`、不熄
+    /// `want_play` / `interrupt_resume`——否则自动续播的链还没回来歌就被停死。
+    #[test]
+    fn halt_for_switch_keeps_user_intent_untouched() {
+        let (p, rx) = bare_player();
+        p.shared.want_play.store(true, Ordering::SeqCst);
+        p.shared.interrupt_resume.store(true, Ordering::SeqCst);
+        p.halt_for_switch(3, "load:ended");
+        match rx.try_recv() {
+            Ok(Cmd::HaltForSwitch { .. }) => {}
+            _ => panic!("应发 HaltForSwitch"),
+        }
+        assert!(p.shared.want_play.load(Ordering::SeqCst));
+        assert!(p.shared.pause_at.lock().unwrap().is_none());
+        assert!(p.shared.interrupt_resume.load(Ordering::SeqCst));
+    }
+
+    /// 代号比较与 Cmd::Play 一致：0 不带代号永远执行；刚重载的宽限窗不比较。
+    #[test]
+    fn epoch_stale_rules() {
+        let sh = Shared::default();
+        assert!(!epoch_stale(&sh, 0));
+        sh.latest_epoch.store(9, Ordering::SeqCst);
+        assert!(epoch_stale(&sh, 8));
+        assert!(!epoch_stale(&sh, 9));
+        assert!(!epoch_stale(&sh, 10));
+        sh.epoch_reset_at.store(now_ms(), Ordering::SeqCst);
+        assert!(!epoch_stale(&sh, 1), "重载宽限窗内旧计数不算迟到");
     }
 }

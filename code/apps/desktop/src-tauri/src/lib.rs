@@ -13,7 +13,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.5.batch31";
+pub const BUILD_TAG: &str = "1.0.6.batch32";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -2812,8 +2812,24 @@ fn delete_source_script(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn pause(app: AppHandle, player: State<'_, Player>) {
-    player.pause();
+fn pause(
+    app: AppHandle,
+    player: State<'_, Player>,
+    epoch: Option<u64>,
+    why: Option<String>,
+) {
+    let ep = epoch.unwrap_or(0);
+    let why = why.unwrap_or_default();
+    /*
+     * `load:` 开头的是前端「换歌取链期间先把上一首按住」的定时器，不是用户暂停：
+     * 走 `HaltForSwitch`——停旧 sink、不碰 `want_play` / `pause_at` / iOS 输出。
+     * 以前这里一律按用户暂停处理，自动续播取链慢 900ms 就把歌停死（2026-12-20）。
+     */
+    if why.starts_with("load:") {
+        player.halt_for_switch(ep, &why);
+        return;
+    }
+    player.pause_with_epoch(ep, &why);
     /*
      * 用户自己按的暂停：iOS 那条「耳机回来接着放」的意图作废。
      * 不作废的话，「蓝牙断开 → 在 App 里按暂停 → 耳机重连」会自己响起来。
@@ -2833,8 +2849,15 @@ fn pause(app: AppHandle, player: State<'_, Player>) {
 /// 没了（被 Stop 收掉 / 上一轮加载失败），这时前端**立刻**重新加载，而不是
 /// 干等 900ms 的回查超时再推倒重来（那一段用户听到的是「咔一下、转圈、又从头放」）。
 #[tauri::command]
-fn resume(app: AppHandle, player: State<'_, Player>) -> bool {
-    let ok = player.resume();
+fn resume(
+    app: AppHandle,
+    player: State<'_, Player>,
+    epoch: Option<u64>,
+    why: Option<String>,
+) -> bool {
+    let ep = epoch.unwrap_or(0);
+    let why = why.unwrap_or_default();
+    let ok = player.resume_with_epoch(ep, &why);
     /* 同上：恢复播放也要立刻把卡片翻成 ⏸（iOS 起播可能失败，900ms 那拍纠回来） */
     crate::ios_media::push_card_truth(&app, "resume");
     ok

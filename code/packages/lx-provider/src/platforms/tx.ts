@@ -694,11 +694,42 @@ export function createTxApi(client: HttpClient): PlatformApi {
      * `topid` 要的是**数字 songid**（不是 songmid 那串 mid）——搜索结果里
      * `raw.songId` 就是这个数，所以取它；没有就退回 id（mid 传进去会拿到空列表）。
      *
+     * **洛雪歌单（lxmc）的坑**（2026-12-20 实锤，抽样 12 首 QQ 歌评论全部 0 条）：
+     * `raw.songId` 存的是 `meta.songId`，对 QQ 来说那其实是 **songmid**
+     * （如 `0039MnYb0qxYhV`），真正的数字 id 在 `raw.id`（如 97773）。旧代码按
+     * `raw.songId ?? raw.songid ?? raw.id` 先取到 mid 就发了请求，接口只回空列表。
+     * 现在按「是不是纯数字」挑，真的只有 mid 时再向 QQ 查一次数字 id。
+     *
      * `cmd=6` 是热评、`cmd=8` 是最新。首屏给热评更有内容感，翻页时再切最新。
      */
     async getComments(song, page = 1, limit = 20): Promise<CommentPage> {
       const raw = song.raw as any
-      const topid = String(raw?.songId ?? raw?.songid ?? raw?.id ?? song.id)
+      const numeric = (...vals: unknown[]): string => {
+        for (const v of vals) {
+          const s = v == null ? '' : String(v).trim()
+          if (/^\d+$/.test(s)) return s
+        }
+        return ''
+      }
+      let topid = numeric(raw?.songId, raw?.songid, raw?.id, song.id)
+      if (!topid) {
+        const mid = String(raw?.songmid ?? raw?.mid ?? song.songmid ?? song.id ?? '').trim()
+        if (mid) {
+          try {
+            const d = await postJson(client, MUSICU, {
+              comm: { ct: '24', cv: '0', uin: '0', format: 'json' },
+              req_1: {
+                method: 'get_song_detail',
+                module: 'music.pf_song_detail_svr',
+                param: { song_mid: mid },
+              },
+            }, { headers: HEADERS, timeout: 6_000 })
+            const id = d?.req_1?.data?.track_info?.id
+            if (id != null && /^\d+$/.test(String(id).trim())) topid = String(id).trim()
+          } catch { /* 查不到就落到下面明确报错，别静默当「没有评论」 */ }
+        }
+      }
+      if (!topid) throw new Error('这条 QQ 音乐记录缺少数字 songid，取不到评论')
       const j = await getJson(client,
         `https://c.y.qq.com/base/fcgi-bin/fcg_global_comment_h5.fcg?g_tk=5381&loginUin=0&hostUin=0`
         + `&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0`

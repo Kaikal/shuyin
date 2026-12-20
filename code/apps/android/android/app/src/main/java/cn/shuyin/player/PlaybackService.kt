@@ -244,6 +244,23 @@ class PlaybackService : Service() {
     /** 被压低音量前的原始音量；-1 表示当前没有被压低 */
     private var duckedFrom: Float = -1f
 
+    /**
+     * 丢焦点后的「观察窗口」令牌（见 handleFocusLoss）。
+     *
+     * 相机拍照（不录像）也会向系统申请音频焦点（快门静音 / 独占提示），
+     * 但它并不会播放媒体。以前一收到 LOSS/LOSS_TRANSIENT 就立刻暂停，
+     * 用户打开相机拍张照音乐就停了（2026-12-20 反馈）。
+     * 现在先记下焦点丢失、继续观察几百毫秒：真的出现别的媒体播放 / 录像 /
+     * 通话才让路；只是拍照就继续播。任何新的焦点事件 / 用户操作都会递增它，
+     * 迟到的观察回调看到令牌对不上就自己退出。
+     */
+    private var focusLossSeq = 0
+    /** 这次让路是不是因为通话/语音（部分 ROM 通话结束不发 GAIN，允许后台探活接回） */
+    private var focusLossWasCall = false
+    /** 焦点丢失观察步长与次数：220ms × 4 ≈ 0.9s，够抖音起播又短到不拖拍 */
+    private val FOCUS_LOSS_STEP_MS = 220L
+    private val FOCUS_LOSS_STEPS = 4
+
     private var trackPath: String? = null
     private var trackUrl: String? = null
     private var index: Int = -1
@@ -536,7 +553,17 @@ class PlaybackService : Service() {
                     LockScreen.trace("net back → 续播 idx=$index pos=${NowPlaying.pos}")
                     main.post {
                         if (!wantPlay || mp == null) return@post
+                        /*
+                         * 网回来了不等于可以抢焦点起播：
+                         * 用户可能已经暂停 / 焦点被抖音等抢走；以前这里直接 `mp.start()`
+                         * 绕过焦点状态机，会盖在别人的声音上。走 requestFocus 检查再起。
+                         */
+                        if (focusLost || focusPaused || !requestFocus(force = true)) {
+                            LockScreen.trace("net back: 焦点不在手 / 其他音频占用，不自动起播")
+                            return@post
+                        }
                         mp?.start()
+                        startForegroundSafe()
                         push()
                         updateNotif()
                     }
@@ -582,6 +609,11 @@ class PlaybackService : Service() {
              */
             if (pauseAt > 0 && SystemClock.elapsedRealtime() - pauseAt < delayMs + 2_000) {
                 LockScreen.trace("err-skip 撤: 用户已按暂停 idx=$at why=$why")
+                return@postDelayed
+            }
+            /* 焦点在别的 App 手里 / 别家正在放媒体或录像：后台自愈不许抢回来 */
+            if (focusPaused || focusLost || otherAudioActive()) {
+                LockScreen.trace("err-skip 撤: 其他 App 正在使用音频 idx=$at why=$why")
                 return@postDelayed
             }
             val next = takePrefetch()
@@ -688,6 +720,7 @@ class PlaybackService : Service() {
         mp = null
         prepared = false
         wantPlay = false
+        abandonFocus()
         /*
          * 本地文件卡死：清掉路径，避免「点播放 → 又打开同一个文件 → 又卡 25 秒」。
          * 缓存目录里的那份在后台线程里删（见 [releaseDetached]）；用户自己导入 /
@@ -717,21 +750,30 @@ class PlaybackService : Service() {
         when (intent?.action) {
             ACT_PLAY_FILE -> {
                 val (auto, stale) = gateAutoplay(intent)
-                trackPath = intent.getStringExtra("path")
-                trackUrl = null
-                index = intent.getIntExtra("index", -1)
-                autoAdvanced = -1
-                open(intent.getDoubleExtra("startAt", 0.0), auto, 0.0, if (stale) "play_file(迟到)" else "play_file")
-                if (stale) LockScreen.trace("  迟到的加载（play_file）：准备音源但不出声")
+                if (stale && mp != null) {
+                    /* 迟到且手里已经有播放器（更新的歌或用户已暂停）：不许把当前曲目顶掉 */
+                    LockScreen.trace("  丢弃迟到加载（play_file）：已有播放器在握")
+                } else {
+                    trackPath = intent.getStringExtra("path")
+                    trackUrl = null
+                    index = intent.getIntExtra("index", -1)
+                    autoAdvanced = -1
+                    open(intent.getDoubleExtra("startAt", 0.0), auto, 0.0, if (stale) "play_file(迟到)" else "play_file")
+                    if (stale) LockScreen.trace("  迟到的加载（play_file）：准备音源但不出声")
+                }
             }
             ACT_PLAY_URL -> {
                 val (auto, stale) = gateAutoplay(intent)
-                trackUrl = intent.getStringExtra("url")
-                trackPath = null
-                index = intent.getIntExtra("index", -1)
-                autoAdvanced = -1
-                open(intent.getDoubleExtra("startAt", 0.0), auto, intent.getDoubleExtra("durationHint", 0.0), if (stale) "play_url(迟到)" else "play_url")
-                if (stale) LockScreen.trace("  迟到的加载（play_url）：准备音源但不出声")
+                if (stale && mp != null) {
+                    LockScreen.trace("  丢弃迟到加载（play_url）：已有播放器在握")
+                } else {
+                    trackUrl = intent.getStringExtra("url")
+                    trackPath = null
+                    index = intent.getIntExtra("index", -1)
+                    autoAdvanced = -1
+                    open(intent.getDoubleExtra("startAt", 0.0), auto, intent.getDoubleExtra("durationHint", 0.0), if (stale) "play_url(迟到)" else "play_url")
+                    if (stale) LockScreen.trace("  迟到的加载（play_url）：准备音源但不出声")
+                }
             }
             /*
              * 前端点暂停 / 继续。这两条是**用户意图**，必须先清掉「焦点补偿」标记，
@@ -750,21 +792,40 @@ class PlaybackService : Service() {
              * `setPlayingInService` 里带着兜底（没有播放器就用当前曲目或预告重新 open）。
              */
             ACT_PAUSE -> {
-                LockScreen.trace(
-                    "src=frontend pause why=${intent.getStringExtra("why") ?: ""} " +
-                        "e=${intent.getLongExtra("epoch", 0L)} cur=$intentEpoch",
-                )
-                claimEpoch(intent)
-                setPlayingInService(false)
+                val why = intent.getStringExtra("why") ?: ""
+                val e = intent.getLongExtra("epoch", 0L)
+                LockScreen.trace("src=frontend pause why=$why e=$e cur=$intentEpoch")
+                if (isStaleEpoch(intent)) {
+                    /* 迟到的旧暂停不许把刚点的新歌 / 新 resume 按死 */
+                    LockScreen.trace("  忽略迟到暂停 e=$e < cur=$intentEpoch why=$why")
+                } else if (why.startsWith("load:")) {
+                    /*
+                     * 换歌取链时「先把上一首按住」：不是用户暂停。
+                     * 走 HaltForSwitch 语义（只停旧输出），绝不能写 pauseAt / wantPlay=false，
+                     * 否则链回来后的 play_url 会被当成「用户暂停后又要播」而状态错乱。
+                     */
+                    claimEpoch(intent)
+                    haltForSwitch(e, why)
+                } else {
+                    claimEpoch(intent)
+                    setPlayingInService(false)
+                }
             }
             ACT_RESUME -> {
-                LockScreen.trace(
-                    "src=frontend resume why=${intent.getStringExtra("why") ?: ""} " +
-                        "e=${intent.getLongExtra("epoch", 0L)} cur=$intentEpoch",
-                )
-                claimEpoch(intent)
-                startForegroundSafe()
-                setPlayingInService(true)
+                val why = intent.getStringExtra("why") ?: ""
+                val e = intent.getLongExtra("epoch", 0L)
+                LockScreen.trace("src=frontend resume why=$why e=$e cur=$intentEpoch")
+                if (isStaleEpoch(intent)) {
+                    /*
+                     * 旧 resume 不能抢回焦点：用户已经暂停（或点了别的歌）之后，
+                     * 一条迟到的 resume 会 requestFocus 把抖音等正在放的 App 打断。
+                     */
+                    LockScreen.trace("  忽略迟到 resume e=$e < cur=$intentEpoch why=$why")
+                } else {
+                    claimEpoch(intent)
+                    startForegroundSafe()
+                    setPlayingInService(true)
+                }
             }
             ACT_TOGGLE -> toggleInService()
             ACT_STOP -> stopPlayback()
@@ -884,6 +945,14 @@ class PlaybackService : Service() {
         wantPlay = autoplay
         /* 真要放了：上一次「用户按暂停」的记号不再代表当前意图 */
         if (autoplay) pauseAt = 0L
+        /*
+         * **不播就不攥着音频焦点。**
+         * 恢复会话的预加载（autoplay=false）或迟到的旧加载只准备音源；
+         * 暂停态还占着 AUDIOFOCUS_GAIN 会跟抖音等 App 互相抢焦点。
+         */
+        if (!autoplay) {
+            abandonFocus()
+        }
         errorText = null
         expectDur = durationHint
         netStall = false
@@ -945,6 +1014,8 @@ class PlaybackService : Service() {
             if (dur > 5.0 && expectDur >= 90.0 && dur < expectDur * 0.6 && expectDur - dur >= 40.0) {
                 errorText = "只拿到 ${dur.toInt()} 秒的试听片段（整曲 ${expectDur.toInt()} 秒）"
                 wantPlay = false
+                /* 这条链不要了：别替一个不会出声的播放器占着焦点 */
+                abandonFocus()
                 LockScreen.trace("trial idx=$index real=${dur.toInt()}s expect=${expectDur.toInt()}s → 拒绝播放")
                 /*
                  * 9 秒：前端 `salvage` 会绕过缓存重新取链（多音源并行 + 跨平台兜底），
@@ -970,13 +1041,19 @@ class PlaybackService : Service() {
                  * 那时 `wantPlay` 已经被压成 false 了；但「先点播放、焦点后被人抢」
                  * 的时序下 `wantPlay` 还是 true，而 READY 恰好晚于 LOSS。
                  * 只有 `focusLost` 能把这两种时序分开。
+                 *
+                 * **先要焦点、拿到了再 start()**：以前顺序反了，而且不看
+                 * requestFocus() 的返回值——自动接下一首在后台撞上抖音时，
+                 * 照样先出声再抢焦点，用户听到的就是两边一起响 / 抖音被我们打断。
                  */
                 if (focusLost) {
                     LockScreen.trace("onPrepared: 焦点在别处，暂不起播")
-                } else {
+                } else if (requestFocus(force = MainActivity.foregroundNow())) {
                     player.start()
                     startForegroundSafe()
-                    requestFocus()
+                } else {
+                    LockScreen.trace("onPrepared: 未拿到音频焦点，暂不起播（不抢其他 App）")
+                    wantPlay = false
                 }
             }
             syncSessionMeta()
@@ -994,6 +1071,7 @@ class PlaybackService : Service() {
                 SleepTimer.clear()
                 wantPlay = false
                 endedFlag = true
+                abandonFocus()
                 toastOut("定时关闭：这一首已播完")
                 LockScreen.trace("sleep end-of-track → stop advance")
                 push()
@@ -1046,8 +1124,14 @@ class PlaybackService : Service() {
                     LockScreen.trace("end idx=$index prefetch=${if (next == null) "空" else next.index} 余=$left")
                     if (next != null) main.post { playPrefetched(next) }
                     else {
+                        /*
+                         * 没有预告了，交给前端接下一首：这期间播放器不出声，
+                         * 必须把焦点放掉（暂停态攥着 GAIN 会打断其他 App，
+                         * 而且下一条焦点丢失回调会把 focusLost 写脏）。
+                         */
                         endedFlag = true
                         wantPlay = false
+                        abandonFocus()
                         push()
                         updateNotif()
                     }
@@ -1093,6 +1177,8 @@ class PlaybackService : Service() {
                 prepWatch += 1
                 errorText = "播放失败（$what/$extra）"
                 wantPlay = false
+                /* 这条链失败了，先不占焦点；后台自愈要播下一首时再按规矩申请 */
+                abandonFocus()
                 push()
                 /*
                  * **「交前端」不等于「干等」。**
@@ -1126,6 +1212,7 @@ class PlaybackService : Service() {
             val wanted = wantPlay
             errorText = "无法打开音频：${e.message}"
             wantPlay = false
+            abandonFocus()
             /* 用户本来就没让放（会话恢复的预加载）：别过 15 秒自己接下一首 */
             if (wanted) armErrSkip("open:${e.javaClass.simpleName}")
             push()
@@ -1224,15 +1311,41 @@ class PlaybackService : Service() {
         autoAdvanced = p.index
         open(0.0, true, p.duration, "prefetch")
         startForegroundSafe()
-        requestFocus()
+        /*
+         * 不在这里无条件 requestFocus()：焦点申请放在 onPrepared 里，
+         * 且要过「是不是别的 App 正在放媒体/录像」的检查。这里硬申请会把
+         * 正在放抖音/相机的用户打断，也会让取消了加载的暂停态被拉起来。
+         */
         updateNotif()
         push()
+    }
+
+    /**
+     * 换歌取链时把上一首按住（`why` 以 `load:` 开头）。
+     *
+     * 语义对齐桌面/iOS 的 `HaltForSwitch`：**不是用户暂停**。
+     * 只停当前输出并释放焦点，等新的 `play_url` 到了由 `open(onPrepared)`
+     * 重新申请焦点起播；不写 `pauseAt`、不把 `wantPlay` 盖成 false，
+     * 也不走 `setPlayingInService(false)`（那条会留下用户暂停的账）。
+     */
+    private fun haltForSwitch(epoch: Long, why: String) {
+        LockScreen.trace("halt[switch] e=$epoch why=$why idx=$index want=$wantPlay")
+        safe { mp?.pause() }
+        abandonFocus()
+        push()
+        updateNotif()
     }
 
     /** 把命令里带的代号记成「当前意图」；不带（0）就什么都不做 */
     private fun claimEpoch(intent: Intent) {
         val e = intent.getLongExtra("epoch", 0L)
         if (e > intentEpoch) intentEpoch = e
+    }
+
+    /** 这条命令是不是「迟到」的：带代号且比当前最新意图旧 */
+    private fun isStaleEpoch(intent: Intent): Boolean {
+        val e = intent.getLongExtra("epoch", 0L)
+        return e > 0L && intentEpoch > 0L && e < intentEpoch
     }
 
     /**
@@ -1309,6 +1422,7 @@ class PlaybackService : Service() {
     private fun stopPlayback() {
         wantPlay = false
         endedFlag = false
+        focusLossSeq += 1
         /* 播放器要拆了：看门狗和自救定时器都不许再碰它 */
         prepWatch += 1
         errSkipSeq += 1
@@ -1535,8 +1649,12 @@ class PlaybackService : Service() {
             }
             if (!out || !resumeOnDeviceBack) return
             resumeOnDeviceBack = false
+            /*
+             * 自动恢复也要先让路给“别家正在放/录像”：用户耳机插回来时可能正在刷抖音，
+             * 这时直接 requestFocus 会把对方打断。auto=true 会先检查 otherAudioActive。
+             */
             LockScreen.trace("device back → resume")
-            setPlayingInService(true)
+            setPlayingInService(true, auto = true)
         }
     }
 
@@ -1717,11 +1835,15 @@ class PlaybackService : Service() {
         val p = mp
         if (p == null || !(try { p.active } catch (_: Exception) { false })) {
             /* 已经停了：定时器过期就完事，别提示，也别去动队列 */
+            abandonFocus()
             push()
             return
         }
         wantPlay = false
+        resumeOnDeviceBack = false
         p.fadeOutAndPause(1800)
+        /* 淡出期间仍在出声，但不再需要焦点；别让定时关闭后的暂停态占着焦点打断别人 */
+        abandonFocus()
         toastOut("定时关闭：已暂停播放")
         LockScreen.trace("sleep fired → fadeOutAndPause")
         push()
@@ -2383,10 +2505,10 @@ class PlaybackService : Service() {
      *
      * 播放器还不存在 / 还没 prepared（首包前、正在取链）时仍然交给前端走完整链路。
      */
-    private fun setPlayingInService(want: Boolean, fromFocus: Boolean = false) {
+    private fun setPlayingInService(want: Boolean, fromFocus: Boolean = false, auto: Boolean = false) {
         val p = mp
         LockScreen.trace(
-            "setPlaying want=$want focus=$fromFocus mp=${p != null} prepared=$prepared " +
+            "setPlaying want=$want focus=$fromFocus auto=$auto mp=${p != null} prepared=$prepared " +
                 "playing=${try { p?.isPlaying } catch (e: Exception) { null }} " +
                 "active=${try { p?.active } catch (e: Exception) { null }} out=${outRoute()}",
         )
@@ -2405,24 +2527,32 @@ class PlaybackService : Service() {
          * 暂停同时撤掉「等准备好就播」和「等焦点回来就播」两种待办。
          */
         if (!fromFocus) {
-            focusPaused = false
-            /*
-             * 用户自己动手了，就别再替他「等网续播」——他可能是想换歌，也可能就是不想听了。
-             * 焦点回调（fromFocus）不清：那条路上没人在操作手机。
-             */
-            netStall = false
-            /* 「用户最后一次说停」的时刻：armErrSkip 到点前要问这一句 */
-            pauseAt = if (want) 0L else SystemClock.elapsedRealtime()
-            if (!want) {
-                wantPlay = false
+            if (!auto) {
+                focusPaused = false
                 /*
-                 * **用户自己按的暂停要放弃焦点。**
-                 *
-                 * 攥着 AUDIOFOCUS_GAIN 却不发声，是「和其他应用抢音频输出」最典型
-                 * 的来源：别家申请焦点时系统照样先让我们 LOSS 再给对方，我们这边
-                 * 还要走一遍状态机；而「暂停状态下占着焦点」本身对用户毫无收益。
-                 * 被抢占而暂停的那条路（fromFocus）**不放弃**——那正是恢复栈的入口。
+                 * 用户自己动手了，就别再替他「等网续播」——他可能是想换歌，也可能就是不想听了。
+                 * 焦点回调（fromFocus）不清：那条路上没人在操作手机。
                  */
+                netStall = false
+                /* 「用户最后一次说停」的时刻：armErrSkip 到点前要问这一句 */
+                pauseAt = if (want) 0L else SystemClock.elapsedRealtime()
+                if (!want) {
+                    wantPlay = false
+                    resumeOnDeviceBack = false
+                    focusLossSeq += 1
+                    /*
+                     * **用户自己按的暂停要放弃焦点。**
+                     *
+                     * 攥着 AUDIOFOCUS_GAIN 却不发声，是「和其他应用抢音频输出」最典型
+                     * 的来源：别家申请焦点时系统照样先让我们 LOSS 再给对方，我们这边
+                     * 还要走一遍状态机；而「暂停状态下占着焦点」本身对用户毫无收益。
+                     * 被抢占而暂停的那条路（fromFocus）**不放弃**——那正是恢复栈的入口。
+                     */
+                    abandonFocus()
+                }
+            } else if (!want) {
+                wantPlay = false
+                focusLossSeq += 1
                 abandonFocus()
             }
         }
@@ -2456,6 +2586,19 @@ class PlaybackService : Service() {
              * `onPrepared` 里已经有 `if (wantPlay) player.start()`，这里只需要把话递到。
              */
             if (want && p != null && (trackPath != null || trackUrl != null)) {
+                if (!fromFocus && !requestFocus(force = !auto)) {
+                    LockScreen.trace("  准备中：未拿到音频焦点，不记 wantPlay（不抢其他 App）")
+                    wantPlay = false
+                    push()
+                    updateNotif()
+                    return
+                }
+                if (fromFocus) {
+                    focusLost = false
+                    lostPermanently = false
+                    focusLostAt = 0L
+                    focusQuietN = 0
+                }
                 wantPlay = true
                 LockScreen.trace("  准备中：记下 wantPlay，等 onPrepared 起播")
                 push()
@@ -2499,10 +2642,21 @@ class PlaybackService : Service() {
                  * 锁屏上这首歌」。当前曲的 path/url 还在就重启同一首（播放器已经没了，
                  * 只能从头开始）。
                  */
+                if (!requestFocus(force = fromFocus || !auto)) {
+                    LockScreen.trace("  兜底重开被拦：未拿到音频焦点（不抢其他 App）")
+                    push()
+                    updateNotif()
+                    return
+                }
+                if (fromFocus) {
+                    focusLost = false
+                    lostPermanently = false
+                    focusLostAt = 0L
+                    focusQuietN = 0
+                }
                 if (trackPath != null || trackUrl != null) {
                     open(0.0, true, snapshot.optDouble("duration", 0.0), "fallback")
                     startForegroundSafe()
-                    requestFocus()
                     return
                 }
                 val next = takePrefetch()
@@ -2527,16 +2681,38 @@ class PlaybackService : Service() {
             return
         }
         /* 用户自己按的这一下：焦点补偿作废，别再替他续播 */
-        if (!fromFocus) focusPaused = false
+        if (!fromFocus && !auto) focusPaused = false
         val playing = try { p.active } catch (_: Exception) { false }
         if (playing == want) {
-            if (want) requestFocus()
+            /* 已经在放就别再 requestFocus：反复申请焦点会打断别人 */
             push()
             return
         }
-        wantPlay = want
-        if (want) requestFocus()
-        safe { if (want) p.start() else p.pause() }
+        if (want) {
+            if (!fromFocus) {
+                /*
+                 * 自动续播（auto=true）先看别家是不是正在放媒体/录像，是就不抢；
+                 * 用户明确点播放才允许直接申请。
+                 */
+                if (!requestFocus(force = !auto)) {
+                    LockScreen.trace("  起播被拦：未拿到音频焦点（不抢其他 App）")
+                    wantPlay = false
+                    push()
+                    updateNotif()
+                    return
+                }
+            } else {
+                focusLost = false
+                lostPermanently = false
+                focusLostAt = 0L
+                focusQuietN = 0
+            }
+            wantPlay = true
+            safe { p.start() }
+        } else {
+            wantPlay = false
+            safe { p.pause() }
+        }
         LockScreen.trace("  after ${if (want) "start" else "pause"} playing=${try { p.isPlaying } catch (e: Exception) { null }}")
         push()
         updateNotif()
@@ -2779,7 +2955,62 @@ class PlaybackService : Service() {
         main.post { onFocusChange(change) }
     }
 
-    private fun requestFocus(): Boolean {
+    /**
+     * 除本应用之外，此刻是否真有别的应用在播放媒体（Android 8+）。
+     *
+     * 相机拍照会申请音频焦点（快门静音 / 独占提示），但并不同时播放媒体；
+     * 抖音之类短视频 / 音乐 App 抢焦点后会马上出现一条活跃的媒体播放配置。
+     * 用活跃播放配置而不是 `isMusicActive()`：后者在我们自己还在出声时恒为 true，
+     * 无法分辨「只有我们在响」还是「别家也在响」。
+     */
+    private fun otherMediaActive(): Boolean {
+        if (Build.VERSION.SDK_INT < 26) return false
+        return try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val mine = try { mp?.isPlaying == true } catch (_: Exception) { false }
+            var n = 0
+            for (c in am.activePlaybackConfigurations) {
+                val attrs = try { c.audioAttributes } catch (_: Exception) { null } ?: continue
+                val u = attrs.usage
+                if (u == AudioAttributes.USAGE_MEDIA || u == AudioAttributes.USAGE_GAME ||
+                    u == AudioAttributes.USAGE_UNKNOWN
+                ) n++
+            }
+            n > (if (mine) 1 else 0)
+        } catch (_: Throwable) { false }
+    }
+
+    /** 是否有录音 / 录像 / 通话（相机纯拍照不录音；录像会） */
+    private fun otherRecordingActive(): Boolean {
+        if (Build.VERSION.SDK_INT < 24) return false
+        return try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.activeRecordingConfigurations.isNotEmpty()
+        } catch (_: Throwable) { false }
+    }
+
+    /** 现在别家是不是真的占着音频（媒体在响 / 录像 / 通话中） */
+    private fun otherAudioActive(): Boolean {
+        return try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_IN_COMMUNICATION) return true
+            otherMediaActive() || otherRecordingActive()
+        } catch (_: Throwable) { false }
+    }
+
+    /**
+     * 申请音频焦点。
+     *
+     * `force = true`：用户明确点了播放，或系统已把焦点还给我们（GAIN / 探活成功）。
+     * `force = false`：自动续播（后台接歌 / 网络恢复 / 耳机重连）——先看别家是不是
+     * 正在放媒体、录像或通话；是的话**不申请**，避免把抖音等正在响的 App 打断
+     * （用户原话：本应用暂停状态不该打断别人）。
+     */
+    private fun requestFocus(force: Boolean = true): Boolean {
+        if (!force && otherAudioActive()) {
+            LockScreen.trace("focus request skipped：其他 App 正在使用音频（自动续播不抢焦点）")
+            return false
+        }
         val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val result = if (Build.VERSION.SDK_INT >= 26) {
             if (focus == null) {
@@ -2818,25 +3049,37 @@ class PlaybackService : Service() {
             focusLostAt = 0L
             /* 拿到就重数：下次被抢是新一轮的「安静多久才准接回」 */
             focusQuietN = 0
+            focusLossSeq += 1
+            focusLossWasCall = false
         }
         return result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
     }
 
     private fun onFocusChange(change: Int) {
         /*
-         * 焦点这首状态机在真机上只能靠「另一台应用抢一下」来观察，
-         * 留一行日志：产品反馈「又和别的应用一起响了」时，先看这行有没有来过。
+         * 焦点状态机在真机上只能靠「另一台应用抢一下」来观察，留一行日志：
+         * 产品反馈「又和别的应用一起响了 / 抖音被我们打断」时，先看这行。
          */
         Log.i(
             "SyFocus",
-            "change=$change focusPaused=$focusPaused focusLost=$focusLost ducked=$duckedFrom " +
-                "prepared=$prepared want=$wantPlay active=${try { mp?.active } catch (e: Exception) { null }}",
+            "change=$change fg=${MainActivity.foregroundNow()} focusPaused=$focusPaused " +
+                "focusLost=$focusLost ducked=$duckedFrom prepared=$prepared want=$wantPlay " +
+                "active=${try { mp?.active } catch (e: Exception) { null }} " +
+                "otherMedia=${otherMediaActive()} rec=${otherRecordingActive()}",
+        )
+        LockScreen.trace(
+            "SyFocus change=$change fg=${MainActivity.foregroundNow()} paused=$focusPaused lost=$focusLost " +
+                "want=$wantPlay otherMedia=${otherMediaActive()} rec=${otherRecordingActive()}",
         )
         when (change) {
             AudioManager.AUDIOFOCUS_GAIN -> {
+                /* 焦点回来了：取消还没收尾的丢失观察 */
+                focusLossSeq += 1
+                focusLossWasCall = false
                 focusLost = false
                 lostPermanently = false
                 focusLostAt = 0L
+                focusQuietN = 0
                 /* 被系统压低之后的回升要慢：20% → 100% 是 5 倍增益，硬跳就是「突然变大」 */
                 if (duckedFrom >= 0f) {
                     duckedFrom = -1f
@@ -2859,38 +3102,106 @@ class PlaybackService : Service() {
                 safe { p.setVolume(volume * 0.2f, 140) }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT, AudioManager.AUDIOFOCUS_LOSS -> {
-                if (duckedFrom >= 0f) {
-                    duckedFrom = -1f
-                    applyVolume(AudioEngine.UNDUCK_MS)
-                }
-                /*
-                 * **这里不看 `prepared`。** 换歌 / 首包之前它是 false，可播放器实例
-                 * 可能已经在了，而且 `onPrepared` 一到就会自己 start —— 那正是
-                 * 「来电话了，歌还在放」的形状。只要有实例就停，是不是 READY 无关紧要。
-                 */
-                focusLost = true
-                lostPermanently = change == AudioManager.AUDIOFOCUS_LOSS
-                /* 新一轮抢夺：静默计数从现在开始数 */
-                focusQuietN = 0
-                val p = mp
-                val playing = try { p?.active == true } catch (_: Exception) { false }
-                if (!playing && !wantPlay) return
-                focusPaused = true
-                /* 记时刻：短暂丢失等不到 GAIN 时，探活那条路靠它判断「等够久了」 */
-                focusLostAt = android.os.SystemClock.elapsedRealtime()
-                /* 意图先落账：`onPrepared` 里那句 `if (wantPlay)` 才不会把歌又拉起来 */
-                wantPlay = false
-                LockScreen.trace("focus loss → pause focusPaused=true")
-                safe { p?.pause() }
-                push()
-                updateNotif()
-                /*
-                 * 被永久抢走（另一个播放器）时**不放弃焦点请求**：
-                 * 放弃就等于退出恢复栈，对方结束后再也轮不到我们。
-                 * 真正的收尾在 stopPlayback / 服务销毁时做。
-                 */
+                handleFocusLoss(change)
             }
         }
+    }
+
+    /**
+     * 收到焦点丢失：**先观察、别急着停**。
+     *
+     * 相机拍照会为了快门静音 / 独占摄像会话申请焦点，但它不会播放媒体；
+     * 以前一上来就暂停，用户「打开相机拍张照音乐就停了」。现在只记 `focusLost`，
+     * 过几百毫秒看别家是不是真的在放媒体 / 录像 / 通话，再决定让路还是继续播。
+     */
+    private fun handleFocusLoss(change: Int) {
+        if (duckedFrom >= 0f) {
+            duckedFrom = -1f
+            applyVolume(AudioEngine.UNDUCK_MS)
+        }
+        val p = mp
+        val playing = try { p?.active == true } catch (_: Exception) { false }
+        if (!playing && !wantPlay) {
+            /*
+             * 我们本来就是暂停 / 已停：不要记 focusLost / focusPaused。
+             * 记脏了会让之后的 onPrepared 不敢起播，或让探活去抢别人的焦点。
+             */
+            focusPaused = false
+            focusLost = false
+            lostPermanently = false
+            focusLostAt = 0L
+            focusQuietN = 0
+            focusLossSeq += 1
+            LockScreen.trace("focus loss ignored: 本应用未在播（暂停态不参与焦点）")
+            return
+        }
+        focusLost = true
+        lostPermanently = change == AudioManager.AUDIOFOCUS_LOSS
+        focusQuietN = 0
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        if (am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_IN_COMMUNICATION) {
+            focusLossWasCall = true
+        }
+        val seq = ++focusLossSeq
+        LockScreen.trace("focus loss change=$change → 观察 ${FOCUS_LOSS_STEP_MS * FOCUS_LOSS_STEPS}ms（先别停，可能是相机拍照）")
+        main.postDelayed({ resolveFocusLoss(seq, change, 1) }, FOCUS_LOSS_STEP_MS)
+    }
+
+    /**
+     * 焦点丢失观察窗：连续几次都确认「有别的媒体在放 / 在录像 / 在通话」才暂停。
+     * 单纯相机拍照占焦点（不同时播放媒体）则继续播，绝不反抢焦点。
+     */
+    private fun resolveFocusLoss(seq: Int, change: Int, step: Int) {
+        if (destroyed || seq != focusLossSeq || !focusLost) return
+        val p = mp
+        val playing = try { p?.active == true } catch (_: Exception) { false }
+        if (!playing && !wantPlay) {
+            focusLost = false
+            lostPermanently = false
+            focusLostAt = 0L
+            focusQuietN = 0
+            return
+        }
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val inCall = am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_IN_COMMUNICATION
+        if (inCall) focusLossWasCall = true
+        val otherMedia = otherMediaActive()
+        val rec = otherRecordingActive()
+        if (!inCall && !otherMedia && !rec) {
+            if (step < FOCUS_LOSS_STEPS) {
+                main.postDelayed({ resolveFocusLoss(seq, change, step + 1) }, FOCUS_LOSS_STEP_MS)
+                return
+            }
+            /*
+             * 整个观察窗都没人放媒体 / 录像：相机拍照、快门提示音、系统提示这类
+             * 「只占焦点不出声」的请求，不该把音乐停掉。
+             */
+            val wasPermanent = lostPermanently
+            focusLost = false
+            lostPermanently = false
+            focusLostAt = 0L
+            focusQuietN = 0
+            focusLossWasCall = false
+            LockScreen.trace("focus loss ignored: 无其他媒体/录像/通话（相机拍照等），保持播放")
+            if (wasPermanent) {
+                /*
+                 * 有些 ROM 的相机申请的是永久 GAIN（系统已把我们移出焦点栈）。
+                 * 音乐还在播，就把焦点请求要回来，否则下次抖音起播我们收不到
+                 * LOSS 回调，会跟抖音一起响。要求不回来也不停歌（拍照优先不打断）。
+                 */
+                val ok = requestFocus(force = true)
+                LockScreen.trace("focus reacquire after ignored LOSS ok=$ok")
+            }
+            push()
+            return
+        }
+        focusPaused = true
+        focusLostAt = SystemClock.elapsedRealtime()
+        wantPlay = false
+        LockScreen.trace("focus loss → pause (inCall=$inCall otherMedia=$otherMedia rec=$rec)")
+        safe { p?.pause() }
+        push()
+        updateNotif()
     }
 
     /** 音量统一从这里下发：被压低时仍然按 20% 算，别让一次「调音量」把压低态冲掉 */
@@ -2901,10 +3212,12 @@ class PlaybackService : Service() {
 
     private fun abandonFocus() {
         val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        focusLossSeq += 1
         focusPaused = false
         focusLost = false
         lostPermanently = false
         focusLostAt = 0L
+        focusLossWasCall = false
         duckedFrom = -1f
         focusQuietN = 0
         if (Build.VERSION.SDK_INT >= 26) focus?.let { am.abandonAudioFocusRequest(it) }
@@ -2945,26 +3258,28 @@ class PlaybackService : Service() {
         val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         if (am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_IN_COMMUNICATION) return
         /*
-         * **别家正在出声：一次都不许抢，而且要把静默计数清零。**
+         * **别家正在出声 / 录像：一次都不许抢，而且要把静默计数清零。**
          *
          * 这是「打开抖音，抖音被我们抢占」那条反馈的核心：抖音被我们抢到焦点后
          * 自己会停，`isMusicActive` 立刻回到 false —— 只看它的话，下一轮探活就会
          * 判成「对方播完了」再抢一次，于是永远在互相打断，用户只能杀掉我们的后台。
+         * 现在同时看活跃播放配置和录音配置：对方哪怕只是暂停在评论页（间隔几秒
+         * 没出声），只要播放器/录音还挂着就不算「播完了」。
          */
-        if (am.isMusicActive) {
+        if (am.isMusicActive || otherMediaActive() || otherRecordingActive()) {
             focusQuietN = 0
             return
         }
         focusQuietN += 1
         if (focusQuietN < FOCUS_QUIET_NEED) return
+        val fg = MainActivity.foregroundNow()
         /*
-         * **永久丢失（另一个播放器抢走的）只在我们的窗口就在眼前时才接回。**
-         *
-         * 用户切去抖音看视频，我们被抢只是「让位」，不该在他看别的应用时把焦点
-         * 抢回来 —— 等他回到疏音的界面（`foregroundNow()`），才续播，符合直觉。
-         * 短暂丢失（来电、导航播报）不看这条：那种场合本来就该在后台自己续上。
+         * **只有「短暂让路」的丢失才在后台自动接回**（来电 / 导航播报没收到 GAIN
+         * 的 ROM）；被别的播放器抢走的永久丢失、或普通短暂丢失，都要求用户已经
+         * 回到疏音界面再续播——否则在抖音/别的 App 里会趁对方安静的那几秒抢焦点。
          */
-        if (lostPermanently && !MainActivity.foregroundNow()) return
+        if (lostPermanently && !fg) return
+        if (!lostPermanently && !focusLossWasCall && !fg) return
         /*
          * 要不到就等下一轮：**没焦点绝不强行起播**，否则就是「和别人一起响」。
          * 成功时 `requestFocus` 自己会把 focusLost / lostPermanently / focusLostAt
@@ -2973,7 +3288,7 @@ class PlaybackService : Service() {
         /* 先记下这次的丢失性质：`requestFocus()` 成功会把 lostPermanently 清掉，
            放在它后面取就永远是「短暂丢失」，日志一直是错的 */
         val wasPermanent = lostPermanently
-        if (!requestFocus()) return
+        if (!requestFocus(force = false)) return
         focusQuietN = 0
         focusPaused = false
         LockScreen.trace(
@@ -2988,6 +3303,9 @@ class PlaybackService : Service() {
         destroyed = true
         prepWatch += 1
         errSkipSeq += 1
+        focusLossSeq += 1
+        /* 服务销毁时必须交还音频焦点，否则别的 App 起播会以为我们还占着 */
+        try { abandonFocus() } catch (_: Exception) {}
         stopTick()
         try { unregisterReceiver(screenRx) } catch (_: Exception) { /* 没注册成功 */ }
         try { unregisterReceiver(noisyRx) } catch (_: Exception) { /* 没注册成功 */ }
