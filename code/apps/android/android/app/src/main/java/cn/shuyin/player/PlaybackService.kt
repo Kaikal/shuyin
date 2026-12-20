@@ -1046,7 +1046,7 @@ class PlaybackService : Service() {
                  * requestFocus() 的返回值——自动接下一首在后台撞上抖音时，
                  * 照样先出声再抢焦点，用户听到的就是两边一起响 / 抖音被我们打断。
                  */
-                if (focusLost) {
+                if (focusLost && !MainActivity.foregroundNow()) {
                     LockScreen.trace("onPrepared: 焦点在别处，暂不起播")
                 } else if (requestFocus(force = MainActivity.foregroundNow())) {
                     player.start()
@@ -3044,6 +3044,7 @@ class PlaybackService : Service() {
          * 拿不到（FAILED）就留着，让探测那条路继续等。
          */
         if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            focusPaused = false
             focusLost = false
             lostPermanently = false
             focusLostAt = 0L
