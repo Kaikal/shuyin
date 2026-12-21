@@ -13,7 +13,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.7.batch34";
+pub const BUILD_TAG: &str = "1.0.7.batch35";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -2228,31 +2228,97 @@ fn import_source_text(app: AppHandle, name: String, code: String) -> Result<Stri
     write_script(&sources_dir(&app), &name, &code)
 }
 
-/// 用 URL 导入（脚本放在 GitHub raw / gist / 任意直链上）
+/// 把 GitHub / Gitee 的「文件页面」链接换成可直接下载的 raw 地址。
+///
+/// 用户从浏览器复制出来的通常是 `github.com/owner/repo/blob/main/xxx.js`
+/// （中文文件名还是 `%E6%9F%90...` 这种百分号编码）。直接 GET 这个页面拿到的是
+/// HTML，过不了洛雪脚本校验；换成 `raw.githubusercontent.com/owner/repo/main/xxx.js`
+/// 才是脚本正文。raw 链接里保留原来的百分号编码即可（实测中文路径能正常 200）。
+///
+/// 只改 GitHub / Gitee 的 `/blob/`（以及 GitHub 的 `/raw/`）页面；
+/// 其它直链原样返回，不动 query（部分图床/脚本站靠 query 鉴权）。
+fn normalize_source_download_url(raw: &str) -> String {
+    let s = raw.trim();
+    let Some((scheme, rest)) = s.split_once("://") else { return s.to_string() };
+    if scheme != "http" && scheme != "https" {
+        return s.to_string();
+    }
+    let no_hash = rest.split('#').next().unwrap_or(rest);
+    let (path_all, _query) = no_hash.split_once('?').unwrap_or((no_hash, ""));
+    let Some((host, path)) = path_all.split_once('/') else { return s.to_string() };
+    let seg: Vec<&str> = path.split('/').filter(|x| !x.is_empty()).collect();
+    let host_l = host.to_ascii_lowercase();
+    match host_l.as_str() {
+        "github.com" | "www.github.com"
+            if seg.len() >= 5 && matches!(seg[2], "blob" | "raw") =>
+        {
+            let tail = seg[4..].join("/");
+            format!(
+                "{scheme}://raw.githubusercontent.com/{}/{}/{}/{}",
+                seg[0], seg[1], seg[3], tail
+            )
+        }
+        "gitee.com" | "www.gitee.com" if seg.len() >= 5 && seg[2] == "blob" => {
+            let tail = seg[4..].join("/");
+            format!("{scheme}://gitee.com/{}/{}/raw/{}/{}", seg[0], seg[1], seg[3], tail)
+        }
+        _ => s.to_string(),
+    }
+}
+
+/// 解析 URL 末段文件名里的百分号编码（只用来给导入的脚本起个好名字）。
+fn percent_decode_utf8(s: &str) -> String {
+    fn hex(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// 用 URL 导入（脚本放在 GitHub raw / gist / 任意直链上；GitHub/Gitee 文件页自动转 raw）
 #[tauri::command]
 async fn import_source_url(app: AppHandle, url: String, name: Option<String>) -> Result<String, String> {
     let url = url.trim().to_string();
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("请输入 http(s) 开头的脚本地址".to_string());
     }
-    let fetch_url = url.clone();
+    let fetch_url = normalize_source_download_url(&url);
     let code = tauri::async_runtime::spawn_blocking(move || {
         let mut headers = std::collections::HashMap::new();
         headers.insert("User-Agent".to_string(), "shuyin/0.2".to_string());
+        headers.insert("Accept".to_string(), "*/*".to_string());
         net::request("GET", &fetch_url, &headers, None, None, false, 20_000).map(|r| r.body)
     })
     .await
     .map_err(|e| format!("下载线程异常：{e}"))??;
 
-    // 文件名优先用用户给的，其次取 URL 最后一段
-    let fallback = url
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(&url)
-        .rsplit('/')
-        .find(|s| !s.trim().is_empty())
-        .unwrap_or("source.js")
-        .to_string();
+    // 文件名优先用用户给的，其次取 URL 最后一段（解掉中文百分号编码）
+    let fallback = percent_decode_utf8(
+        url.split(['?', '#'])
+            .next()
+            .unwrap_or(&url)
+            .rsplit('/')
+            .find(|s| !s.trim().is_empty())
+            .unwrap_or("source.js"),
+    );
     write_script(&sources_dir(&app), name.as_deref().unwrap_or(&fallback), &code)
 }
 
@@ -5092,3 +5158,33 @@ pub fn run() {
     app.run(|app_handle, event| on_run_event(app_handle, event));
 }
 // ci rerun: retry swift-rs fetch (diag9)
+
+#[cfg(test)]
+mod src_url_tests {
+    use super::{normalize_source_download_url, percent_decode_utf8};
+
+    #[test]
+    fn github_blob_encodes_to_raw_and_keeps_percent_path() {
+        let src = "https://github.com/baiji6/molanyinyueyuan/blob/main/%E5%A2%A8%E6%BE%9C%E9%9F%B3%E4%B9%90%E6%BA%90v2.4.0.js";
+        assert_eq!(
+            normalize_source_download_url(src),
+            "https://raw.githubusercontent.com/baiji6/molanyinyueyuan/main/%E5%A2%A8%E6%BE%9C%E9%9F%B3%E4%B9%90%E6%BA%90v2.4.0.js"
+        );
+        assert_eq!(
+            percent_decode_utf8("%E5%A2%A8%E6%BE%9C%E9%9F%B3%E4%B9%90%E6%BA%90v2.4.0.js"),
+            "墨澜音乐源v2.4.0.js"
+        );
+    }
+
+    #[test]
+    fn gitee_blob_and_plain_raw() {
+        assert_eq!(
+            normalize_source_download_url("https://gitee.com/a/b/blob/master/x.js?plain=1"),
+            "https://gitee.com/a/b/raw/master/x.js"
+        );
+        assert_eq!(
+            normalize_source_download_url("https://example.com/x.js?a=1"),
+            "https://example.com/x.js?a=1"
+        );
+    }
+}

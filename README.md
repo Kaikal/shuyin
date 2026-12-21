@@ -9,7 +9,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/version-1.0.6-blue.svg)](https://shuyin.pages.dev/#download)
+[![Version](https://img.shields.io/badge/version-1.0.7-blue.svg)](https://shuyin.pages.dev/#download)
 [![License](https://img.shields.io/github/license/Kaikal/shuyin)](https://github.com/Kaikal/shuyin/blob/main/LICENSE)
 [![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB.svg)](https://tauri.app/)
 [![React](https://img.shields.io/badge/React-19-61DAFB.svg)](https://react.dev/)
@@ -431,6 +431,16 @@ python code/apps/site/tools/publish-gitee.py   # 上传安装包至 Gitee Releas
 界面「关于」中显示的是原生 `app_version`，无需手动填写。发布后需同步 `code/apps/site/downloads.json` 与更新清单 `version.json`（tag 格式为 `v<版本>`）。
 
 ## 更新日志
+
+**1.0.7**（2026-12-21）
+
+- 修复 iOS 后台等源时偶发长时间静音：系统打断 / 别的 App 抢音频的「让路暂停」不再误记为用户暂停、不再杀掉后台自愈；对方让出音频后自动续上静默保活继续取链
+- 修复音频中断后本来没在播、后台还在等源时不再恢复自愈的问题；等待期间中断看门狗也会在会话归还后续保活
+- 修复换歌 / 等源期间锁屏或系统拖动进度条触发 seek 导致输出被暂停、进程被挂起、接歌拖到回前台才完成的问题
+- 后台 relay 自愈不再依赖会被状态帧消费的 `ended` 标记，避免第二轮重试直接消失；重试时重新探测冷却中的音源，每轮只试 1 首并延长到 10 轮，减少连续跳歌与长时间停在暂停态
+- 从链接导入音源支持直接粘贴 GitHub / Gitee 文件页面（`/blob/`，含中文百分号编码文件名）和 raw 直链，自动转换成真实 raw 地址下载
+- 新增 GitHub Release 自动发布 workflow：四端 CI 完成后自动把安装包上传到对应版本 tag，不再停留在旧版本
+- 版本号统一为 1.0.7，应用内更新保持强制更新
 
 **1.0.6**（2026-12-20）
 

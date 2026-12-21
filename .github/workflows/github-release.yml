@@ -1,0 +1,38 @@
+name: Publish GitHub Release
+
+# 四端构建 workflow 跑完后自动把安装包发到 GitHub Releases。
+# 以前 workflow 只 upload-artifact，GitHub Releases 从 1.0.1 之后全靠手动传，
+# 所以版本号一升再升，GitHub Releases 却一直停在 1.0.1。
+on:
+  workflow_run:
+    workflows: ["iOS build", "macOS build", "Windows build", "Android build"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "要发布产物的 commit sha（留空用当前分支 HEAD）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: github-release-${{ github.event.workflow_run.head_sha || github.event.inputs.sha || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.event.inputs.sha || github.sha }}
+
+      - name: Publish assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.event.inputs.sha || github.sha }}
+        run: python3 tools/publish-github-release.py "$TARGET_SHA"

@@ -205,10 +205,10 @@ export function SourcesSection() {
        * 脚本能主动外联，批量导入不打招呼就落盘不合适——预览是这条链路的刹车。
        */
       if (!repoItems) {
-        if (/\/blob\//.test(url)) {
-          setMsg({ text: '这是文件页面，请改用该文件的 raw / 原始内容直链', bad: true })
-          return
-        }
+        /*
+         * GitHub / Gitee 文件页（`/blob/`）不再挡回去：后端会把它换写成
+         * raw 直链再下载，浏览器地址栏复制过来就能直接用（含中文百分号编码路径）。
+         */
         if (looksLikeRepo(url)) {
           setImporting(true)
           try {
@@ -523,7 +523,7 @@ export function SourcesSection() {
                   <span>脚本地址</span>
                   <input
                     className="text-input" value={importUrl} spellCheck={false}
-                    placeholder="https://raw.githubusercontent.com/.../source.js"
+                    placeholder="https://github.com/owner/repo/blob/main/source.js 或 raw 直链"
                     onChange={e => setImportUrl(e.target.value)}
                   />
                 </label>
