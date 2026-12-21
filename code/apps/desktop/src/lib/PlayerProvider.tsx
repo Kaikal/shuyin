@@ -20,7 +20,7 @@ import { NoPlayableSourceError, type PlatformSource } from '@shuyin/lx-provider'
 import { favRecOf, useFavs } from './favTracks'
 import { mergeNativePending, recordHistory } from './history'
 import {
-  builtinSource, coverForTrack, effectiveSong, ensureRegistry, forgetSubstitute, getPreferredQuality, isCacheCopyTrack, isOnlineTrack, nativeChainItem,
+  builtinSource, coverForTrack, effectiveSong, ensureRegistry, forgetResolved, forgetSubstitute, getPreferredQuality, isCacheCopyTrack, isOnlineTrack, nativeChainItem,
   nativeCookies, nativeScripts, NoSourceError, noteQualityWorks, onlineLyric, pinSongs,
   qualityDropMatters, resolvePlayUrl, songOf, sourceManager, trackOfId,
   usableQualities,
@@ -1186,6 +1186,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           })
         return
       }
+      /*
+       * 换源重试（`bypassCache`）也要绕开 URL 缓存：上一轮缓存的正是刚拉流失败
+       * 的那条地址，不丢就会把同一条坏链再喂回去（2026-12-21 22:06 日志里
+       * salvage 重试 trace pick 仍是同一个 QQ master 地址）。
+       */
+      if (opts?.bypassCache) forgetResolved(track.id)
       resolvePlayUrl(track, {
         exclude: excluded.current.ids,
         skipPlatform: trialSkip.current.platform ?? undefined,

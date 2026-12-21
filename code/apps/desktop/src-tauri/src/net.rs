@@ -566,12 +566,44 @@ impl SegStore {
                 .call();
             match out {
                 Ok(resp) => {
-                    if resp.status() != 206 && resp.status() != 200 {
-                        last = format!("HTTP {}", resp.status());
+                    let st = resp.status();
+                    if st != 206 && st != 200 {
+                        last = format!("HTTP {st}");
                     } else {
+                        let range_start = resp
+                            .header("content-range")
+                            .and_then(|v| v.trim().strip_prefix("bytes "))
+                            .and_then(|v| v.split('-').next())
+                            .and_then(|v| v.trim().parse::<u64>().ok());
                         let mut data = Vec::with_capacity(self.seg_size as usize);
                         match resp.into_reader().read_to_end(&mut data) {
-                            Ok(_) => return Ok(data),
+                            Ok(_) if st == 206 => {
+                                /*
+                                 * 206 必须确实从请求的 start 开始。有的 CDN 忽略
+                                 * Range 起点却仍回 206，旧代码把错位数据当分片，
+                                 * 解码出来就是一段破音。缺 Content-Range 时按旧
+                                 * 行为放行，只拦截明确写错起点的响应。
+                                 */
+                                if range_start.is_none() || range_start == Some(start) {
+                                    return Ok(data);
+                                }
+                                last = format!(
+                                    "分片 {idx} Content-Range 起点不符（要 {start}，得 {range_start:?}）"
+                                );
+                            }
+                            Ok(_) => {
+                                /*
+                                 * 服务端没认 Range，回了 200 整份文件：旧代码把
+                                 * 整份当第 idx 段，后面的分片全错位。这里切出
+                                 * 请求区间；切不出来就让这一片失败重试。
+                                 */
+                                if data.len() as u64 > start {
+                                    let s = start as usize;
+                                    let e = ((end + 1) as usize).min(data.len());
+                                    return Ok(data[s..e].to_vec());
+                                }
+                                last = format!("分片 {idx} 文件响应过短");
+                            }
                             Err(e) => last = format!("读取失败：{e}"),
                         }
                     }
@@ -728,8 +760,14 @@ impl HttpRangeReader {
             .to_ascii_lowercase();
 
         let mut first = Vec::new();
+        /*
+         * 206 只读第一段；200 说明服务端忽略了 Range，整份 body 都是文件。
+         * 以前 200 也只截 256KB 当 whole，播放到一半就假 EOF——这里把完整
+         * 文件（128MB 上限）读进来，后面 `whole` 分支才有完整数据。
+         */
+        let take = if status == 206 { SEG_BYTES } else { 128 * 1024 * 1024 };
         resp.into_reader()
-            .take(SEG_BYTES)
+            .take(take)
             .read_to_end(&mut first)
             .map_err(|e| format!("读取音频流失败：{e}"))?;
 

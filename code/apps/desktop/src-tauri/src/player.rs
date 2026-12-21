@@ -722,11 +722,12 @@ const PF_BLOCKS: usize = 96;
 const PF_PRELOAD: usize = 8;
 const PF_PRELOAD_MS: u64 = 600;
 /**
- * 缓冲见底时，实时线程最多等这么久（一次）。
- * 以前这里等 500ms，还把超时累加判「流断了」——只要解码慢一点点，
- * 音频回调就被按住半秒，听感是「卡一下、顿一下」。实时线程宁可吐静音也不能等。
+ * 缓冲见底时，音频回调**绝不能等待网络**。
+ *
+ * 以前这里留了 2ms 的 recv_timeout，欠载时每 ~4ms 就被调用一次，累计把实时
+ * 回调拖住一半时间（2026-12-21 22:06 日志里预取欠载期间「像喇叭坏了一样」的
+ * 破音/卡顿）。实时线程宁可立刻吐静音，也不能等任何一把锁或通道。
  */
-const PF_WAIT_MS: u64 = 2;
 /** 欠载后先用静音撑过这么多个采样，别让每个采样都去敲一次通道 */
 const PF_HOLD: u32 = 192;
 /**
@@ -904,13 +905,13 @@ impl Iterator for PrefetchSource {
                     Ok(v) => Some(v),
                     Err(mpsc::TryRecvError::Disconnected) => return None,
                     Err(mpsc::TryRecvError::Empty) => {
-                        // 只做一次极短的等待：网络抖动几毫秒时能接上，
-                        // 真的没数据就吐静音，先把回调让出去
-                        match self.rx.recv_timeout(Duration::from_millis(PF_WAIT_MS)) {
-                            Ok(v) => Some(v),
-                            Err(mpsc::RecvTimeoutError::Timeout) => None,
-                            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
-                        }
+                        /*
+                         * **不要把 2ms 的 recv_timeout 放回这里**：
+                         * next() 跑在 cpal 音频回调里，欠载时每 ~4ms 就被调用一次，
+                         * 哪怕只睡 2ms 也会反复拖过声卡截止时间，听感就是持续破音。
+                         * 没数据就立刻走下面的静音保持，等解码线程下一拍补块。
+                         */
+                        None
                     }
                 },
             };
@@ -1999,6 +2000,21 @@ impl Player {
                                 || sh.relayed.load(Ordering::SeqCst) >= 0;
                             *sh.track.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             sh.remote.store(false, Ordering::SeqCst);
+                            /*
+                             * 加载失败时保留请求的续播点：前端 `salvage` 会按错误帧里的
+                             * position 重试。以前这里停在开头 0，用户在 89 秒断流后重连
+                             * 会被直接甩回 0 秒从头放。
+                             */
+                            if start_at > 0.5 {
+                                let keep = if duration_hint > 0.0 {
+                                    start_at.min(duration_hint)
+                                } else {
+                                    start_at
+                                };
+                                *sh.position_base.lock().unwrap_or_else(|e| e.into_inner()) = keep;
+                                *sh.played.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    (keep, Instant::now());
+                            }
                             /*
                              * 自动链接失败：**下标留着**，交给下面的 relay 从这首往后接。
                              * 用户自己点的那首失败才清成 MAX——前端会弹提示并自己重试，
