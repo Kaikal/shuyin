@@ -30,6 +30,26 @@
 .page-slot { position: relative; flex: 0 0 100%; height: 100%; min-width: 0; }
 
 /*
+ * 手机 / 平板：离当前页两格以外的页面不参与绘制。
+ *
+ * 五页都是常驻挂载的（切走不丢搜索结果和滚动位置），但横滑时 `.page-track`
+ * 会被整体 translate3d 提升成一个合成层——如果五页里刚好有一页装着近百张
+ * 封面 / 长列表，整条长条要一次性栅格化，iOS WKWebView 的 WebContent 进程会
+ * 因内存超限被系统回收，Tauri 再把页面自动 reload（用户反馈「往右滑软件就
+ * 重启」）。
+ *
+ * 只跳过当前页和左右相邻页之外的槽：横滑只会露出相邻那一屏，所以拖动过程
+ * 中相邻页一定已经渲染好，不会出现滑过去是空白的闪帧。
+ * `content-visibility: auto` 不改 DOM 也不卸载组件，React 状态/滚动位置都保留；
+ * 旧系统不支持时自动忽略，退回原来的全量绘制。
+ */
+html[data-shell='phone'] .page-slot:not([data-active='true']):not([data-near='true']),
+html[data-shell='tablet'] .page-slot:not([data-active='true']):not([data-near='true']) {
+  content-visibility: auto;
+  contain-intrinsic-size: 100% 100%;
+}
+
+/*
  * 常驻页面槽：让「在线搜索」在切走时只隐藏、不卸载（见 App.tsx 的说明）。
  * 必须 absolute 撑满 page-host——里面的 .page 是 absolute + inset 定位的，
  * 换成一个高度为 0 的普通 div，页面会整块塌掉。

@@ -707,11 +707,13 @@ export function SearchPage({ onOpenPlaylist }: Props) {
                   onClick={() => canOpen && onOpenPlaylist({ source: item.source, id: item.id, name: item.name })}
                 >
                   {/* 封面用 <img> 而不是 background-image：卡片一次几十张，
-                      交给图片解码器的 lazy/异步解码比背景图重绘省太多；
+                      必须 loading="lazy" —— 四个平台各 24 条就是近百张封面，
+                      iOS WKWebView 一次性全解码会在横滑切页时被系统以内存压力杀掉
+                      整个 WebContent 进程（表现为「往右滑就重启」）。
                       缺图时留着底色，不至于变成一张破图 */}
                   <div className="sr-card-cover">
                     {item.cover
-                      ? <img src={item.cover} alt="" decoding="async"
+                      ? <img src={item.cover} alt="" loading="lazy" decoding="async"
                           onError={e => { (e.currentTarget as HTMLImageElement).style.visibility = 'hidden' }} />
                       : null}
                   </div>

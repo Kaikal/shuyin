@@ -148,6 +148,8 @@ export function App() {
   const pageHost = useRef<HTMLElement>(null)
   const pageTrack = useRef<HTMLDivElement>(null)
   const pageIdx = PAGE_ORDER.indexOf(page as (typeof PAGE_ORDER)[number])
+  /** 当前页或左右相邻页：横滑时可能被露出来的两屏必须保持渲染（见 pages.css 的 content-visibility） */
+  const nearSlot = (i: number) => pageIdx >= 0 && Math.abs(i - pageIdx) <= 1
   const stepBySwipe = useCallback((dir: -1 | 1) => {
     const i = PAGE_ORDER.indexOf(page as (typeof PAGE_ORDER)[number])
     const next = PAGE_ORDER[i + dir]
@@ -1023,7 +1025,7 @@ export function App() {
          * 「我的」常驻挂载（和搜索页同一套思路）：从收藏的歌单点进在线歌单详情、
          * 再返回时，歌单网格的滚动位置和本地曲库的搜索词都还在。
          */}
-        <section className="page-slot" data-page="home" data-active={page === 'home' ? 'true' : undefined}>
+        <section className="page-slot" data-page="home" data-near={nearSlot(0) ? 'true' : undefined} data-active={page === 'home' ? 'true' : undefined}>
           <div className="page-keep" hidden={!!homeDetail || !!localPl || !!homeLib || homeFav || homeHist}>
             <HomePage
               onOpenDetail={openDetail}
@@ -1084,7 +1086,7 @@ export function App() {
          *
          * 歌单详情也是同一套：从详情返回搜索结果时，搜索页的 DOM 和状态都还在。
          */}
-        <section className="page-slot" data-page="search" data-active={page === 'search' ? 'true' : undefined}>
+        <section className="page-slot" data-page="search" data-near={nearSlot(1) ? 'true' : undefined} data-active={page === 'search' ? 'true' : undefined}>
           <div className="page-keep" hidden={!!searchDetail}>
             <SearchPage onOpenPlaylist={r => setOnlinePl({ ...r, from: 'search' })} />
           </div>
@@ -1104,7 +1106,7 @@ export function App() {
          * 不会把人打回第一屏（和在线搜索同一个理由，那一页最贵的是「翻」）。
          * 「导入歌单」是它下面的子页，从广场的按钮进，返回也回广场。
          */}
-        <section className="page-slot" data-page="playlist" data-active={page === 'playlist' ? 'true' : undefined}>
+        <section className="page-slot" data-page="playlist" data-near={nearSlot(2) ? 'true' : undefined} data-active={page === 'playlist' ? 'true' : undefined}>
           <div className="page-keep" hidden={plImport || !!squareDetail}>
             <PlaylistSquarePage
               active={page === 'playlist'}
@@ -1130,10 +1132,10 @@ export function App() {
             </div>
           )}
         </section>
-        <section className="page-slot" data-page="downloads" data-active={page === 'downloads' ? 'true' : undefined}>
+        <section className="page-slot" data-page="downloads" data-near={nearSlot(3) ? 'true' : undefined} data-active={page === 'downloads' ? 'true' : undefined}>
           <DownloadsPage />
         </section>
-        <section className="page-slot" data-page="settings" data-active={page === 'settings' ? 'true' : undefined}>
+        <section className="page-slot" data-page="settings" data-near={nearSlot(4) ? 'true' : undefined} data-active={page === 'settings' ? 'true' : undefined}>
           <SettingsPage deskOn={deskOn} onToggleDesk={toggleDesk} />
         </section>
         </div>

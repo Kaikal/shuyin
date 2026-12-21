@@ -952,5 +952,17 @@
 .sr-fav:hover { color: #FFD479; border-color: rgba(255, 212, 121, 0.5); }
 .sr-fav.on { color: #FFC94D; border-color: rgba(255, 201, 77, 0.45); }
 .sr-fav.on svg { fill: currentColor; }
+/*
+ * 手机 / 平板：歌单卡一次几十张，每张右上角再来一层 backdrop-filter 就是几十个
+ * 实时模糊合成层，叠在整条横滑页面上（`.page-track` 的 transform）会在 iOS
+ * 触发 WebContent 内存超限被杀——用户看到的就是「切到歌单往右滑就重启」。
+ * 这里只是颗 26px 的星标按钮，实色半透明底已经够清楚。
+ */
+html[data-shell='phone'] .sr-fav,
+html[data-shell='tablet'] .sr-fav {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: rgba(10, 12, 16, 0.72);
+}
 .sr-favbtn.on { color: #FFC94D; border-color: rgba(255, 201, 77, 0.4); }
 .sr-favbtn.on svg { fill: currentColor; }

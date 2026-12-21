@@ -107,7 +107,7 @@ function PlaylistCard({ item, faved, onOpen, onFav }: {
         {item.cover
           ? (
             <img
-              src={item.cover} alt="" decoding="async"
+              src={item.cover} alt="" loading="lazy" decoding="async"
               onError={e => { (e.currentTarget as HTMLImageElement).style.visibility = 'hidden' }}
             />
           )
@@ -675,7 +675,7 @@ export function PlaylistSquarePage({ onOpenPlaylist, onImport, active = true }: 
                       {r.cover
                         ? (
                           <img
-                            src={r.cover} alt="" decoding="async"
+                            src={r.cover} alt="" loading="lazy" decoding="async"
                             onError={e => { (e.currentTarget as HTMLImageElement).style.visibility = 'hidden' }}
                           />
                         )

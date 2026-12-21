@@ -13,7 +13,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.7.batch42";
+pub const BUILD_TAG: &str = "1.0.7.batch43";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -4277,6 +4277,26 @@ pub fn run() {
             append_log(app, "single.instance 第二次启动，唤起主窗口");
             show_main_window(app);
         }));
+
+    /*
+     * macOS / iOS：WebContent 进程崩溃或被系统因内存压力回收时，Tauri 默认实现会
+     * 直接 reload 整个 WebView（日志里表现为 `boot.html` 又打一遍但没有 `app.start`，
+     * 用户看到的就是「滑一下软件就重启」）。默认实现不落日志，事后分不清是页面主动
+     * 刷新还是进程被杀。这里先记一行再手动 reload，保留同样的恢复行为。
+     */
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let builder = builder.on_web_content_process_terminate(|webview| {
+        append_log(
+            webview.app_handle(),
+            "webview.terminated: WebContent 进程退出（崩溃或内存压力），重新加载页面",
+        );
+        if let Err(e) = webview.reload() {
+            append_log(
+                webview.app_handle(),
+                &format!("webview.reload 失败: {e}"),
+            );
+        }
+    });
 
     let builder = builder
         .setup(|app| {
