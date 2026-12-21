@@ -18,6 +18,7 @@
  */
 import { convertFileSrc } from '@tauri-apps/api/core'
 import { bridge, isAndroid, isTauri } from './bridge'
+import { normalizeCoverUrl } from './coverHost'
 import { settings } from './settings'
 
 const COVER_IDX = 'cache.covers'
@@ -181,7 +182,7 @@ export function rememberCover(url: string | null | undefined, delay = 1500): voi
       try {
         const slot = await bridge.cacheSlot('cv_' + hash(url), coverExt(url))
         if (!slot) return
-        const n = await bridge.downloadTrack(url, slot)
+        const n = await bridge.downloadTrack(normalizeCoverUrl(url) ?? url, slot)
         if (n > 0) {
           covers.set(url, slot)
           persist()

@@ -24,6 +24,7 @@ import { bridge } from './bridge'
 import { KEYS, settings } from './settings'
 import { bootPlatformAccounts, cookieOf, setProfileLoader, accountOf } from './platformAccount'
 import { bareTitle, titleMismatch, versionMismatch } from './titleMatch'
+import { normalizeCoverUrl } from './coverHost'
 import * as sourceHealth from './sourceHealth'
 
 /* ------------------------------------------------------------------ */
@@ -437,7 +438,7 @@ export function toLocalTrack(song: SearchSong): LocalTrack {
     format: 'mp3',
     bitrate: null,
     sampleRate: null,
-    cover: song.img ?? null,
+    cover: normalizeCoverUrl(song.img) ?? null,
     mtime: 0,
     size: 0,
   }
@@ -2331,7 +2332,7 @@ export function nativeChainItem(
     title: track.title ?? song.name ?? '',
     artist: track.artist ?? song.singer?.join('/') ?? '',
     album: track.album ?? song.albumName ?? '',
-    cover: track.cover ?? song.img ?? '',
+    cover: normalizeCoverUrl(track.cover ?? song.img) ?? '',
     /* 原生接歌推卡时要填这颗 ♡ */
     fav,
   }

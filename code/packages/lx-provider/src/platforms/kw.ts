@@ -98,17 +98,24 @@ const ridOf = (s: any) => String(s?.MUSICRID ?? s?.DC_TARGETID ?? '').replace(/^
 /**
  * 图片地址归一。
  *
- * 别处都是「http 一律升 https」，酷我不能这么做：它有一部分图挂在
- * `*.kwcdn.kuwo.cn` 上，那个域名**没有自己的证书**（握手只给 qcloud 的共享证书，
- * 任何 https 请求都是 `ERR_CERT_ALTNAME_INVALID`），升上去就是整片空白。
- * 主窗口本身跑在 `http://tauri.localhost`，http 图片不属于混合内容，能直连，
- * 所以这些图保持原样最好。
+ * 酷我的图有两种域名：
+ *   · `imgN.kuwo.cn` / `star.kuwo.cn` —— 证书正常，https 直连没问题；
+ *   · `imgN.kwcdn.kuwo.cn` —— **没有自己的证书**（握手只给 qcloud 的共享证书，
+ *     任何 https 请求都是 `ERR_CERT_ALTNAME_INVALID`）。以前这里把 http 原样留着，
+ *     以为 `http://tauri.localhost` 能显示；但 iOS 的 ATS 和安卓新 WebView 都拦明文，
+ *     日志里就是 `resource.error IMG https://img1.kwcdn.kuwo.cn/...` 刷屏、封面全空。
+ *
+ * 同路径换到 `imgN.kuwo.cn` 实测 200 image/jpeg（img1~4、star 都通，证书有效），
+ * 所以这里统一改写域名并升 https：三端 WebView、原生封面下载、离线缓存都能用。
  */
 const imgUrl = (u: unknown): string | undefined => {
   if (!u) return undefined
   const s = String(u)
-  if (/^http:\/\/[^/]*kwcdn\.kuwo\.cn/i.test(s)) return s
-  return s.replace(/^http:\/\//, 'https://')
+    .trim()
+    .replace(/^(https?:)?\/\/((?:img\d+|star))\.kwcdn\.kuwo\.cn(?=\/)/i, 'https://$2.kuwo.cn')
+  if (!s) return undefined
+  if (s.startsWith('//')) return `https:${s}`
+  return s.replace(/^http:\/\//i, 'https://')
 }
 
 function coverOf(s: any): string | undefined {
@@ -194,7 +201,7 @@ function normalizeDetailSong(s: any): SearchSong {
     albumId: s?.albumid != null ? String(s.albumid) : undefined,
     interval: Math.max(full, frag),
     img: pic
-      ? pic.replace(/^http:\/\//, 'https://').replace(/\/120\//, '/500/')
+      ? imgUrl(pic)?.replace(/\/120\//, '/500/')
       : undefined,
     qualities: qualitiesOf({ FORMATS: s?.formats }),
     raw: { ...s, songmid: rid, songId: rid, rid },
@@ -326,7 +333,7 @@ async function rankSongs(
   const pic = String(j?.pic ?? '').trim()
   const hasFile = /\/[^/?#]+$/.test(pic)
   const cover = pic && hasFile && !/\/BangPic\/small\//.test(pic)
-    ? pic.replace(/^http:\/\//, 'https://')
+    ? imgUrl(pic)
     : undefined
   return {
     id: asRankId(sourceId),
@@ -479,7 +486,7 @@ function normalizeBodian(s: any): SearchSong {
     albumName: clean(s?.album),
     albumId: s?.albumId != null ? String(s.albumId) : undefined,
     interval: Number(s?.duration ?? 0) || 0,
-    img: pic ? pic.replace(/^http:\/\//, 'https://') : undefined,
+    img: imgUrl(pic),
     qualities: q.length ? q : undefined,
     raw: { ...s, songmid: rid, songId: rid, rid },
   }
@@ -799,8 +806,8 @@ export function createKwApi(client: HttpClient): PlatformApi {
      * （69 字节，`http://img1.kwcdn.kuwo.cn/star/albumcover/500/s4s17/95/1740093141.jpg`），
      * 认不出来的就回 `Wrong`。所以这里要判一眼再返回，别把 `Wrong` 当图片地址塞给 <img>。
      *
-     * 注意域名：`img1.kwcdn.kuwo.cn` **没有自己的证书**（见 `imgUrl` 上面那段），
-     * 拼好的地址必须保持 `http://`，升 https 会整片空白。
+     * 注意域名：`img1.kwcdn.kuwo.cn` **没有自己的证书**，`imgUrl` 会把它改成
+     * `img1.kuwo.cn` 并升 https，否则在 iOS / 安卓 WebView 里直接白片。
      */
     async getPic(song) {
       if (song.img) return song.img
@@ -812,7 +819,7 @@ export function createKwApi(client: HttpClient): PlatformApi {
           + `?corp=kuwo&type=rid_pic&pictype=500&size=500&rid=${rid}`,
           { headers: HEADERS }))
         if (!/^https?:\/\/\S+\.(jpe?g|png|webp)$/i.test(txt)) return ''
-        return imgUrl(txt) ?? txt
+        return imgUrl(txt) ?? (txt.replace(/^http:\/\//i, 'https://'))
       } catch {
         /* 换不到就空手回去，列表照常渲染占位 */
         return ''

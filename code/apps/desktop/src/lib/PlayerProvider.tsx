@@ -26,6 +26,7 @@ import {
   usableQualities,
 } from './online'
 import { cachedAudio, cachedAudioQuality, cachedAudioSource, dropCachedAudio, hasCachedAudio, noteNetworkWeak, warmCache } from './audioCache'
+import { normalizeCoverUrl } from './coverHost'
 import { cachedCoverPath, cachedLyric, rememberCover, rememberLyric, mediaCacheVersion } from './mediaCache'
 import { isIOS } from './shellMode'
 import { installIdleTracking, userActive, waitIdle } from './idle'
@@ -3469,7 +3470,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       artist: t.artist ?? '',
       album: t.album ?? '',
       playing: snapshot.playing,
-      cover: cachedCoverPath(t.cover) ?? t.cover ?? '',
+      cover: cachedCoverPath(t.cover) ?? normalizeCoverUrl(t.cover) ?? '',
       fav: curFavOn,
       /*
        * 锁屏「正在播放」卡片靠这两个画进度条。

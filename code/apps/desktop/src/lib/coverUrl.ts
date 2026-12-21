@@ -8,6 +8,7 @@
  */
 import { convertFileSrc } from '@tauri-apps/api/core'
 import { isTauri } from './bridge'
+import { normalizeCoverUrl } from './coverHost'
 import { cachedCoverUrl } from './mediaCache'
 
 /** CDN 上真正拿得到的两档：列表 / 播放页大图 */
@@ -91,5 +92,6 @@ export function coverUrlOf(cover: string | null | undefined, needPx?: number): s
    */
   const local = cachedCoverUrl(cover)
   if (local) return local
-  return sized(cover, needPx && needPx > SMALL ? BIG : SMALL)
+  /* 旧音源 / 旧存档里可能还留着证书不匹配的酷我 CDN 地址，这里再兜一次底 */
+  return sized(normalizeCoverUrl(cover) ?? cover, needPx && needPx > SMALL ? BIG : SMALL)
 }

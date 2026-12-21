@@ -20,6 +20,7 @@ import qrcode from 'qrcode-generator'
 import { PLATFORM_NAMES, type SearchSong } from '@shuyin/lx-provider'
 import { invoke } from './bridge'
 import { SITE_URL, SITE_HOST } from './site'
+import { normalizeCoverUrl } from './coverHost'
 import { cachedCoverPath } from './mediaCache'
 
 /* ------------------------------------------------------------------ */
@@ -260,8 +261,9 @@ async function coverBytes(cover?: string | null, img?: string): Promise<CoverByt
     if (b) return { dataUrl: `data:${mimeOf(local)};base64,${b}`, mime: mimeOf(local) }
   }
   if (cdn) {
-    const b = await remoteB64(cdn)
-    if (b) return { dataUrl: `data:${mimeOf(cdn)};base64,${b}`, mime: mimeOf(cdn) }
+    const fetchUrl = normalizeCoverUrl(cdn) ?? cdn
+    const b = await remoteB64(fetchUrl)
+    if (b) return { dataUrl: `data:${mimeOf(fetchUrl)};base64,${b}`, mime: mimeOf(fetchUrl) }
   }
   return null
 }

@@ -23,6 +23,7 @@ import { ALL_PLATFORMS } from '@shuyin/lx-provider'
 import { usePlayer } from '../lib/PlayerProvider'
 import { apiFor, onlineId, platformName, toLocalTrack } from '../lib/online'
 import { alternateCover } from '../lib/coverUrl'
+import { normalizeCoverUrl } from '../lib/coverHost'
 import { useHotWords } from '../lib/hotSearch'
 import { useSearchSuggest } from '../lib/searchSuggest'
 import { KEYS, settings } from '../lib/settings'
@@ -594,7 +595,7 @@ export function SearchPage({ onOpenPlaylist }: Props) {
                          */}
                         {row.song.img && (
                           <img
-                            src={row.song.img}
+                            src={normalizeCoverUrl(row.song.img) ?? row.song.img}
                             alt=""
                             loading="lazy"
                             decoding="async"

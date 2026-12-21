@@ -440,6 +440,7 @@ python code/apps/site/tools/publish-gitee.py   # 上传安装包至 Gitee Releas
 - 后台 relay 自愈不再依赖会被状态帧消费的 `ended` 标记，避免第二轮重试直接消失；重试时重新探测冷却中的音源，每轮只试 1 首并延长到 10 轮，减少连续跳歌与长时间停在暂停态
 - 从链接导入音源支持直接粘贴 GitHub / Gitee 文件页面（`/blob/`，含中文百分号编码文件名）和 raw 直链，自动转换成真实 raw 地址下载
 - 新增 GitHub Release 自动发布 workflow：四端 CI 完成后自动把安装包上传到对应版本 tag，不再停留在旧版本
+- 修复酷我榜单 / 歌单歌曲在 iOS、安卓上封面全空白：`imgN.kwcdn.kuwo.cn` 证书与域名不匹配导致 WebView 拒载，统一改写到证书有效的 `imgN.kuwo.cn`（含旧数据兜底）
 - 版本号统一为 1.0.7，应用内更新保持强制更新
 
 **1.0.6**（2026-12-20）

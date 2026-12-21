@@ -21,6 +21,7 @@ import { favRecOf, useFavs } from '../lib/favTracks'
 import { toast } from '../lib/toast'
 import { queueToast } from '../lib/queueToast'
 import { consumeLongPress, longPressProps } from '../lib/longPress'
+import { normalizeCoverUrl } from '../lib/coverHost'
 import {
   IconCheck, IconClose, IconDownload, IconHeart, IconHeartFilled, IconLyric, IconMore, IconMusicNote, IconNext,
   IconPlay, IconPlus, IconRefresh, IconStar,
@@ -554,7 +555,7 @@ export function PlaylistDetailPage({ source, id, name, backLabel = '返回搜索
                   className="sr-art"
                   aria-hidden="true"
                   data-cover={!(sg.img || covers[key]) ? key : undefined}
-                  style={(sg.img || covers[key]) ? { backgroundImage: `url(${sg.img || covers[key]})` } : undefined}
+                  style={(sg.img || covers[key]) ? { backgroundImage: `url(${normalizeCoverUrl(sg.img || covers[key]) ?? (sg.img || covers[key])})` } : undefined}
                 />
                 <span className="sr-idx num">{i + 1}</span>
                 <div className="sr-main">
