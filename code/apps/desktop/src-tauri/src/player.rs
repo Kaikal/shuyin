@@ -1363,6 +1363,15 @@ pub struct Shared {
     /// 循环立刻 break，失败后再排下一轮，永远试不完。这个计数让「试满就停」
     /// 真的生效，避免后台无限打平台。
     pub relay_rounds: AtomicUsize,
+    /// 后台 relay 全失败后正在等自愈（取链线程在飞 / 15~30 秒重试间隙）。
+    ///
+    /// 和 `pause_at`（用户明确按暂停）严格分开：
+    ///   · 系统打断让我们「让路」停输出（`Cmd::Pause{hold:false}`）时，
+    ///     用户并没有说别放，自愈必须继续；
+    ///   · 别的 App 让出音频后（中断结束 / 看门狗收到会话），要靠它决定
+    ///     要不要重新拉起静默保活，否则 iOS 会把进程挂起、重试线程跟着冻死
+    ///     （2026-12-21 日志：让路暂停写了 `pause_at` 直接杀掉自愈，静音 42 分钟）。
+    pub relay_waiting: AtomicBool,
     /// 最近播过的那几首的音源（index → 直链/本地路径），给锁屏「上一曲」用。
     ///
     /// 上一曲的目标歌刚刚还在响，它那条地址我们已经拿到过（预告表递来的，
@@ -1415,6 +1424,7 @@ impl Default for Shared {
             relayed: AtomicI64::new(-1),
             has_sink: AtomicBool::new(false),
             relay_retrying: AtomicBool::new(false),
+            relay_waiting: AtomicBool::new(false),
             audio_interrupted: AtomicBool::new(false),
             interrupt_at: AtomicU64::new(0),
             interrupt_try_at: AtomicU64::new(0),
@@ -1497,6 +1507,11 @@ enum Cmd {
     ///
     /// 不再拉静音保活（静音渲染会让系统把卡画成「正在播放」）。
     HoldPause,
+    /// iOS：中断结束 / 别的 App 让出音频，而 relay 还在等自愈 → 重新续上静默保活。
+    ///
+    /// 只续输出，不 `Resume` 旧 sink（旧歌已经停掉，放出来就是错歌）；
+    /// 取链重试由 `relay_retry_later` 线程照常继续。
+    RearmRelayHold,
     Resume,
     Stop,
     /// 重建 cpal 输出流（iOS 音频被打断后 AudioUnit 失效，唯一恢复手段）。
@@ -1765,6 +1780,8 @@ impl Player {
                         sh.relay_target.store(usize::MAX, Ordering::SeqCst);
                         /* 新的加载：上一次「用户按暂停」的记号不再代表当前意图 */
                         *sh.pause_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        /* 已经接上新的声音：后台等源自愈到此结束 */
+                        sh.relay_waiting.store(false, Ordering::SeqCst);
                         let path = src.as_str().to_string();
                         /* 记下这一首的源：短曲终（流被掐断）时要拿它从断点重开 */
                         *sh.cur_src.lock().unwrap_or_else(|e| e.into_inner()) = Some(src.clone());
@@ -2175,32 +2192,17 @@ impl Player {
                         ));
                     }
                     Ok(Cmd::Pause { hold }) => {
-                        /* 用户明确说「别放了」：状态式保活从此不再接管 */
-                        sh.want_play.store(false, Ordering::SeqCst);
                         /*
-                         * 用户主动暂停 ≠ 断网等待：快照里的「断网等待」标当场清掉。
-                         * 不清的话 restore 会把「我按了暂停」误解成「我在等网」，
-                         * 打开 App 自己就播起来（2026-12-06 用户明令：卡上不可有
-                         * 「正在播放」的假象，自动续播同样只许服务真正的等网时刻）。
-                         * 只在 hold=true（用户按的）清：hold=false 是让路/定时，
-                         * probeFocusRecovery 马上会抢回来，不算「别放了」。
+                         * 只有用户主动按的暂停（`hold=true`）才写 `pause_at` / 清
+                         * `relay_waiting`；`hold=false` 是「让路」（来电 / 别的 App
+                         * 抢会话 / 定时关闭改成 hold=true），只停输出，不替用户说
+                         * 「别放了」。2026-12-21 日志里让路暂停把 `pause_at` 写上，
+                         * 后台自愈线程醒来看到它直接退出，之后 42 分钟静音。
                          */
-                        if hold {
-                            crate::resume::mark_net_wait(false);
-                            crate::resume::mark_stalled(false);
-                        }
+                        apply_pause_intent(&sh, hold);
                         if let Some(s) = sink.as_ref() {
                             s.pause();
                         }
-                        /*
-                         * 用户明确按了暂停：曲终那套「静默保活」立刻作废。
-                         * 不然 240 秒之后主循环会把 `ended` 立起来，前端一看
-                         * 「上一首放完了」就自己接下一首——用户刚说了别放。
-                         */
-                        #[cfg(target_os = "ios")]
-                        sh.hold_until.store(0, Ordering::SeqCst);
-                        /* 用户明确说「停」：延时兜底线程看到这个就不许自己开播 */
-                        *sh.pause_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                         let pos = current_position(&sh);
                         *sh.position_base.lock().unwrap_or_else(|e| e.into_inner()) = pos;
                         *sh.played.lock().unwrap_or_else(|e| e.into_inner()) = (pos, Instant::now());
@@ -2321,6 +2323,40 @@ impl Player {
                         /* `hold` 与 `bg` 只在 iOS 分支用得上 */
                         #[cfg(not(target_os = "ios"))]
                         let _ = hold;
+                    }
+                    Ok(Cmd::RearmRelayHold) => {
+                        /*
+                         * iOS：中断结束 / 别的 App 让出音频后，relay 还在等自愈。
+                         * 重新给静默保活续额度并把输出流拉起来，别让系统把进程挂起；
+                         * 只续输出，不碰 sink（旧歌已停，Resume 会放错歌）。
+                         */
+                        #[cfg(target_os = "ios")]
+                        {
+                            let waiting = sh.relay_waiting.load(Ordering::SeqCst)
+                                || sh.relay_inflight.load(Ordering::SeqCst) > 0
+                                || sh.relay_target.load(Ordering::SeqCst) != usize::MAX;
+                            if waiting && !sh.playing.load(Ordering::SeqCst) {
+                                sh.want_play.store(true, Ordering::SeqCst);
+                                sh.hold_spent.store(false, Ordering::SeqCst);
+                                sh.pause_hold_until.store(0, Ordering::SeqCst);
+                                sh.hold_until.store(now_ms() + HOLD_MS, Ordering::SeqCst);
+                                crate::smtc::ensure_session_if_quiet();
+                                if !sh.stream_running.load(Ordering::SeqCst) {
+                                    match stream.play_stream() {
+                                        Ok(()) => {
+                                            sh.stream_running.store(true, Ordering::SeqCst);
+                                        }
+                                        Err(e) => {
+                                            log_line(&format!("hold: 中断后重拉输出流失败: {e}"));
+                                        }
+                                    }
+                                }
+                                log_line(&format!(
+                                    "hold: 中断结束 -> 恢复 relay 静默保活 idx={}",
+                                    sh.index.load(Ordering::SeqCst)
+                                ));
+                            }
+                        }
                     }
                     Ok(Cmd::HoldPause) => {
                         /*
@@ -2649,6 +2685,7 @@ impl Player {
                     Ok(Cmd::Stop) => {
                         /* 真停了：状态式保活也不许再接管 */
                         sh.want_play.store(false, Ordering::SeqCst);
+                        sh.relay_waiting.store(false, Ordering::SeqCst);
                         sh.hold_spent.store(false, Ordering::SeqCst);
                         if let Some(s) = sink.take() {
                             s.stop();
@@ -2676,6 +2713,24 @@ impl Player {
                         }
                     }
                     Ok(Cmd::Seek(secs)) => {
+                        /*
+                         * 换歌/自愈等源期间的 seek 直接忽略。
+                         *
+                         * 此刻 `playing=false`，旧 sink 停在上一首；照常走下面
+                         * 会 `try_seek`/重载旧歌，最后又因为「进来时是暂停」把
+                         * AudioUnit 停回去。2026-12-21 日志里正是这一下把后台
+                         * 静默保活掐断：5676 seek 之后进程被系统挂起 105 秒，
+                         * 正在飞的 relay 取链线程一起冻住，接歌拖到回前台才完成。
+                         */
+                        if sh.relay_waiting.load(Ordering::SeqCst)
+                            || sh.relay_target.load(Ordering::SeqCst) != usize::MAX
+                            || sh.relay_inflight.load(Ordering::SeqCst) > 0
+                        {
+                            log_line(&format!(
+                                "seek ignored: relay 换歌/等源中 target={secs:.2}s"
+                            ));
+                            continue;
+                        }
                         // 计时：拖动/点进度条到出声之间到底花了多久，日志里能直接看到
                         let seek_t0 = Instant::now();
                         let dur = *sh.duration.lock().unwrap_or_else(|e| e.into_inner());
@@ -3410,6 +3465,18 @@ impl Player {
             .interrupt_resume
             .store(false, Ordering::SeqCst);
         let _ = self.tx.send(Cmd::Pause { hold: false });
+    }
+
+    /// 后台 relay 是否还在取链 / 等源自愈（取链线程在飞、挂着目标、或已排重试）。
+    pub fn relay_waiting(&self) -> bool {
+        self.shared.relay_waiting.load(Ordering::SeqCst)
+            || self.shared.relay_inflight.load(Ordering::SeqCst) > 0
+            || self.shared.relay_target.load(Ordering::SeqCst) != usize::MAX
+    }
+
+    /// iOS：别的 App 让出音频后，给还在等源的 relay 重新续上静默保活。
+    pub fn rearm_relay_hold(&self) {
+        let _ = self.tx.send(Cmd::RearmRelayHold);
     }
 
     /// App 是不是在后台（iOS 由 `UIApplication` 通知维护，其它平台恒 false）。
@@ -4399,6 +4466,39 @@ const LIVE_CAP: &str = "flac";
 /// 不会真有迟到的请求。
 const EPOCH_RESET_GRACE_MS: u64 = 4_000;
 
+/// 把一次暂停的「意图」写进共享状态（2026-12-21 长停根因修复）。
+///
+/// · `hold=true`：用户主动暂停（界面按钮 / 锁屏暂停 / 定时关闭）。
+///   写 `pause_at`（延时兜底与自愈线程据此收手），清掉等网/卡顿标记与
+///   `relay_waiting`，并停掉 iOS 静默保活。
+/// · `hold=false`：让路（来电 / 别的 App 抢音频）。只把 `want_play` 放下，
+///   让后台状态式保活别再去抢对方的会话；**不写 `pause_at`**（用户没按暂停），
+///   **不清 `relay_waiting`**（后台等源的自愈还要继续），也不动 `hold_until`。
+fn apply_pause_intent(sh: &Shared, hold: bool) {
+    sh.want_play.store(false, Ordering::SeqCst);
+    if !hold {
+        return;
+    }
+    sh.relay_waiting.store(false, Ordering::SeqCst);
+    /*
+     * 用户主动暂停 ≠ 断网等待：快照里的「断网等待」标当场清掉。
+     * 不清的话 restore 会把「我按了暂停」误解成「我在等网」，
+     * 打开 App 自己就播起来（2026-12-06 用户明令：卡上不可有
+     * 「正在播放」的假象，自动续播同样只许服务真正的等网时刻）。
+     */
+    crate::resume::mark_net_wait(false);
+    crate::resume::mark_stalled(false);
+    /*
+     * 用户明确按了暂停：曲终那套「静默保活」立刻作废。
+     * 不然 240 秒之后主循环会把 `ended` 立起来，前端一看
+     * 「上一首放完了」就自己接下一首——用户刚说了别放。
+     */
+    #[cfg(target_os = "ios")]
+    sh.hold_until.store(0, Ordering::SeqCst);
+    /* 用户明确说「停」：延时兜底线程看到这个就不许自己开播 */
+    *sh.pause_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
+
 /// 带代号的命令（pause / resume / halt）是不是已经被后来的操作顶掉了。
 ///
 /// 判据必须和 `Cmd::Play` 里那段完全一致：只有带代号（> 0）、确实比 `latest_epoch`
@@ -4415,10 +4515,11 @@ fn epoch_stale(sh: &Shared, epoch: u64) -> bool {
 }
 /// 全失败之后自愈重试：轮数（跨轮次累计，不再是每轮重开的假预算）与间隔。
 ///
-/// · 非断网（歌/源此刻没货）：6 轮 × 15 秒 ≈ 一分半；
-///   每轮最多往后试 4 首（`RELAY_SKIP_MAX + 1`），不会把整张歌单在后台吃空；
+/// · 非断网（歌/源此刻没货）：首轮已经连试 4 首（`RELAY_SKIP_MAX + 1`），
+///   后续自愈每轮只再试 1 首、10 轮 × 15 秒（含取链时间约 4~5 分钟），
+///   既不会几秒钟把整张歌单吃空，也能等过源簇几分钟的抖动；
 /// · 断网等待：12 轮 × 30 秒 ≈ 6 分钟（地铁过隧道 / 进车库够用）。
-const RELAY_RETRY_MAX: usize = 6;
+const RELAY_RETRY_MAX: usize = 10;
 const RELAY_RETRY_SECS: u64 = 15;
 /// 断网等待的最大自愈轮数（原 12×30s 的预算，现在靠持久计数真正生效）
 const RELAY_NET_RETRY_MAX: usize = 12;
@@ -4964,6 +5065,16 @@ fn relay_dir(
     }
 
     /*
+     * 缓存未命中留一行：前端日志里有 `cache hit` 而原生这里是空的时候，
+     * 一眼能看出是「递表时还没下完 / id 对不上 / 目录不同」。
+     */
+    if !item.id.is_empty() {
+        log_line(&format!(
+            "relay 缓存未命中 idx={} id={}（按 id 在缓存目录里没找到文件，转现场取链）",
+            item.index, item.id
+        ));
+    }
+    /*
      * 平台原始对象存的是「原样 JSON 文本」（`RawValue`），这里只解析这一首。
      * 整张歌单几千首要是都展开成 Value 树，内存能吃掉几十 MB。
      */
@@ -5348,6 +5459,7 @@ fn relay_retry_later(sh: Arc<Shared>, tx: Sender<Cmd>, same: bool) {
     let round = sh.relay_rounds.fetch_add(1, Ordering::SeqCst) + 1;
     if round > max_rounds {
         sh.relay_retrying.store(false, Ordering::SeqCst);
+        sh.relay_waiting.store(false, Ordering::SeqCst);
         /* 终态：清掉挂起目标，别让 tick 写断点被永久挡住 */
         sh.relay_target.store(usize::MAX, Ordering::SeqCst);
         log_line(&format!(
@@ -5355,6 +5467,8 @@ fn relay_retry_later(sh: Arc<Shared>, tx: Sender<Cmd>, same: bool) {
         ));
         return;
     }
+    /* 还在等源：中断让路（hold=false）后系统归还音频时要靠这个标记续保活 */
+    sh.relay_waiting.store(true, Ordering::SeqCst);
     /*
      * 记下排这一轮时的「代次」。等待期间只要有人接手了（前端醒来加载并播放：
      * `Cmd::Play` 会清掉 `ended` 并抬 `load_gen`），这轮自愈就必须作废——
@@ -5389,6 +5503,8 @@ fn relay_retry_later(sh: Arc<Shared>, tx: Sender<Cmd>, same: bool) {
         (RELAY_RETRY_MAX, RELAY_RETRY_SECS)
     };
     std::thread::spawn(move || {
+        /* 只有「交棒给 relay_dir 的新一轮取链」才算等待继续；其余出口都把标记收掉 */
+        let mut handed_off = false;
         for _ in 0..tries {
             std::thread::sleep(Duration::from_secs(gap));
             if sh.playing.load(Ordering::SeqCst) {
@@ -5398,13 +5514,19 @@ fn relay_retry_later(sh: Arc<Shared>, tx: Sender<Cmd>, same: bool) {
                 break; /* 用户停掉了 / 队列被清空 */
             }
             /*
-             * 自愈只服务「曲终没接上、仍在等」这一个状态。期间任何人接手过
+             * 自愈只服务「后台等源还没人接手」这一个状态。期间任何人接手过
              * 都不该再插一脚：
-             *   · `ended` 被清（有 `Cmd::Play` 落地了）或 `load_gen` 变了
-             *     → 前端已经醒来加载/换了别的歌；
+             *   · `relay_waiting` 被清（`Cmd::Play` / `Stop` / 用户暂停）或
+             *     `load_gen` 变了 → 前端已经醒来加载 / 换了别的歌；
              *   · `pause_at` 有值 → 用户按过暂停（他说了别放）。
+             *    注意：系统打断的让路暂停（hold=false）不再写它，不会误杀这里。
+             *
+             * **不能拿 `ended` 当判据**：iOS 后台广播线程每 250ms 调
+             * `p.snapshot()`，即使 WebView 冻着也会把 `ended` 一拍消费掉
+             * （日志里第二轮自愈从不出现、只留下 15 秒后继续静音）。
+             * `relay_waiting` 只有 Play / Stop / 用户暂停 / 重试结束才会清。
              */
-            if !sh.ended.load(Ordering::SeqCst)
+            if !sh.relay_waiting.load(Ordering::SeqCst)
                 || sh.load_gen.load(Ordering::SeqCst) != gen0
                 || sh
                     .pause_at
@@ -5437,7 +5559,19 @@ fn relay_retry_later(sh: Arc<Shared>, tx: Sender<Cmd>, same: bool) {
                     sh.relay_target.store(c, Ordering::SeqCst);
                 }
             }
-            if relay_dir(&sh, &tx, 0, Dir::Next, false, same) {
+            /*
+             * 自愈重试要把冷却中的源也放出来重新探一次：否则源熔断 10 分钟，
+             * 后面几轮只问轻量源、1 秒就失败，6 轮预算不到两分钟烧完，
+             * 源恢复了也接不上（2026-12-21 日志里星海/杰翔冷却 10 分钟）。
+             */
+            crate::srchost::clear_health_cooldown();
+            /*
+             * 重试轮每次只试下一首（`tries = RELAY_SKIP_MAX` 让失败后不再连跳 3 首）：
+             * 首轮已经试过 4 首，后面按 15 秒一轮慢慢探，源回来了马上接上，
+             * 避免后台一次吃掉几十首歌。
+             */
+            if relay_dir(&sh, &tx, RELAY_SKIP_MAX, Dir::Next, false, same) {
+                handed_off = true;
                 break; /* 安排上了（本地文件或新一轮取链） */
             }
             /*
@@ -5448,6 +5582,9 @@ fn relay_retry_later(sh: Arc<Shared>, tx: Sender<Cmd>, same: bool) {
             sh.relay_target.store(usize::MAX, Ordering::SeqCst);
         }
         sh.relay_retrying.store(false, Ordering::SeqCst);
+        if !handed_off {
+            sh.relay_waiting.store(false, Ordering::SeqCst);
+        }
     });
 }
 
@@ -6415,6 +6552,32 @@ mod tests {
         assert!(p.shared.want_play.load(Ordering::SeqCst));
         assert!(p.shared.pause_at.lock().unwrap().is_none());
         assert!(p.shared.interrupt_resume.load(Ordering::SeqCst));
+    }
+
+    /// 2026-12-21 长停根因：系统打断的「让路暂停」（hold=false）不能写成用户暂停。
+    /// 它只放下 `want_play`，不写 `pause_at`、不清 `relay_waiting`、不动 `hold_until`，
+    /// 这样后台取自愈线程不会被误杀、中断结束后还能续保活；用户真按暂停（hold=true）
+    /// 才把等源自愈一并收掉。
+    #[test]
+    fn yield_pause_keeps_relay_retry_alive() {
+        let sh = Shared::default();
+        sh.want_play.store(true, Ordering::SeqCst);
+        sh.relay_waiting.store(true, Ordering::SeqCst);
+        sh.hold_until.store(now_ms() + 60_000, Ordering::SeqCst);
+        let until0 = sh.hold_until.load(Ordering::SeqCst);
+
+        apply_pause_intent(&sh, false);
+        assert!(!sh.want_play.load(Ordering::SeqCst));
+        assert!(sh.pause_at.lock().unwrap().is_none());
+        assert!(sh.relay_waiting.load(Ordering::SeqCst));
+        assert_eq!(sh.hold_until.load(Ordering::SeqCst), until0);
+
+        apply_pause_intent(&sh, true);
+        assert!(!sh.want_play.load(Ordering::SeqCst));
+        assert!(sh.pause_at.lock().unwrap().is_some());
+        assert!(!sh.relay_waiting.load(Ordering::SeqCst));
+        #[cfg(target_os = "ios")]
+        assert_eq!(sh.hold_until.load(Ordering::SeqCst), 0);
     }
 
     /// 代号比较与 Cmd::Play 一致：0 不带代号永远执行；刚重载的宽限窗不比较。

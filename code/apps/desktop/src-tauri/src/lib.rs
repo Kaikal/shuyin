@@ -13,7 +13,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.6.batch33";
+pub const BUILD_TAG: &str = "1.0.7.batch34";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -4555,10 +4555,12 @@ pub fn run() {
                         if let Some(p) = handle.try_state::<Player>() {
                             /*
                              * 定时关闭：用户是要睡了，别开「暂停保活」。
-                             * 保活会让 AudioUnit 整夜渲染静音；而且那一刻锁屏卡
-                             * 留着也没人点。真停，让系统正常回收。
+                             * 走用户暂停语义（hold=true）：写 pause_at、清掉
+                             * relay_waiting 与等网标记，后台自愈也不能半夜
+                             * 自己接回来；AudioUnit 在前台/后台暂停分支都会停掉，
+                             * 不会整夜渲染静音。
                              */
-                            p.pause_now();
+                            p.pause();
                         }
                         append_log(&handle, "sleep: timer fired -> pause");
                         /* 定时关闭也是「应用内暂停」：卡片同样要当场翻成 ▶ */
@@ -4709,6 +4711,19 @@ pub fn run() {
                                                 p.resume();
                                                 p.mark_interrupt_recovered();
                                                 p.clear_interrupt_watch();
+                                            } else if p.relay_waiting() {
+                                                /*
+                                                 * 本来就没在播、后台 relay 在等源：
+                                                 * 会话要回来了就把静默保活续上，别清
+                                                 * `audio_interrupted`——真接上下一首时
+                                                 * `Cmd::Play` 还要靠它重建 AudioUnit。
+                                                 */
+                                                p.clear_interrupt_watch();
+                                                p.rearm_relay_hold();
+                                                append_log(
+                                                    &handle,
+                                                    "interruption: watchdog 收到会话 -> relay 继续等源",
+                                                );
                                             } else {
                                                 p.clear_interrupt();
                                                 let (_, _, ppos, pdur) = p.state_lite();

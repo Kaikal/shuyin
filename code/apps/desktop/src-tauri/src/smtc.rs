@@ -563,6 +563,18 @@ pub fn try_end_interruption() -> bool {
     false
 }
 
+/// 此刻是否有别的 App 在出声（iOS）。`relay` 等源期间中断结束时用：
+/// 别的 App 还在放就继续让路，别把静默保活拉起来掐对方。
+#[cfg(target_os = "ios")]
+pub fn other_audio_playing() -> bool {
+    apple::other_audio_playing()
+}
+
+#[cfg(not(target_os = "ios"))]
+pub fn other_audio_playing() -> bool {
+    false
+}
+
 /// 读一次当前输出口，跟上次记账比；变了就返回 true（iOS）。
 ///
 /// 通知那一路**在本机实测里一次都没到过**：2026-12-05 用户摘耳机，整份日志
@@ -1067,6 +1079,14 @@ mod apple {
                              */
                             if playing {
                                 p.mark_interrupt_begin(crate::player::now_ms());
+                            } else if p.relay_waiting() {
+                                /*
+                                 * 曲终接歌失败、后台还在等源时被别的 App 打断：
+                                 * `was_playing` 是 false，但 relay 自愈还没收手。
+                                 * 同样挂看门狗，等对方安静了把静默保活续回来，
+                                 * 否则进程被挂起、重试线程冻死到回前台。
+                                 */
+                                p.mark_interrupt_begin(crate::player::now_ms());
                             }
                             /*
                              * 不管本来在不在播，都把「暂停态补推」挂上。
@@ -1136,9 +1156,16 @@ mod apple {
                                     dispatch(&h, "play", None);
                                 });
                             } else if let Some(p) = app2.try_state::<crate::player::Player>() {
-                                /* 打断前没在播：不替用户开播，但要把卡留住。
-                                   真停过 AudioUnit 就没人渲染，进程会被挂起、卡被回收。 */
-                                p.hold_paused();
+                                /*
+                                 * 打断前没在播：不替用户开播，但要把卡留住。
+                                 * 若后台还在等源自愈、且别的 App 已安静下来：
+                                 * 续上静默保活（不 Resume 旧歌），让重试线程继续跑。
+                                 */
+                                if p.relay_waiting() && !other_audio_playing() {
+                                    p.rearm_relay_hold();
+                                } else {
+                                    p.hold_paused();
+                                }
                             }
                         }
                         _ => {}
