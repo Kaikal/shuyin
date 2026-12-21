@@ -2942,6 +2942,21 @@ impl Player {
                                             epoch: 0,
                                         });
                                     }
+                                } else if sh.relay_target.load(Ordering::SeqCst) == usize::MAX {
+                                    /*
+                                     * 同一首重开一次还是卡住：不是一次网络抖动，而是
+                                     * 这条流/CDN 卡死了。继续原地空等就是「播着播着
+                                     * 就停了」；交给原生 relay 从下一首/换源接着放。
+                                     */
+                                    stall_tries += 1;
+                                    log_line(&format!(
+                                        "stall 连续卡住 idx={} pos={wall:.2}/{dur_s:.2} -> 原生换源接下一首",
+                                        sh.index.load(Ordering::SeqCst)
+                                    ));
+                                    if !relay_next(&sh, &tx_self) {
+                                        sh.ended.store(true, Ordering::SeqCst);
+                                        relay_retry_later(sh.clone(), tx_self.clone(), true);
+                                    }
                                 }
                             }
                         } else {
@@ -4543,8 +4558,14 @@ fn epoch_stale(sh: &Shared, epoch: u64) -> bool {
 /// · 断网等待：12 轮 × 30 秒 ≈ 6 分钟（地铁过隧道 / 进车库够用）。
 const RELAY_RETRY_MAX: usize = 10;
 const RELAY_RETRY_SECS: u64 = 15;
-/// 断网等待的最大自愈轮数（原 12×30s 的预算，现在靠持久计数真正生效）
-const RELAY_NET_RETRY_MAX: usize = 12;
+/// 断网/全源失效等待的最大自愈轮数。
+///
+/// 30 × 30s ≈ 15 分钟：地铁隧道、电梯、地下车库，或者音源站整体抽风一两轮，
+/// 都足够等到恢复；期间每轮刷新 iOS 静默保活，不会停成暂停态。试满仍无源才
+/// 明确收手，等回前台或系统 restore 再续。
+const RELAY_NET_RETRY_MAX: usize = 30;
+/// 自愈期间每轮间隔（秒）：断网 / 停在当前曲等源恢复时每 30 秒重试一次。
+const RELAY_NET_RETRY_SECS: u64 = 30;
 /// 自愈期间清空音源熔断冷却的最小间隔：给恢复的源重试机会，但不每轮重踩死源。
 const HEALTH_CLEAR_GAP_MS: u64 = 60_000;
 
@@ -4632,8 +4653,36 @@ fn respawn_from_other_source(
                     epoch: 0,
                 });
             }
-            Ok(_) => log_line(&format!("end short idx={index} 换源失败：空地址")),
-            Err(e) => log_line(&format!("end short idx={index} 换源失败：{e}")),
+            other => {
+                let why = match other {
+                    Ok(_) => "空地址".to_string(),
+                    Err(e) => e,
+                };
+                log_line(&format!(
+                    "end short idx={index} 换源失败：{why} -> 用原链重开/接下一首"
+                ));
+                /*
+                 * 以前这里只打一行日志就结束：调用方看到返回 true 以为已经安排上，
+                 * 结果这一轮 `continue` 之后**永远没有新的 Play 进来**，播放器就静默
+                 * 停在那里（源抽风时尤其常见）。换源失败必须有人收尾：
+                 *   · 原链还在：从断点再试一次，再断就会走「连续 3 次认作曲终」进下一首；
+                 *   · 原链已经没了：直接让 relay 接下一首。
+                 */
+                let fallback = sh2.cur_src.lock().ok().and_then(|g| g.clone());
+                if let Some(src) = fallback {
+                    let _ = tx2.send(Cmd::Play {
+                        src,
+                        index,
+                        duration_hint: dur,
+                        start_at: at,
+                        autoplay: true,
+                        epoch: 0,
+                    });
+                } else if !relay_next(&sh2, &tx2) {
+                    sh2.ended.store(true, Ordering::SeqCst);
+                    relay_retry_later(sh2.clone(), tx2.clone(), true);
+                }
+            }
         }
     });
     true
@@ -5400,15 +5449,16 @@ fn relay_fail(
         crate::srchost::net_alive_recent(30_000),
     );
     /*
-     * 混合失败（轻量源说没货 + 聚合源超时/断网/冷却）不是「所有源确认没货」。
+     * 源失效（轻量源硬结论 + 聚合源超时/断网/冷却）时的取舍（2026-12-21 二次定案）：
      *
-     * 2026-12-21 日志：星海后台 Runtime 卡死 + 星澜/杰翔超时，轻量源对每一首
-     * 酷狗歌都秒回 HTTP 410。旧逻辑把它算成硬结论，首轮连跳 4 首、自愈每轮再
-     * 吃 1 首，18 首一次都没响过。现在遇到这种「聚合源没答上来」的混合串，
-     * 立刻停在当前这首走自愈重试（不跳歌），等聚合源/网络恢复后接着放同一首。
+     * 用户的核心要求是「音源随时可能失效，但不能影响播放、该切下一首就切」。
+     * 所以只要不是设备断网，单首取链失败仍然先换下一首；但连换 `RELAY_SKIP_MAX`
+     * 首都失败后，说明不是某一首歌的问题而是源簇此刻整体不可用，此时**停在
+     * 第 4 首上自愈重试**（不再每轮继续吃歌单）。这样：
+     *   · 个别歌没资源：最多换 4 首就能找到能放的；
+     *   · 全源抽风：只损失 3 首，不会重演一次异常吃掉 18 首；
+     *   · 源恢复后：30 秒一轮重试当前曲，自动续上，不永久停播。
      */
-    let uncertain = !net_storm && uncertain_no_answer(err);
-    let retry_same = net_storm || uncertain;
     if net_storm {
         log_line(&format!(
             "relay 连续 {streak} 首没出声（{err}）：按断网处理，停在原地不往后跳"
@@ -5421,13 +5471,26 @@ fn relay_fail(
          * 10:27 停在原地，12:32 用户打开 App 只见暂停态）。
          */
         crate::resume::mark_net_wait(true);
-    } else if uncertain {
+    } else if tries < RELAY_SKIP_MAX {
+        let mixed = uncertain_no_answer(err);
         log_line(&format!(
-            "relay idx={failed} 混合失败（{err}）：聚合源未答上来，不确定歌曲真没货，停在当前这首重试不往后跳"
+            "relay idx={failed} 取链失败（{}，{err}）：换下一首继续（本轮第 {} 次）",
+            if mixed { "聚合源未答上来" } else { "源无可用地址" },
+            tries + 1
         ));
-    } else if tries < RELAY_SKIP_MAX && relay_dir(&sh, &tx, tries + 1, dir, announce, false) {
-        return;
+        if relay_dir(&sh, &tx, tries + 1, dir, announce, false) {
+            return;
+        }
+    } else {
+        log_line(&format!(
+            "relay 已连续试废 {} 首（{err}）：停在 idx={failed} 自愈重试等源恢复，不再继续吃歌单",
+            tries + 1
+        ));
     }
+    /*
+     * 走到这里 = 断网，或本轮已经跳满预算。**当前曲目保留为 relay_target**，
+     * 接下来 `relay_retry_later(..., true)` 重试的就是这一首，不再继续往后吃歌单。
+     */
     sh.ended.store(true, Ordering::SeqCst);
     /*
      * 整轮废 = **非用户暂停的意外停**：断网等网（上面已打标）和「跳满三首 +
@@ -5459,20 +5522,10 @@ fn relay_fail(
          */
         crate::smtc::clear_pending();
         /*
-         * 整轮全废：挂起的目标也作废，下一轮从引擎真实下标重新算。
-         * **断网那种情况例外**：目标留着，重试要重试的就是这一首
-         * （见下面 `relay_retry_later(..., true)`）。
+         * 挂起的 `relay_target` 故意留着：自愈线程下一轮要重试的就是刚试废的
+         * 这一首（见下面 `relay_retry_later(..., true)`）。之前这里只能靠
+         * `!retry_same` 才保留，现在无论断网还是源挂都在同一首上等恢复。
          */
-        if !retry_same {
-            /*
-             * 游标 = 刚试废的那一首：下一轮自愈重试从它的**下一首**接，
-             * 不再退回 `engine_cur` 把 17→18→19→20 重放一遍（无限循环）。
-             */
-            if failed != usize::MAX {
-                sh.relay_cursor.store(failed, Ordering::SeqCst);
-            }
-            sh.relay_target.store(usize::MAX, Ordering::SeqCst);
-        }
         let cur = sh.index.load(Ordering::SeqCst);
         let hit = sh
             .chain
@@ -5504,12 +5557,10 @@ fn relay_fail(
     sh.hold_until.store(now_ms() + HOLD_MS, Ordering::SeqCst);
     /*
      * 后台没有前端来救，`ended` 就是**永久静音**。地铁 / 电梯断网几十秒回来，
-     * 用户以为播放器挂了。这里挂一个有限次数的自愈重试：网回来了就接着放。
-     *
-     * 断网那种情况重试**同一首**（`net_storm`），别再往后挪——那几首一次都
-     * 没响过，挪过去就是永久跳过。
+     * 或者聚合音源站整体抽风几分钟，用户以为播放器挂了。这里挂一个有限次数的
+     * 自愈重试：网/源回来了就接着放刚试废的这一首。
      */
-    relay_retry_later(sh.clone(), tx.clone(), retry_same);
+    relay_retry_later(sh.clone(), tx.clone(), true);
 }
 
 /// 后台取链全失败之后的自愈重试。
@@ -5580,7 +5631,7 @@ fn relay_retry_later(sh: Arc<Shared>, tx: Sender<Cmd>, same: bool) {
      * 非断网（真没歌）维持旧预算：6×15s 试满就收。
      */
     let (tries, gap) = if same {
-        (12usize, 30u64)
+        (RELAY_NET_RETRY_MAX, RELAY_NET_RETRY_SECS)
     } else {
         (RELAY_RETRY_MAX, RELAY_RETRY_SECS)
     };

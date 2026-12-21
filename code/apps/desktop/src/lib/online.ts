@@ -26,6 +26,7 @@ import { bootPlatformAccounts, cookieOf, setProfileLoader, accountOf } from './p
 import { bareTitle, titleMismatch, versionMismatch } from './titleMatch'
 import { normalizeCoverUrl } from './coverHost'
 import * as sourceHealth from './sourceHealth'
+import builtinFallbackSource from '../../../../packages/lx-provider/src/builtin-fallback.js?raw'
 
 /* ------------------------------------------------------------------ */
 /* 单例                                                                */
@@ -135,8 +136,27 @@ const MIN_KBPS = 48
 const MAX_KBPS = 6500
 
 
+/**
+ * 内置兜底音源的虚拟路径。
+ *
+ * 它随应用安装包一起发布、始终排在用户音源之后；用户导入的音源全挂时，
+ * 前端取链和原生后台 relay 还能靠它直连官方接口 + 同曲跨平台搜索出链。
+ * 不落盘、不占用户数据目录——`listScripts` 每次在清单末尾补一条虚拟项。
+ */
+export const BUILTIN_SOURCE_PATH = 'builtin://内置兜底音源.js'
+
+const lxWorkerHost = createLxWorkerHost({ client: onlineHttp })
+const sourceHost = {
+  ...lxWorkerHost,
+  async listScripts(dir: string) {
+    const list = await lxWorkerHost.listScripts(dir)
+    if (list.some(s => s.path === BUILTIN_SOURCE_PATH)) return list
+    return [...list, { path: BUILTIN_SOURCE_PATH, name: '内置兜底音源.js', code: builtinFallbackSource }]
+  },
+}
+
 export const sourceManager = new SourceManager({
-  host: createLxWorkerHost({ client: onlineHttp }),
+  host: sourceHost,
   /**
    * 出链后真拉一次（Range 2KB）：签名过期 / 要 Referer / 返回 HTML 错误页都在这步暴露，
    * 挡在播放器前面，用户就不会看到「搜得到、点一首坏一首」。

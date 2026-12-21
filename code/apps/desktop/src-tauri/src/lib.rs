@@ -13,7 +13,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.7.batch37";
+pub const BUILD_TAG: &str = "1.0.7.batch38";
 /// 封面小图（原生接歌时给系统卡补封面）
 pub mod coverart;
 #[cfg(target_os = "ios")]
@@ -776,7 +776,19 @@ fn next_prefetch(player: State<'_, Player>, items: Vec<PrefetchIn>, base: Option
 /// 之后没人补。原生内嵌 QuickJS 跑同一批音源脚本，就能自己往下接——
 /// 这是「无限后台」的底座。前端只在队列/音质变化时整份递一次，平时不通信。
 #[tauri::command]
-fn native_chain(player: State<'_, Player>, payload: srchost::ChainPayload) {
+fn native_chain(player: State<'_, Player>, mut payload: srchost::ChainPayload) {
+    /*
+     * 内置兜底音源永远排在最后：前端正常会把它随 `scripts` 一起递来；
+     * 老前端 / 脚本清单全坏 / 用户把内置音源停用时，原生这里仍补上它，
+     * 保证后台自动接歌有一条不依赖第三方音源站的路。
+     */
+    if !payload
+        .scripts
+        .iter()
+        .any(|s| s.name == srchost::BUILTIN_FALLBACK_NAME || s.name == "内置兜底音源.js")
+    {
+        payload.scripts.push(srchost::builtin_fallback_source());
+    }
     /*
      * 取证：原料包有没有递到、里面几首、几个脚本、每个脚本多少字。
      *

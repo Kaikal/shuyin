@@ -128,6 +128,22 @@ impl ChainSource {
     }
 }
 
+/// 内置兜底音源的名字（与 `code/packages/lx-provider/src/builtin-fallback.js` 的 @name 一致）。
+///
+/// 原生收到前端递来的 `scripts` 时如果里面没有它，会自动补在最后：
+/// 用户导入的音源随时可能因为聚合站跑路 / 域名过期集体失效，内置兜底走官方直连
+/// 和同曲跨平台搜索，保证后台接歌不会因为第三方音源挂掉而停住。
+pub const BUILTIN_FALLBACK_NAME: &str = "内置兜底音源";
+
+/// 内置兜底音源脚本。前后端共用同一份 JS：前端 Worker、iOS/macOS QuickJS 原生
+/// 宿主都能跑，避免两边取链能力漂移。
+pub fn builtin_fallback_source() -> ChainSource {
+    ChainSource {
+        name: BUILTIN_FALLBACK_NAME.to_string(),
+        code: include_str!("../../../../packages/lx-provider/src/builtin-fallback.js").to_string(),
+    }
+}
+
 /// 前端一次递过来的整份「原生取链上下文」。
 #[derive(Clone, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2758,6 +2774,16 @@ mod tests {
             let ok = call_handler(&ctx, &serde_json::json!({}), wall_ms() + 500);
             assert_eq!(ok.unwrap(), "");
         });
+    }
+
+    /// 内置兜底音源必须随包编译进来，且声明了洛雪 musicUrl 契约。
+    #[test]
+    fn builtin_fallback_script_is_embedded() {
+        let src = builtin_fallback_source();
+        assert_eq!(src.name, BUILTIN_FALLBACK_NAME);
+        assert!(src.code.contains("@name 内置兜底音源"));
+        assert!(src.code.contains("musicUrl"));
+        assert!(src.code.len() > 10_000, "内置兜底脚本不应被裁剪成空壳");
     }
 
     /// 设备级网络故障指纹：只认 DNS / TCP 连接层。
