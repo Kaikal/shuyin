@@ -50,6 +50,92 @@ async function smartboxSongs(client: HttpClient, keyword: string): Promise<Searc
   }))
 }
 
+/** vkeys 搜索的时长字段是中文文本（如「4分29秒」），换算成秒给队列/探活用 */
+function parseCnDuration(v: unknown): number {
+  if (typeof v === 'number' && Number.isFinite(v)) return Math.max(0, Math.round(v))
+  const s = clean(v)
+  if (!s) return 0
+  if (/^\d+(?:\.\d+)?$/.test(s)) return Math.round(Number(s))
+  const m = /^(?:(\d+)\s*分)?\s*(?:(\d+)\s*秒)?$/.exec(s)
+  if (m && (m[1] || m[2])) return Number(m[1] || 0) * 60 + Number(m[2] || 0)
+  if (s.includes(':')) {
+    const parts = s.split(':').map(Number)
+    if (parts.every(Number.isFinite)) return parts.reduce((a, b) => a * 60 + b, 0)
+  }
+  return 0
+}
+
+/**
+ * 第三方 QQ 搜索备用（api.vkeys.cn）：官方 musicu 被风控 2001 时仍能返回
+ * 20~30 首完整歌曲 + 专辑封面（smartbox 只有 4 首且没有 album 字段）。
+ */
+function normalizeVkeysSong(s: any): SearchSong | null {
+  const mid = clean(s?.mid ?? s?.songmid)
+  if (!mid) return null
+  const id = clean(s?.id ?? s?.songid) || mid
+  const name = clean(s?.song ?? s?.name ?? s?.title)
+  if (!name) return null
+  const singers: string[] = Array.isArray(s?.singer_list) && s.singer_list.length
+    ? s.singer_list.map((a: any) => clean(a?.name)).filter(Boolean)
+    : clean(s?.singer)
+      .split(/\s*[、/&＆,，]\s*/)
+      .map(x => x.trim())
+      .filter(Boolean)
+  const singerText = clean(s?.singer) || singers.join('/')
+  const album = clean(s?.album ?? s?.albumname)
+  const cover = clean(s?.cover).replace(/^http:\/\//i, 'https://')
+  const m = /M000([0-9A-Za-z]+)\.jpg/i.exec(cover)
+  const albumMid = m?.[1] || ''
+  const img = albumMid ? coverUrl(albumMid) : (cover || undefined)
+  const interval = parseCnDuration(s?.interval)
+  const raw = {
+    ...s,
+    mid,
+    songmid: mid,
+    strMediaMid: clean(s?.strMediaMid) || mid,
+    strmediamid: clean(s?.strmediamid) || mid,
+    media_mid: clean(s?.media_mid) || mid,
+    mediaMid: clean(s?.mediaMid) || mid,
+    id,
+    songId: id,
+    name,
+    title: name,
+    singer: singerText,
+    artist: singerText,
+    albumName: album,
+    albumname: album,
+    albummid: albumMid || undefined,
+    interval,
+  }
+  return {
+    id: mid,
+    songmid: mid,
+    source: 'tx',
+    name,
+    singer: singers,
+    albumName: album,
+    albumId: albumMid || undefined,
+    interval,
+    img,
+    raw,
+  }
+}
+
+async function vkeysSearch(
+  client: HttpClient, keyword: string, page: number, limit: number,
+): Promise<SearchResult> {
+  const n = Math.min(Math.max(limit || 20, 1), 30)
+  const p = Math.max(1, page)
+  const url = `https://api.vkeys.cn/v2/music/tencent?word=${encodeURIComponent(keyword)}&page=${p}&num=${n}`
+  const j = await getJson(client, url, { timeout: 4_500, retry: 1 })
+  if (Number(j?.code) !== 200 || !Array.isArray(j?.data)) {
+    throw new Error(`QQ 备用搜索失败（code ${String(j?.code ?? '?')}）`)
+  }
+  const list = j.data.map(normalizeVkeysSong).filter((x: SearchSong | null): x is SearchSong => !!x)
+  if (!list.length) throw new Error('QQ 备用搜索返回空结果')
+  return { list, total: list.length, source: 'tx' }
+}
+
 const https = (u?: string) => (u ? String(u).replace(/^http:\/\//, 'https://') : undefined)
 
 /** 用 album.mid 拼封面，500×500 */
@@ -430,20 +516,17 @@ export function createTxApi(client: HttpClient): PlatformApi {
 
     async search(keyword, page, limit): Promise<SearchResult> {
       /*
-       * 2026-12-20：`client_search_cp` 又稳定 500（服务端风控，客户端重试无效），
-       * 换回 **musicu GET**。之前记的「musicu 匿名限流 2001」实测是参数不对：
-       *   · 必须 GET，数据放在 `?data=`（JSON 字符串 urlencoded）；
-       *   · `comm` 里的 `ct/cv/uin` 必须是**字符串** `'19'/'1859'/'0'`；
-       *   · 请求头必须同时带 `Referer` 与 `Origin`（HEADERS 里都有）；
-       *   · 参数带 `grp: 1`、`search_type: 0`。
-       * 少了任何一条都会返回 code 2001 或空列表（见 2026-12-20 实网探测）。
-       * 返回结构在 `req.data.body.song.list`，字段是新版格式（`file.size_128mp3`
-       * 等，normalize 里已兼容）；`meta.sum` 是总数。
+       * QQ 搜索现在有三条线并行：
+       *   1. 官方 musicu GET（正常时段最全，但匿名 IP 经常被风控 2001）；
+       *   2. api.vkeys.cn 的 QQ 搜索（被风控时仍返回 20~30 首完整结果 + 封面）；
+       *   3. smartbox 手机站联想（只有 4 首且没有专辑封面，仅最后兜底）。
+       * 以前只有 1 和 3：1 被 2001 风控后就掉到 3，用户看到的就是「QQ 只搜出
+       * 四五首且全没封面」。现在 1、2 谁先给出非空列表用谁，都失败才退 3。
        */
-      let primaryErr: unknown = null
-      try {
-        const n = Math.min(Math.max(limit || 20, 1), 30)
-        const p = Math.max(1, page)
+      const n = Math.min(Math.max(limit || 20, 1), 30)
+      const p = Math.max(1, page)
+      const primaryTask = (async (): Promise<SearchResult> => {
+        let primaryErr: unknown = null
         const payload = {
           comm: { ct: '19', cv: '1859', uin: '0' },
           req: {
@@ -455,34 +538,33 @@ export function createTxApi(client: HttpClient): PlatformApi {
         const url = `${MUSICU}?data=${encodeURIComponent(JSON.stringify(payload))}`
         for (let attempt = 0; attempt < 2; attempt++) {
           if (attempt > 0) await sleep(320)
-          const j = await getJson(client, url, { headers: HEADERS, timeout: 6_000, retry: 0 })
-          const sub = j?.req ?? {}
-          const code = Number(sub?.code ?? 0)
-          const raw = sub?.data?.body?.song?.list
-          if (code === 0 && Array.isArray(raw) && raw.length) {
-            const list: SearchSong[] = raw.map(normalize)
-            const total = Number(sub?.data?.meta?.sum ?? list.length) || list.length
-            return { list, total, source: 'tx' }
+          try {
+            const j = await getJson(client, url, { headers: HEADERS, timeout: 4_000, retry: 0 })
+            const sub = j?.req ?? {}
+            const code = Number(sub?.code ?? 0)
+            const raw = sub?.data?.body?.song?.list
+            if (code === 0 && Array.isArray(raw) && raw.length) {
+              const list: SearchSong[] = raw.map(normalize)
+              const total = Number(sub?.data?.meta?.sum ?? list.length) || list.length
+              return { list, total, source: 'tx' }
+            }
+            primaryErr = new Error(code ? `QQ 搜索失败（code ${code}）` : 'QQ 搜索返回空结果')
+          } catch (e) {
+            primaryErr = e
           }
-          /* code 0 但空列表也可能是风控降级；继续重试 / 交给 smartbox 兜底 */
-          primaryErr = new Error(code ? `QQ 音乐搜索失败（code ${code}）` : 'QQ 音乐搜索返回空结果')
         }
-      } catch (e) {
-        primaryErr = e
-      }
-      /*
-       * 主接口彻底不可用（被风控 code 2001 / 超时）：退回手机站 smartbox。
-       * 它一次只给 4 首，但 80~200ms 就回，够用户点到歌；
-       * 以前这里还有 `client_search_cp` 兜底，可那接口现在稳定挂 5 秒再 500
-       * （就是用户反复看到的「QQ 音乐搜索失败 500」），只会拖垮整页，撤掉。
-       */
+        throw primaryErr instanceof Error ? primaryErr : new Error(String(primaryErr || 'QQ 搜索失败'))
+      })()
+      const backupTask = vkeysSearch(client, keyword, p, n)
+      const smartTask = smartboxSongs(client, keyword).catch(() => [] as SearchSong[])
       try {
-        const list = await smartboxSongs(client, keyword)
-        return { list, total: list.length, source: 'tx' }
-      } catch (e2) {
-        const a = primaryErr instanceof Error ? primaryErr.message : String(primaryErr || '未知错误')
-        const b = e2 instanceof Error ? e2.message : String(e2)
-        throw new Error(b && b !== a ? `${a}；联想兜底也失败：${b}` : a)
+        return await Promise.any([primaryTask, backupTask])
+      } catch (e) {
+        const errs = ((e as AggregateError)?.errors ?? [e]) as unknown[]
+        const fullErr = errs.map(x => (x instanceof Error ? x.message : String(x))).filter(Boolean).join('；')
+        const list = await smartTask
+        if (list.length) return { list, total: list.length, source: 'tx' }
+        throw new Error(fullErr || 'QQ 搜索失败')
       }
     },
 
