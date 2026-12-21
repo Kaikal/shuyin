@@ -1385,6 +1385,13 @@ pub struct Shared {
     /// 但同一首不能无限重取——403 → 重取 → 403 会打转，所以两分钟内只许一次，
     /// 再来就老实往下接一首。
     pub rebind_at: Mutex<Option<(usize, Instant)>>,
+    /// 后台 relay 自愈期间最近一次清空音源熔断冷却的时刻（墙钟毫秒，0 = 还没清过）。
+    ///
+    /// `srchost::health` 里连续网络失败会熔断 5~30 分钟；自愈需要给死源恢复的机会，
+    /// 但以前每 15 秒一轮都无条件 `reset_all()`，两个死聚合源每轮都被重新放出来
+    /// 烧满 12 秒预算（2026-12-21 日志里 18 首每首都是这样）。这里按时间节流，
+    /// 既能让恢复的源在几分钟内被重新探测，又不会每轮都重新踩雷。
+    pub health_clear_at: AtomicU64,
     /// 连续几首「没能出声」（原生自动接歌那条路）。成功起播就清零。
     ///
     /// 三首连着放不出来，基本不是三首歌同时坏了，而是网断了 / 音源全挂了。
@@ -1450,6 +1457,7 @@ impl Default for Shared {
             relay_rounds: AtomicUsize::new(0),
             recent_src: Mutex::new(Vec::new()),
             rebind_at: Mutex::new(None),
+            health_clear_at: AtomicU64::new(0),
             dead_streak: AtomicUsize::new(0),
         }
     }
@@ -2069,7 +2077,7 @@ impl Player {
                                 relay_retry_later(sh.clone(), tx_self.clone(), true);
                             } else if expired
                                 && allow_rebind(&sh, index)
-                                && rebind_same_track(&sh, &tx_self, index, Some(&path))
+                                && rebind_same_track(&sh, &tx_self, index, Some(&path), None)
                             {
                                 log_line(&format!(
                                     "play 失败 idx={index} 地址过期 -> 同曲换源重取"
@@ -4379,6 +4387,20 @@ fn hard_no_answer(err: &str) -> bool {
         || err.contains("返回了空地址")
 }
 
+/// 「轻量源说没货，但聚合源同时超时 / 断网 / 还在冷却」的混合失败。
+///
+/// 2026-12-21 实锤：轻量音源对酷狗歌稳定秒答 `HTTP 410 / 没有返回地址`，
+/// 星海（当时后台 Runtime 里的 `tokenPromise` 卡死）、星澜、杰翔全报
+/// `取链超时`。按旧逻辑只要串里有硬结论就算「歌没有」，于是一首歌接一首地
+/// 往后跳 18 首。可聚合源根本没答上来——它可能只是这一刻取链通道坏了，
+/// 不能当成「所有源都确认没货」。
+///
+/// 只有**纯硬结论**（整串里没有任何网络/超时/冷却字样）才算确定没货；
+/// 混合失败应停在当前这首重试/换源，等聚合源恢复，避免吃歌单。
+fn uncertain_no_answer(err: &str) -> bool {
+    hard_no_answer(err) && (crate::srchost::net_like(err) || err.contains("冷却中"))
+}
+
 /// 「取链失败 → 要不要按断网处理（停在原地等网，不往后跳）」的判据。
 ///
 /// 纯函数方便单测。三个证据：
@@ -4523,6 +4545,8 @@ const RELAY_RETRY_MAX: usize = 10;
 const RELAY_RETRY_SECS: u64 = 15;
 /// 断网等待的最大自愈轮数（原 12×30s 的预算，现在靠持久计数真正生效）
 const RELAY_NET_RETRY_MAX: usize = 12;
+/// 自愈期间清空音源熔断冷却的最小间隔：给恢复的源重试机会，但不每轮重踩死源。
+const HEALTH_CLEAR_GAP_MS: u64 = 60_000;
 
 /// 曲终兜底：直链表空了，**原生自己现场取链**接下一首。
 ///
@@ -4791,11 +4815,36 @@ fn raw_for(item: &crate::srchost::ChainItem) -> Option<serde_json::Value> {
 /// 和 `respawn_from_other_source` 的区别只有一个：**失败也要有人往下接**。
 /// 那条是「流在同一个位置反复断」，失败还能退回同链续播；这条是「这首根本没
 /// 放出来」，失败不接就永远是静音。所以失败 / 探活不过都直接 `relay_next`。
+/// 同曲换源失败后，沿哪条 relay 轮次继续。
+///
+/// `Some` = 这是 `relay_dir` 某一轮里触发的换源：失败必须带着**原来的
+/// `tries`/`gen`/方向**回到 `relay_fail`，不能重新走 `relay_next` 把 `tries`
+/// 重置成 0（2026-12-21 日志：idx=86 试听片段换源失败后 `relay_next` 开了新
+/// 一轮，又连跳 87~90 四首，随后整轮重试已满 10 轮）。
+/// `None` = 用户点播/拉流失败（地址过期）那条独立入口，失败照旧往下接一首。
+#[derive(Clone, Copy)]
+struct RelayStep {
+    gen: u64,
+    tries: usize,
+    dir: Dir,
+    announce: bool,
+}
+
+fn rebind_failed(sh: &Arc<Shared>, tx: &Sender<Cmd>, step: Option<RelayStep>, why: &str) {
+    match step {
+        Some(st) => relay_fail(sh.clone(), tx.clone(), st.gen, st.tries, st.dir, st.announce, why),
+        None => {
+            let _ = relay_next(sh, tx);
+        }
+    }
+}
+
 fn rebind_same_track(
     sh: &Arc<Shared>,
     tx: &Sender<Cmd>,
     index: usize,
     deny: Option<&str>,
+    step: Option<RelayStep>,
 ) -> bool {
     let Some(host) = sh.host.get().cloned() else {
         return false;
@@ -4831,12 +4880,12 @@ fn rebind_same_track(
             Ok(u) if !u.is_empty() => u,
             Ok(_) => {
                 log_line(&format!("play 失败 idx={index} 同曲换源：空地址 -> 往下接"));
-                let _ = relay_next(&sh2, &tx2);
+                rebind_failed(&sh2, &tx2, step, "空地址");
                 return;
             }
             Err(e) => {
                 log_line(&format!("play 失败 idx={index} 同曲换源失败：{e} -> 往下接"));
-                let _ = relay_next(&sh2, &tx2);
+                rebind_failed(&sh2, &tx2, step, &e);
                 return;
             }
         };
@@ -4866,11 +4915,11 @@ fn rebind_same_track(
                     "play 失败 idx={index} 同曲换源探活太短 {}B -> 往下接",
                     p.got
                 ));
-                let _ = relay_next(&sh2, &tx2);
+                rebind_failed(&sh2, &tx2, step, &format!("探活太短 {}B", p.got));
             }
             Err(e) => {
                 log_line(&format!("play 失败 idx={index} 同曲换源探活失败 {e} -> 往下接"));
-                let _ = relay_next(&sh2, &tx2);
+                rebind_failed(&sh2, &tx2, step, &e);
             }
         }
     });
@@ -5176,7 +5225,13 @@ fn relay_dir(
                              * 还不行才跳过这首。
                              */
                             if allow_rebind(&sh2, item.index)
-                                && rebind_same_track(&sh2, &tx2, item.index, Some(&url))
+                                && rebind_same_track(
+                                    &sh2,
+                                    &tx2,
+                                    item.index,
+                                    Some(&url),
+                                    Some(RelayStep { gen, tries, dir, announce }),
+                                )
                             {
                                 log_line(&format!(
                                     "relay 试听片段 idx={} -> 同曲换源重取",
@@ -5225,7 +5280,13 @@ fn relay_dir(
                             item.index, item.title, p.got
                         ));
                         if allow_rebind(&sh2, item.index)
-                            && rebind_same_track(&sh2, &tx2, item.index, Some(&url))
+                            && rebind_same_track(
+                                &sh2,
+                                &tx2,
+                                item.index,
+                                Some(&url),
+                                Some(RelayStep { gen, tries, dir, announce }),
+                            )
                         {
                             log_line(&format!(
                                 "relay 探活太短 idx={} -> 同曲换源重取",
@@ -5257,7 +5318,13 @@ fn relay_dir(
                          * 还不行才跳过这一首。
                          */
                         if allow_rebind(&sh2, item.index)
-                            && rebind_same_track(&sh2, &tx2, item.index, Some(&url))
+                            && rebind_same_track(
+                                &sh2,
+                                &tx2,
+                                item.index,
+                                Some(&url),
+                                Some(RelayStep { gen, tries, dir, announce }),
+                            )
                         {
                             log_line(&format!(
                                 "relay 探活失败 idx={} -> 同曲换源重取",
@@ -5332,6 +5399,16 @@ fn relay_fail(
         crate::srchost::net_storm_recent(90_000),
         crate::srchost::net_alive_recent(30_000),
     );
+    /*
+     * 混合失败（轻量源说没货 + 聚合源超时/断网/冷却）不是「所有源确认没货」。
+     *
+     * 2026-12-21 日志：星海后台 Runtime 卡死 + 星澜/杰翔超时，轻量源对每一首
+     * 酷狗歌都秒回 HTTP 410。旧逻辑把它算成硬结论，首轮连跳 4 首、自愈每轮再
+     * 吃 1 首，18 首一次都没响过。现在遇到这种「聚合源没答上来」的混合串，
+     * 立刻停在当前这首走自愈重试（不跳歌），等聚合源/网络恢复后接着放同一首。
+     */
+    let uncertain = !net_storm && uncertain_no_answer(err);
+    let retry_same = net_storm || uncertain;
     if net_storm {
         log_line(&format!(
             "relay 连续 {streak} 首没出声（{err}）：按断网处理，停在原地不往后跳"
@@ -5344,6 +5421,10 @@ fn relay_fail(
          * 10:27 停在原地，12:32 用户打开 App 只见暂停态）。
          */
         crate::resume::mark_net_wait(true);
+    } else if uncertain {
+        log_line(&format!(
+            "relay idx={failed} 混合失败（{err}）：聚合源未答上来，不确定歌曲真没货，停在当前这首重试不往后跳"
+        ));
     } else if tries < RELAY_SKIP_MAX && relay_dir(&sh, &tx, tries + 1, dir, announce, false) {
         return;
     }
@@ -5382,7 +5463,7 @@ fn relay_fail(
          * **断网那种情况例外**：目标留着，重试要重试的就是这一首
          * （见下面 `relay_retry_later(..., true)`）。
          */
-        if !net_storm {
+        if !retry_same {
             /*
              * 游标 = 刚试废的那一首：下一轮自愈重试从它的**下一首**接，
              * 不再退回 `engine_cur` 把 17→18→19→20 重放一遍（无限循环）。
@@ -5428,7 +5509,7 @@ fn relay_fail(
      * 断网那种情况重试**同一首**（`net_storm`），别再往后挪——那几首一次都
      * 没响过，挪过去就是永久跳过。
      */
-    relay_retry_later(sh.clone(), tx.clone(), net_storm);
+    relay_retry_later(sh.clone(), tx.clone(), retry_same);
 }
 
 /// 后台取链全失败之后的自愈重试。
@@ -5439,7 +5520,8 @@ fn relay_fail(
 ///
 /// 只在 `ended` 没被消费、当前也没有在播的时候试：用户自己点了别的歌
 /// （`load_gen` 变了 / 在播了）就不该再插一脚。
-/// `same` = 重试**当前这一首**（断网那种情况），而不是往后挪一首。
+/// `same` = 重试**当前这一首**（断网 / 混合失败聚合源没答上来），
+/// 而不是往后挪一首。
 fn relay_retry_later(sh: Arc<Shared>, tx: Sender<Cmd>, same: bool) {
     /* 已经有一轮在跑了：别叠成一堆线程对着同一个平台猛打 */
     if sh.relay_retrying.swap(true, Ordering::SeqCst) {
@@ -5560,11 +5642,18 @@ fn relay_retry_later(sh: Arc<Shared>, tx: Sender<Cmd>, same: bool) {
                 }
             }
             /*
-             * 自愈重试要把冷却中的源也放出来重新探一次：否则源熔断 10 分钟，
-             * 后面几轮只问轻量源、1 秒就失败，6 轮预算不到两分钟烧完，
-             * 源恢复了也接不上（2026-12-21 日志里星海/杰翔冷却 10 分钟）。
+             * 自愈重试要给熔断中的源恢复机会，但**不能每轮都全量放出来**：
+             * 2026-12-21 日志里杰翔/星澜两个死源每 15 秒被 `reset_all()` 重新放出、
+             * 每轮稳定烧满 12 秒；星海一旦也被熔断，下一轮又得重新陪跑。
+             * 按时间节流到最多 60 秒清一次，既能等过源簇抖动的恢复窗口，
+             * 又不让死源每轮都重新烧预算。
              */
-            crate::srchost::clear_health_cooldown();
+            let now = now_ms();
+            let last_clear = sh.health_clear_at.load(Ordering::SeqCst);
+            if last_clear == 0 || now.saturating_sub(last_clear) >= HEALTH_CLEAR_GAP_MS {
+                sh.health_clear_at.store(now, Ordering::SeqCst);
+                crate::srchost::clear_health_cooldown();
+            }
             /*
              * 重试轮每次只试下一首（`tries = RELAY_SKIP_MAX` 让失败后不再连跳 3 首）：
              * 首轮已经试过 4 首，后面按 15 秒一轮慢慢探，源回来了马上接上，
@@ -6500,6 +6589,23 @@ mod tests {
         assert!(!hard_no_answer(
             "星海音乐源: Dns Failed: resolve dns name 'api.xinghai.com:443' failed"
         ));
+    }
+
+    /// 混合失败识别：轻量源的硬结论如果和聚合源超时/断网/冷却混在一起，
+    /// 不能当成「所有源都确认没货」，否则后台全源异常时会一路吃歌单。
+    #[test]
+    fn uncertain_no_answer_only_for_mixed_sources() {
+        let mixed = "轻量音源（四平台多源并行）: 音质 128k: 当前歌曲未找到可播链接：kg-mobile:128k: 酷狗 playInfo 没有返回播放地址；wwwweb:kg:128k: HTTP 410；星海音乐源: 音质 128k: 取链超时；星澜聚合音源 (StellarWave): 音质 128k: 取链超时；杰翔聚合音源: 音质 128k: 取链超时";
+        assert!(uncertain_no_answer(mixed), "硬结论 + 聚合源超时 = 不确定");
+        assert!(uncertain_no_answer(
+            "轻量音源: 音质 128k 返回了空地址；网易云/星海音乐源: 冷却中（还剩 240s）"
+        ));
+        assert!(!uncertain_no_answer(
+            "轻量音源: 音质 128k: 未找到可播链接：wwwweb:kg:128k: HTTP 410；星海音乐源: 音质 128k 返回了空地址"
+        ), "所有源都明确答了没货才算确定");
+        assert!(!uncertain_no_answer(
+            "星海音乐源: 音质 flac: 取链超时；星澜聚合音源: 音质 flac: 取链超时"
+        ), "没有硬结论就走原来的超时处理");
     }
 
     fn bare_player() -> (Player, std::sync::mpsc::Receiver<Cmd>) {

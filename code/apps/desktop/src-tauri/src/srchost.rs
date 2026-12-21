@@ -768,7 +768,12 @@ struct Loaded {
 }
 
 /// 单个脚本的常驻线程：加载一次，之后每条活儿复用同一个 Runtime。
-fn slot_main(source: ChainSource, log: LogFn, rx: std::sync::mpsc::Receiver<Job>, owner: u32) {
+///
+/// `owner` 会在超时重建 Runtime 时重新分配：旧 Runtime 还在路上的 HTTP 结果
+/// 即使晚到，也属于旧 owner，不会被新 Runtime 的 `__lx_poll` 收走（收件箱是
+/// 全进程共用的，同一个 owner 虽然靠全局递增的请求 id 不会错配，但旧结果会
+/// 一直留在新线程的收件箱里直到水位清空，换 owner 更干净）。
+fn slot_main(source: ChainSource, log: LogFn, rx: std::sync::mpsc::Receiver<Job>, mut owner: u32) {
     let label = source.label();
     /*
      * 线程一起来就加载。
@@ -789,17 +794,55 @@ fn slot_main(source: ChainSource, log: LogFn, rx: std::sync::mpsc::Receiver<Job>
     while let Ok(job) = rx.recv() {
         let Job::Resolve { platform, quality, raw, cookies, budget_ms, reply } = job;
         let t0 = Instant::now();
-        let r = (|| -> Result<String, String> {
+        let mut left_budget = budget_ms;
+        let mut skip_quality = 0usize;
+        let r = loop {
             if loaded.is_none() {
-                loaded = Some(load_script(&source, &cookies, &log, owner)?);
+                match load_script(&source, &cookies, &log, owner) {
+                    Ok(l) => loaded = Some(l),
+                    Err(e) => break Err(e),
+                }
             }
             let l = loaded.as_mut().unwrap();
             // cookie 每轮可能变（用户刚登录），取链前刷一遍
-            *l.cookies.borrow_mut() = cookies;
+            *l.cookies.borrow_mut() = cookies.clone();
             let inited = l.inited.clone();
-            l.ctx
-                .with(|ctx| resolve_in(&ctx, &inited, &platform, &quality, &raw, budget_ms))
-        })();
+            let res = l.ctx.with(|ctx| {
+                resolve_in(&ctx, &inited, &platform, &quality, &raw, left_budget, skip_quality)
+            });
+            match res {
+                Ok(url) => break Ok(url),
+                Err(f) if f.timeout_at.is_some() => {
+                    let idx = f.timeout_at.unwrap_or(0);
+                    let levels = quality_ladder(&inited, &platform, &quality).len();
+                    let used = t0.elapsed().as_millis() as u64;
+                    let remain = budget_ms.saturating_sub(used);
+                    /*
+                     * 预算到点是被 pump 强行收尾的：脚本里可能留着等不到回调的
+                     * Promise（星海顶层 `tokenPromise` 就是），旧 Runtime 里的
+                     * 状态已经不可信，必须整个丢掉重建，不能让下一档/下一首继续
+                     * 在这些死 Promise 上空等满预算。
+                     *
+                     * 2026-12-21 实锤：后台星海每一首都是「音质 128k: 取链超时」，
+                     * 12 秒里一条 HTTP 日志都没有；同一时刻回前台同一首 1 秒出链。
+                     * 根因就是 `__lx_start` 清掉 waiters，把脚本加载时已经发出的
+                     * 令牌请求回调抹了，`tokenPromise` 永不落定。
+                     */
+                    loaded = None;
+                    owner = OWNER_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if idx + 1 < levels && remain >= 600 {
+                        log(&format!(
+                            "[srchost] {label} 音质档超时 -> 重建脚本运行时，换下一档再试（剩 {remain}ms）"
+                        ));
+                        skip_quality = idx + 1;
+                        left_budget = remain;
+                        continue;
+                    }
+                    break Err(f.msg);
+                }
+                Err(f) => break Err(f.msg),
+            }
+        };
         let ms = t0.elapsed().as_millis();
         /*
          * **慢的 / 失败的一律留痕**（2026-12-04）。
@@ -856,6 +899,19 @@ fn load_script(
     })
 }
 
+/// 调脚本请求处理器时的失败：区分「超时被强行打断」和普通报错。
+#[derive(Debug)]
+struct HandlerFail {
+    msg: String,
+    timed_out: bool,
+}
+
+/// 一条脚本取链失败的汇总（带上超时发生在哪一档，便于重载后跳过它）。
+struct ScriptFail {
+    msg: String,
+    timeout_at: Option<usize>,
+}
+
 /// 在一个脚本上下文里按音质阶梯调 `musicUrl`。
 fn resolve_in(
     ctx: &Ctx<'_>,
@@ -864,7 +920,8 @@ fn resolve_in(
     quality: &str,
     raw: &serde_json::Value,
     budget_ms: u64,
-) -> Result<String, String> {
+    skip_quality: usize,
+) -> Result<String, ScriptFail> {
     /*
      * 脚本显式声明了「支持哪些平台」时，没声明的一律不调——和前端
      * `SourceManager.chainFor(platform)` 的过滤一致。只声明了 tx 的脚本
@@ -875,18 +932,28 @@ fn resolve_in(
     let declared = inited.get("sources").and_then(|s| s.as_object());
     if let Some(map) = declared {
         if !map.is_empty() && !map.contains_key(platform) {
-            return Err(format!("音源未声明支持 {platform}"));
+            return Err(ScriptFail {
+                msg: format!("音源未声明支持 {platform}"),
+                timeout_at: None,
+            });
         }
     }
     let ladder = quality_ladder(inited, platform, quality);
+    let start = skip_quality.min(ladder.len());
+    if start >= ladder.len() {
+        return Err(ScriptFail { msg: "取链失败".into(), timeout_at: None });
+    }
     /* 墙钟（见 `wall_ms` 的注释：Instant 在 iOS 进程挂起期间不走） */
     let deadline = wall_ms() + budget_ms;
     let mut last = String::from("取链失败");
-    let slots = ladder.len().max(1);
-    for (i, q) in ladder.iter().enumerate() {
+    let slots = ladder.len();
+    for (i, q) in ladder.iter().enumerate().skip(start) {
         let left = deadline.saturating_sub(wall_ms());
         if left == 0 {
-            return Err(format!("{last}（已超时）"));
+            return Err(ScriptFail {
+                msg: format!("{last}（已超时）"),
+                timeout_at: None,
+            });
         }
         /*
          * **每一档均分剩余预算，别让第一档吃光全部。**
@@ -904,7 +971,7 @@ fn resolve_in(
          * 也一定轮得到。下限 2.5 秒（够一次完整 musicUrl），上限 6 秒
          * （只有一档时别把整轮预算都押上去傻等）。
          */
-        let slice = (left / (slots - i) as u64).clamp(2_500, 6_000).min(left);
+        let slice = (left / (slots - i).max(1) as u64).clamp(2_500, 6_000).min(left);
         let sub_deadline = wall_ms() + slice;
         let payload = serde_json::json!({
             "source": platform,
@@ -914,10 +981,16 @@ fn resolve_in(
         match call_handler(ctx, &payload, sub_deadline) {
             Ok(url) if !url.is_empty() => return Ok(url),
             Ok(_) => last = format!("音质 {q} 返回了空地址"),
-            Err(e) => last = format!("音质 {q}: {e}"),
+            Err(e) if e.timed_out => {
+                return Err(ScriptFail {
+                    msg: format!("音质 {q}: {}", e.msg),
+                    timeout_at: Some(i),
+                });
+            }
+            Err(e) => last = format!("音质 {q}: {}", e.msg),
         }
     }
-    Err(last)
+    Err(ScriptFail { msg: last, timeout_at: None })
 }
 
 /// 把请求音质压到 `cap` 这一档（比它高的都换成它）。
@@ -985,14 +1058,17 @@ fn call_handler(
     ctx: &Ctx<'_>,
     payload: &serde_json::Value,
     deadline_at: u64,
-) -> Result<String, String> {
+) -> Result<String, HandlerFail> {
     let lit = json_literal(payload);
     ctx.eval::<(), _>(format!("globalThis.__lx_start({lit})").as_bytes())
-        .map_err(|e| format!("调用处理器失败: {}", js_err(ctx, e)))?;
+        .map_err(|e| HandlerFail {
+            msg: format!("调用处理器失败: {}", js_err(ctx, e)),
+            timed_out: false,
+        })?;
     pump(ctx, deadline_at);
     let done: bool = ctx.eval("globalThis.__lx_state.done").unwrap_or(false);
     if !done {
-        return Err("取链超时".into());
+        return Err(HandlerFail { msg: "取链超时".into(), timed_out: true });
     }
     /*
      * 预算到点是被 `pump` **强制**置 `done = true` 的：这时 `value` 还是空的，
@@ -1009,11 +1085,11 @@ fn call_handler(
      */
     let timed_out: bool = ctx.eval("!!globalThis.__lx_state.timedout").unwrap_or(false);
     if timed_out {
-        return Err("取链超时".into());
+        return Err(HandlerFail { msg: "取链超时".into(), timed_out: true });
     }
     let err: String = ctx.eval("globalThis.__lx_state.error").unwrap_or_default();
     if !err.is_empty() {
-        return Err(err.trim().to_string());
+        return Err(HandlerFail { msg: err.trim().to_string(), timed_out: false });
     }
     let v: String = ctx.eval("globalThis.__lx_state.value").unwrap_or_default();
     Ok(v)
@@ -2004,8 +2080,20 @@ const HOST_SHIM: &str = r#"
 
   /* 宿主调用入口：跑处理器，结果写回 __lx_state */
   globalThis.__lx_start = function (payload) {
-    /* 上一轮的等待者一律作废：留着只会被这一轮的结果错配掉 */
-    waiters = {};
+    /*
+     * **不要清 `waiters`**（2026-12-21 实锤）。
+     *
+     * 以前这里写的是 `waiters = {}; // 上一轮的等待者一律作废`。
+     * 可脚本顶层启动代码会在加载时先发令牌请求（星海：
+     * `(async () => { ... ensureTokenFresh(); ... })()`），它的回调就挂在
+     * `waiters` 里；第一条取链任务紧接着 `__lx_start`，一下把令牌请求的
+     * 等待者抹掉，`tokenPromise` 永不落定。之后每首歌、每一档音质都卡在
+     * `await tokenPromise` 上，直到 pump 把 12 秒预算耗光——日志里星海
+     * 清一色「音质 128k: 取链超时」，却一条 HTTP 失败日志都没有。
+     *
+     * 请求 id 是进程内全局自增的，每个等待者只认自己的 id；超时的旧
+     * Runtime 会整体重建（见 `slot_main`），不会再和新任务混在一起。
+     */
     globalThis.__lx_state = { done: false, value: '', error: '', timedout: false, waiters: waiters };
     var st = globalThis.__lx_state;
     try {
@@ -2393,6 +2481,89 @@ mod tests {
         );
     }
 
+    /// 脚本加载时发出的请求（星海顶层令牌请求）不能被第一条取链任务清掉等待者。
+    ///
+    /// 2026-12-21 实锤：`__lx_start` 以前会 `waiters = {}`，把脚本启动时已经
+    /// 发出的 `token.php` 回调抹掉，`tokenPromise` 永不落定；后台星海每一首
+    /// 都卡满 12 秒报「取链超时」，日志里却一条 HTTP 失败都没有。
+    #[test]
+    fn pending_init_request_survives_first_call() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let mut s = match s {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                /* 故意慢一点：让令牌回调落在第一条任务开始之后 */
+                std::thread::sleep(Duration::from_millis(150));
+                let body = "tk123";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        let code = format!(
+            r#"
+              let tokenPromise = new Promise(function (resolve) {{
+                lx.request('http://127.0.0.1:{port}/token', {{}}, function (e, r) {{
+                  resolve(r ? r.body : 'ERR')
+                }})
+              }})
+              lx.on('request', async function () {{
+                const tk = await tokenPromise
+                return 'https://example.com/' + tk
+              }})
+              lx.send('inited', {{ sources: {{ tx: {{ qualitys: ['128k'] }} }} }})
+            "#
+        );
+        let src = ChainSource { name: "慢令牌源".into(), code };
+        let host = ScriptHost::new();
+        let url = host
+            .resolve(&[src], "tx", "128k", &serde_json::json!({}), &HashMap::new(), 2_500)
+            .expect("顶层令牌请求的回调必须能落定");
+        assert_eq!(url, "https://example.com/tk123");
+    }
+
+    /// 一档超时后重建 Runtime：下一首必须从干净状态开始，不能被上一首的
+    /// 半截 Promise / 缓存状态继续连坐。
+    #[test]
+    fn timeout_rebuilds_runtime_for_next_call() {
+        let code = r#"
+          let poisoned = false;
+          lx.on('request', async function (payload) {
+            if (payload.info && payload.info.musicInfo && payload.info.musicInfo.hang) poisoned = true;
+            if (poisoned) await new Promise(function () {});
+            return 'https://example.com/ok';
+          });
+          lx.send('inited', { sources: { tx: { qualitys: ['128k'] } } });
+        "#;
+        let src = ChainSource { name: "超时源".into(), code: code.into() };
+        let host = ScriptHost::new();
+        let err = host
+            .resolve(
+                std::slice::from_ref(&src),
+                "tx",
+                "128k",
+                &serde_json::json!({ "hang": true }),
+                &HashMap::new(),
+                1_500,
+            )
+            .unwrap_err();
+        assert!(err.contains("取链超时"), "第一次该报超时：{err}");
+        let url = host
+            .resolve(&[src], "tx", "128k", &serde_json::json!({}), &HashMap::new(), 1_500)
+            .expect("超时后下一轮要重建 Runtime 并成功");
+        assert_eq!(url, "https://example.com/ok");
+    }
+
     /// 空正文的音源不许静默跳过：必须报出「是哪个音源、空在哪」。
     ///
     /// 2026-11-24 那次事故里，前端把 `sources.json#名字` 当文件路径递过来，
@@ -2577,7 +2748,9 @@ mod tests {
             )
             .unwrap();
             let r = call_handler(&ctx, &serde_json::json!({}), wall_ms() + 120);
-            assert_eq!(r.unwrap_err(), "取链超时");
+            let e = r.unwrap_err();
+            assert_eq!(e.msg, "取链超时");
+            assert!(e.timed_out, "超时要标出来，好让宿主重建 Runtime");
             ctx.eval::<(), _>(
                 "globalThis.__lx_handlers[0] = function(){ return Promise.resolve(''); }",
             )
