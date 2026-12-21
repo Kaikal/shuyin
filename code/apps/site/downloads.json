@@ -7,7 +7,7 @@
       "version": "1.0.7",
       "tag": "v1.0.7",
       "file": "shuyin-android-1.0.7.apk",
-      "size": 4238207,
+      "size": 4238343,
       "mirror": ""
     },
     {
@@ -15,7 +15,7 @@
       "version": "1.0.7",
       "tag": "v1.0.7",
       "file": "shuyin-car-1.0.7.apk",
-      "size": 4238231,
+      "size": 4238367,
       "mirror": ""
     },
     {
@@ -23,7 +23,7 @@
       "version": "1.0.7",
       "tag": "v1.0.7",
       "file": "shuyin-windows-1.0.7.exe",
-      "size": 6608841,
+      "size": 6615100,
       "mirror": ""
     },
     {
@@ -31,7 +31,7 @@
       "version": "1.0.7",
       "tag": "v1.0.7",
       "file": "shuyin-ios-1.0.7.ipa",
-      "size": 13046636,
+      "size": 13047291,
       "mirror": ""
     },
     {
@@ -39,7 +39,7 @@
       "version": "1.0.7",
       "tag": "v1.0.7",
       "file": "shuyin-macos-1.0.7.dmg",
-      "size": 12055699,
+      "size": 12056378,
       "mirror": ""
     }
   ]
