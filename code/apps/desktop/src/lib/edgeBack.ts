@@ -220,13 +220,18 @@ export function useEdgeBack(opts: {
           return
         }
         /*
-         * 换页成功：**不要碰 transform**。
-         * `.page-track` 的新位移是 React 在 onBack 里刚写进去的，这里再还回
-         * 旧值（origTransform = -100% 之类）会当场跳回上一页。
+         * 换页成功。
+         *
+         * `.page-track` 的位置是 React 通过 marginLeft 写的（不是 transform），
+         * 必须把拖动时写上的 translate3d 清掉：否则 onBack 把 marginLeft 改回 0
+         * 之后，残留的 translate3d(innerWidth) 会把整条轨道顶出屏幕，返回首页变空白。
+         * 拖到一半又没退回时走的是 `settle(n, baseX)`，会还原 origTransform，不受影响。
          */
         n.style.transition = ''
-        /* 兜底：如果 onBack 并没有把这一层收掉（仍可见），归位，别让它留在屏外 */
-        if (n.isConnected && n.offsetParent !== null && n.classList.contains('page-keep')) {
+        if (n.classList.contains('page-track')) {
+          n.style.transform = ''
+        } else if (n.isConnected && n.offsetParent !== null && n.classList.contains('page-keep')) {
+          /* 兜底：如果 onBack 并没有把这一层收掉（仍可见），归位，别让它留在屏外 */
           n.style.transform = origTransform
         }
       }, BACK_MS)
