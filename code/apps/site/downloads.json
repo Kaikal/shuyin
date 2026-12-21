@@ -23,7 +23,7 @@
       "version": "1.0.7",
       "tag": "v1.0.7",
       "file": "shuyin-windows-1.0.7.exe",
-      "size": 6601033,
+      "size": 6608228,
       "mirror": ""
     },
     {
@@ -31,7 +31,7 @@
       "version": "1.0.7",
       "tag": "v1.0.7",
       "file": "shuyin-ios-1.0.7.ipa",
-      "size": 13034458,
+      "size": 13036278,
       "mirror": ""
     },
     {
@@ -39,7 +39,7 @@
       "version": "1.0.7",
       "tag": "v1.0.7",
       "file": "shuyin-macos-1.0.7.dmg",
-      "size": 12038643,
+      "size": 12040287,
       "mirror": ""
     }
   ]
