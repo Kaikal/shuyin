@@ -313,12 +313,14 @@ pub(crate) static NET_STORM_AT: std::sync::atomic::AtomicU64 =
 /// 只收 DNS / TCP 连接层；读超时（`timed out reading response`）不收——
 /// 那是服务器活着但很慢，单凭它判断网会误伤慢源。
 fn device_net_dead(e: &str) -> bool {
-    const NEEDLES: [&str; 5] = [
+    const NEEDLES: [&str; 7] = [
         "Dns Failed",
         "failed to lookup address",
         "Connect error",
         "Connection Failed",
         "network unreachable",
+        "Network is unreachable",
+        "native_tls handshake timed out",
     ];
     NEEDLES.iter().any(|n| e.contains(n))
 }
@@ -332,6 +334,31 @@ fn device_net_dead(e: &str) -> bool {
 /// 通着，relay 却把「歌没有」判成断网，同一首死歌原地重试 24 分钟不放歌）。
 pub(crate) static HTTP_OK_AT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+/// 最近一次「播放/拉流阶段」因网络错误失败的时刻（墙钟毫秒，0 = 没有）。
+///
+/// 为什么单独记：取链接口偶尔能收到一个 4xx/200（更新 HTTP_OK_AT），但真正
+/// 拉流/缓冲已经连续断了。2026-12-21 17:43 实锤：歌曲预取欠载 12 秒判流断后，
+/// 同一首重开和下一首预取直链都 `Connect error: connection timed out`，而某个
+/// 轻量接口回了个 HTTP 403，把 `net_alive_recent` 顶成 true——`judge_net_storm`
+/// 因此不认断网，后台一口气跳过 97/98/99 三首。播放流本身失败是比接口应答更硬
+/// 的网络证据，保留 90 秒，成功起播即清。
+pub(crate) static STREAM_NET_FAIL_AT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn mark_stream_net_fail() {
+    STREAM_NET_FAIL_AT.store(wall_ms(), std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn clear_stream_net_fail() {
+    STREAM_NET_FAIL_AT.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// 最近 `window_ms` 毫秒内有没有发生过播放/拉流阶段的网络失败。
+pub(crate) fn stream_net_fail_recent(window_ms: u64) -> bool {
+    let at = STREAM_NET_FAIL_AT.load(std::sync::atomic::Ordering::SeqCst);
+    at > 0 && wall_ms().saturating_sub(at) < window_ms
+}
 
 /// 最近 `window_ms` 毫秒内有任意 HTTP 请求拿到过完整应答？
 ///
@@ -2771,6 +2798,12 @@ mod tests {
             "https://api.xinghai.com/lx/api/?source=kg: Connection Failed: Connect error: connection timed out"
         ));
         assert!(device_net_dead("Network Error: network unreachable"));
+        assert!(device_net_dead(
+            "https://songsearch.kugou.com/song_search_v2: Connection Failed: Connect error: Network is unreachable (os error 51)"
+        ));
+        assert!(device_net_dead(
+            "https://m.kugou.com/app/i/getSongInfo.php: Network Error: native_tls handshake timed out: native_tls handshake timed out"
+        ));
         /* 服务器活着但读响应慢：不算设备级故障 */
         assert!(!device_net_dead(
             "Network Error: Error encountered in the status line: timed out reading response"

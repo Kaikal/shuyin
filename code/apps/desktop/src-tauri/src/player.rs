@@ -1886,6 +1886,8 @@ impl Player {
                                 sh.relay_target.store(usize::MAX, Ordering::SeqCst);
                                 sh.relay_cursor.store(usize::MAX, Ordering::SeqCst);
                                 sh.relay_rounds.store(0, Ordering::SeqCst);
+                                /* 新流能打开：上一轮的网络失败证据作废 */
+                                crate::srchost::clear_stream_net_fail();
                                 sh.remote.store(remote, Ordering::SeqCst);
                                 *sh.track.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
 
@@ -2063,10 +2065,27 @@ impl Player {
                              * 慢）会把整条队列钉在原地等「网」，其实换一首/换源
                              * 就能放。
                              */
-                            let net_storm = auto_chain
-                                && streak >= NET_STREAK_MAX
-                                && crate::srchost::net_like(&msg)
-                                && !crate::srchost::net_alive_recent(30_000);
+                            let network_msg = crate::srchost::net_like(&msg);
+                            let stream_bad = crate::srchost::stream_net_fail_recent(90_000);
+                            if auto_chain && remote && network_msg {
+                                crate::srchost::mark_stream_net_fail();
+                            }
+                            /*
+                             * 除了原来的「连 3 首 + 网断」判据，再加一条**播放流自身的
+                             * 网络失败证据**：刚断流/重开同一首时连接超时，说明不是
+                             * 一首歌的 CDN 慢而是网络正在掉——哪怕某个接口刚回过 4xx
+                             * 让 `net_alive_recent` 为真，也不能继续跳歌（2026-12-21
+                             * 17:43 后台一口气跳过 97/98/99 三首就是这么发生的）。
+                             */
+                            let net_storm = auto_chain && (
+                                (streak >= NET_STREAK_MAX
+                                    && network_msg
+                                    && !crate::srchost::net_alive_recent(30_000))
+                                || (streak >= 1
+                                    && remote
+                                    && network_msg
+                                    && stream_bad)
+                            );
                             if net_storm {
                                 log_line(&format!(
                                     "play 失败 idx={index} 连续 {streak} 首没出声：停在原地等网"
@@ -3079,6 +3098,8 @@ impl Player {
                          */
                         {
                             if short {
+                                /* 流被系统/网络提前掐断：给后面的 relay_fail 留网络证据 */
+                                crate::srchost::mark_stream_net_fail();
                                 let n = {
                                     let mut g = sh.short_end.lock().unwrap_or_else(|e| e.into_inner());
                                     if g.0 != idx0 {
@@ -5442,12 +5463,13 @@ fn relay_fail(
      * 照旧往后跳，用户锁屏拖进度条亲眼看着歌被跳掉。DNS 都解析不了的时刻，
      * 「歌没有」的判定不能当数。
      */
+    let stream_bad = crate::srchost::stream_net_fail_recent(90_000);
     let net_storm = judge_net_storm(
         streak,
         err,
         crate::srchost::net_storm_recent(90_000),
         crate::srchost::net_alive_recent(30_000),
-    );
+    ) || (streak >= 2 && stream_bad && relay_net_fail(err));
     /*
      * 源失效（轻量源硬结论 + 聚合源超时/断网/冷却）时的取舍（2026-12-21 二次定案）：
      *

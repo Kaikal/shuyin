@@ -1603,7 +1603,37 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             void settings.set(KEYS.queueTracks, tracks)
           }
           const lastId = await settings.get<string>(KEYS.lastTrackId)
-          const idx = lastId ? tracks.findIndex(t => t.id === lastId) : -1
+          let idx = lastId ? tracks.findIndex(t => t.id === lastId) : -1
+          /*
+           * 上一次应用在前台写的 `lastTrackId` 可能落后于后台原生播放进度：
+           * iOS 锁屏/后台自动切歌后 JS 冻住，队列下标还停在“没那么简单”，
+           * 而原生音频线程已经把 `resume.json` 更新到后面真正在唱的那首。
+           * 所以恢复下标不能只看 `lastTrackId`：先用原生活跃状态，其次用
+           * 断点快照里的 index（校验同一队列里的时长），最后才回退旧存档。
+           */
+          const live = await bridge.playerState().catch(() => null)
+          const liveReady = bridge.isNative && !!live && live.index >= 0
+            && (live.duration > 0 || !!live.trackPath)
+          const liveIdx = live && live.index >= 0 && live.index < tracks.length ? live.index : idx
+          const snap = liveReady ? null : await bridge.resumeState().catch(() => null)
+          const snapFresh = !!snap && Number.isFinite(snap.at) && Date.now() - snap.at < 30 * 60_000
+          const snapIdx = snap && typeof snap.index === 'number' && Number.isInteger(snap.index)
+            ? snap.index
+            : -1
+          const snapTrack = snapFresh && snapIdx >= 0 && snapIdx < tracks.length ? tracks[snapIdx] : null
+          const snapDur = snap && typeof snap.dur === 'number' ? snap.dur : 0
+          const snapIndexOk = !!snapTrack && (
+            snapDur <= 0
+            || !(snapTrack.duration && snapTrack.duration > 0)
+            || Math.abs((snapTrack.duration || 0) - snapDur) <= 3
+          )
+          let snapAdopted = false
+          if (liveReady) {
+            if (liveIdx >= 0) idx = liveIdx
+          } else if (snapFresh && snapIndexOk && snapIdx >= 0) {
+            if (snapIdx !== idx) snapAdopted = true
+            idx = snapIdx
+          }
           if (idx >= 0) lastPlayedIndex.current = idx // 阻止 effect 自动开播
           const repeat: RepeatMode = savedRepeat === 'one' || savedRepeat === 'shuffle' ? savedRepeat : 'sequence'
           setQueueState(q => ({
@@ -1617,6 +1647,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           if (idx >= 0) {
             const t = tracks[idx]
             const dur = t.duration || 0
+            /* 恢复下标可能比前端旧存档更靠后（后台原生切歌），回写一份免得下次又落后 */
+            void settings.set(KEYS.lastTrackId, t.id)
+            void settings.set(KEYS.lastTrackLabel, `${t.title} · ${t.artist}`)
             /*
              * 先问原生：那边是不是还挂着一个活的音源？
              *
@@ -1635,15 +1668,6 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
              * 时是什么样，回来就该是什么样。冷启动时 `player_state` 回的是
              * 空快照（0 / null / -1），这里自然落到下面的正常恢复。
              */
-            const live = await bridge.playerState().catch(() => null)
-            /*
-             * 三条一起判：真原生宿主（浏览器预览的 mock 恒定报 246 秒，
-             * 会把预览页判成「原生正在播」而什么都不加载）、原生手里有下标
-             * （说明前端至少 load 过一次）、以及读到了时长或源。
-             */
-            const liveReady = bridge.isNative && !!live && live.index >= 0
-              && (live.duration > 0 || !!live.trackPath)
-            const liveIdx = live && live.index >= 0 && live.index < tracks.length ? live.index : idx
             if (liveReady) {
               /*
                * 留一行痕迹：安卓上没有它，「页面被系统回收后重挂」和「正常冷启动」
@@ -1681,10 +1705,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                * （用户报的「又重新加载这首歌，从头开始播放」）。原生音频线程每 3 秒
                * 落一份快照（Rust `resume.rs`），正好是「被杀的最后一刻」。
                *
-               * 只在三条都成立时采用：快照不旧（30 分钟内）、时长对得上同一首
-               * （±3 秒）、位置在这个曲目范围内。
+               * 下标已经按上面的规则对齐过：队列里同一位置 + 时长 ±3 秒成立才用
+               * 它的位置/播放态；下标对不上就只留等网/自愈标，不拿错歌的位置。
                */
-              const snap = await bridge.resumeState()
               let snapPlaying = false
               /*
                * 断网等待 / 整轮全废标：
@@ -1705,14 +1728,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                */
               let snapNetWait = false
               let snapSame = false
-              if (snap && Number.isFinite(snap.at) && Date.now() - snap.at < 30 * 60_000) {
-                const snapIdx = typeof snap.index === 'number' ? snap.index : -1
+              if (snapFresh) {
                 const sameSong = snapIdx >= 0
                   ? snapIdx === idx
                   : Math.abs((snap.dur || 0) - dur) <= 3
                 const sane = snap.pos > 1 && (dur <= 0 || snap.pos < dur - 1)
                 snapSame = sameSong
                 if (sameSong && sane) pos = snap.pos
+                else if (snapAdopted) pos = 0
                 snapPlaying = sameSong && !!snap.playing
                 snapNetWait = !!snap.netWait || !!snap.stalled
               }
@@ -1720,7 +1743,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                 index: idx, dur, hadNative: !!live && live.index >= 0,
                 nativeDur: live?.duration ?? 0, nativePlaying: !!live?.playing,
                 snapPos: snap?.pos ?? -1, snapAt: snap?.at ?? 0, snapIdx: snap?.index ?? -1,
-                snapSame, snapPlaying, snapNetWait,
+                snapDur, snapSame, snapPlaying, snapNetWait, snapAdopted,
               })
               const wasPlaying = snapPlaying || snapNetWait || !!(await settings.get<boolean>(KEYS.wasPlaying))
               const autoResume = !!(await settings.get<boolean>(KEYS.autoResume))
