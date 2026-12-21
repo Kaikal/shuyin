@@ -1,19 +1,18 @@
 {
-  "version": "1.0.5",
-  "android": "1.0.5",
-  "car": "1.0.5",
-  "date": "2026-12-19",
+  "version": "1.0.6",
+  "android": "1.0.6",
+  "car": "1.0.6",
+  "date": "2026-12-20",
   "notes": [
-    "修复 iOS 后台/锁屏播放一会儿就停、自动接下一首失败：后台接歌不再原地重复同一批歌，取链超时不再被误判成断网，进程被系统回收后重开自动续播",
-    "后台断网或弱网恢复后自动续播同一首；等待重试期间回到前台按播放会立即重试当前曲，不再被吞掉",
-    "新增歌曲分享卡片与原平台链接、iOS 系统分享面板；歌单广场、评论与锁屏歌词同步改进",
-    "修复 QQ 音乐搜索请求失败 500；修复洛雪歌单里酷狗歌曲取不到评论与歌词",
-    "版本号统一为 1.0.5，应用内更新保持强制更新"
+    "修复歌曲播放结束后自动接下一首却被旧加载定时器误按暂停、之后无法续播的问题（iOS 播放完《主角》停在暂停态）",
+    "修复部分歌曲取不到评论：QQ 音乐洛雪歌单按真实数字 songid 取评论，跨平台兜底与搜索异常不再卡在读取中，网易云 / 酷我错误响应明确提示",
+    "安卓：打开相机拍照不再打断音乐；暂停 / 结束 / 失败 / 定时关闭立即释放音频焦点，自动续播不抢占其他音频 App；迟到加载 / 暂停 / 恢复按代号作废，暂停状态不再打断抖音",
+    "版本号统一为 1.0.6，应用内更新保持强制更新"
   ],
   "url": "https://shuyin.pages.dev/#download",
-  "android_url": "https://gitee.com/ghpgitee/shuyin-update/releases/download/v1.0.5/shuyin-android-1.0.5.apk",
-  "android_url_alt": "https://github.com/Kaikal/shuyin/releases/download/v1.0.5/shuyin-android-1.0.5.apk",
-  "car_url": "https://gitee.com/ghpgitee/shuyin-update/releases/download/v1.0.5/shuyin-car-1.0.5.apk",
-  "car_url_alt": "https://github.com/Kaikal/shuyin/releases/download/v1.0.5/shuyin-car-1.0.5.apk",
+  "android_url": "https://gitee.com/ghpgitee/shuyin-update/releases/download/v1.0.6/shuyin-android-1.0.6.apk",
+  "android_url_alt": "https://github.com/Kaikal/shuyin/releases/download/v1.0.6/shuyin-android-1.0.6.apk",
+  "car_url": "https://gitee.com/ghpgitee/shuyin-update/releases/download/v1.0.6/shuyin-car-1.0.6.apk",
+  "car_url_alt": "https://github.com/Kaikal/shuyin/releases/download/v1.0.6/shuyin-car-1.0.6.apk",
   "force": true
 }

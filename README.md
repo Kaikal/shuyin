@@ -9,7 +9,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/version-1.0.5-blue.svg)](https://shuyin.pages.dev/#download)
+[![Version](https://img.shields.io/badge/version-1.0.6-blue.svg)](https://shuyin.pages.dev/#download)
 [![License](https://img.shields.io/github/license/Kaikal/shuyin)](https://github.com/Kaikal/shuyin/blob/main/LICENSE)
 [![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB.svg)](https://tauri.app/)
 [![React](https://img.shields.io/badge/React-19-61DAFB.svg)](https://react.dev/)
@@ -431,6 +431,15 @@ python code/apps/site/tools/publish-gitee.py   # 上传安装包至 Gitee Releas
 界面「关于」中显示的是原生 `app_version`，无需手动填写。发布后需同步 `code/apps/site/downloads.json` 与更新清单 `version.json`（tag 格式为 `v<版本>`）。
 
 ## 更新日志
+
+**1.0.6**（2026-12-20）
+
+- 修复歌曲播放结束后自动接下一首却被 900ms「按住上一首」定时器误按暂停、之后无法续播的问题（iOS 播放完《主角》后停在暂停态）
+- 修复部分歌曲取不到评论：QQ 音乐洛雪歌单按真实数字 songid 取评论；跨平台兜底曲目、搜索异常不再卡在「正在读取评论…」；网易云 / 酷我错误响应改为明确提示
+- 修复顺序播放时洛雪歌单里酷狗歌曲取链失败被连续跳过（离人殇直接跳到青玉恋）：音源原料补齐 `_types` 各档位 hash，不再拿 128k hash 去要无损
+- QQ 音乐搜索改用 musicu GET 主接口 + smartbox 联想兜底，不再频繁 500；搜索联想与搜索结果改成谁先回来先显示，单平台超时不再拖住整页
+- 安卓：打开相机拍照不再打断音乐；暂停 / 结束 / 失败 / 定时关闭时立即释放音频焦点，自动续播先确认不抢占其他音频 App；迟到加载 / 暂停 / 恢复按代号作废，避免暂停状态打断抖音
+- 版本号统一为 1.0.6，应用内更新保持强制更新
 
 **1.0.5**（2026-12-19）
 
