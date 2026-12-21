@@ -264,6 +264,8 @@ export const KEYS = {
   sourcesDir: 'sources.dir',
   /** 被禁用的音源 id 列表 */
   sourcesOff: 'sources.disabled',
+  /** 隐藏兜底通道最近一次远程拉取并缓存的脚本正文（无感远程更新用） */
+  builtinFallback: 'sources.builtinFallback',
   /**
    * 音源体检结论（`Record<音源 id, HealthRecord>`，见 lib/sourceHealth.ts）。
    *

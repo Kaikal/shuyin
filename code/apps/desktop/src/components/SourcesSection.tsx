@@ -423,7 +423,6 @@ export function SourcesSection() {
           const hv = sourceHealth.verdictOf(rec)
           const hvLabel = hv === 'ok' ? '正常' : hv === 'weak' ? '可疑' : hv === 'down' ? '失效' : ''
           const busyCheck = sourceHealth.isChecking(s.id)
-          const builtin = s.filePath.startsWith('builtin://')
           return (
             <div
               key={s.id}
@@ -434,7 +433,6 @@ export function SourcesSection() {
                 <div className="src-name">
                   {s.name}
                   {s.version && <span className="src-ver">v{s.version}</span>}
-                  {builtin && <span className="src-ver" title="随应用发布的兜底取链，不依赖导入的第三方音源">内置</span>}
                   <span className={'src-state ' + s.status}>
                     {s.status === 'ready' ? '可用' : s.status === 'loading' ? '加载中' : '故障'}
                   </span>
@@ -474,12 +472,10 @@ export function SourcesSection() {
                 <button className="ghost-btn" onClick={() => toggle(s.id)}>
                   {off ? '启用' : '停用'}
                 </button>
-                {!builtin && (
-                  <button className="icon-btn src-del" aria-label={`删除 ${s.name}`} title="删除这个音源"
-                    onClick={() => void remove(s)}>
-                    <IconTrash width={13} height={13} />
-                  </button>
-                )}
+                <button className="icon-btn src-del" aria-label={`删除 ${s.name}`} title="删除这个音源"
+                  onClick={() => void remove(s)}>
+                  <IconTrash width={13} height={13} />
+                </button>
               </div>
             </div>
           )

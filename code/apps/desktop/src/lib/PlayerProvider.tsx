@@ -20,7 +20,7 @@ import { NoPlayableSourceError, type PlatformSource } from '@shuyin/lx-provider'
 import { favRecOf, useFavs } from './favTracks'
 import { mergeNativePending, recordHistory } from './history'
 import {
-  coverForTrack, effectiveSong, ensureRegistry, forgetSubstitute, getPreferredQuality, isCacheCopyTrack, isOnlineTrack, nativeChainItem,
+  builtinSource, coverForTrack, effectiveSong, ensureRegistry, forgetSubstitute, getPreferredQuality, isCacheCopyTrack, isOnlineTrack, nativeChainItem,
   nativeCookies, nativeScripts, NoSourceError, noteQualityWorks, onlineLyric, pinSongs,
   qualityDropMatters, resolvePlayUrl, songOf, sourceManager, trackOfId,
   usableQualities,
@@ -3176,6 +3176,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    */
   const pushChainNow = useCallback(async () => {
       try {
+        await builtinSource.ready()
         const quality = onlineQuality ?? (await getPreferredQuality())
         const q = queueRef.current
         /*
@@ -3272,6 +3273,34 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    */
   const pushChainRef = useRef(pushChainNow)
   pushChainRef.current = pushChainNow
+
+  /*
+   * 音源清单变化（导入 / 删除 / 启停 / 加载状态变化）时重推一次原生链表：
+   *  · 用户删光或停用所有音源后，原生手里不能还留着上一轮的隐藏兜底脚本；
+   *  · 新导入的脚本 / 远端更新后的内置兜底也要尽快生效。
+   * 体检排序变化（health）不改 sources/status/enabled，指纹相同不会触发。
+   */
+  useEffect(() => {
+    if (!isIOS || typeof window === 'undefined') return
+    let timer: number | undefined
+    let lastFp = ''
+    const fpOf = () => {
+      const states = sourceManager.list().map(s => `${s.id}:${s.status}`).join(',')
+      return `${states}|${sourceManager.enabledIds().join(',')}`
+    }
+    const unsub = sourceManager.subscribe(state => {
+      if (state.loading) return
+      const fp = fpOf()
+      if (fp === lastFp) return
+      lastFp = fp
+      window.clearTimeout(timer)
+      timer = window.setTimeout(() => { void pushChainRef.current() }, 400)
+    })
+    return () => {
+      unsub()
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
+  }, [isIOS])
 
   useEffect(() => {
     /*

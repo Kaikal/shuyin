@@ -26,7 +26,7 @@ import { bootPlatformAccounts, cookieOf, setProfileLoader, accountOf } from './p
 import { bareTitle, titleMismatch, versionMismatch } from './titleMatch'
 import { normalizeCoverUrl } from './coverHost'
 import * as sourceHealth from './sourceHealth'
-import builtinFallbackSource from '../../../../packages/lx-provider/src/builtin-fallback.js?raw'
+import { createBuiltinSource } from './builtinSource'
 
 /* ------------------------------------------------------------------ */
 /* 单例                                                                */
@@ -34,6 +34,13 @@ import builtinFallbackSource from '../../../../packages/lx-provider/src/builtin-
 
 /** 原始客户端：音源脚本那条链用它（第三方脚本的出网行为保持原样，别塞账号 cookie） */
 export const onlineHttp = createTauriHttpClient()
+
+/**
+ * 隐藏兜底音源：后台/前台共用同一份脚本，启动后静默拉远端新版并缓存。
+ * 不进入 sourceManager 的列表与设置页；只有用户导入并启用了音源时才会在
+ * SourceManager 内部被挂到用户音源之后（见 fallbackCode 注释）。
+ */
+export const builtinSource = createBuiltinSource(onlineHttp)
 
 /**
  * 平台 API 用的客户端 = 原始客户端 + 账号 cookie。
@@ -136,27 +143,9 @@ const MIN_KBPS = 48
 const MAX_KBPS = 6500
 
 
-/**
- * 内置兜底音源的虚拟路径。
- *
- * 它随应用安装包一起发布、始终排在用户音源之后；用户导入的音源全挂时，
- * 前端取链和原生后台 relay 还能靠它直连官方接口 + 同曲跨平台搜索出链。
- * 不落盘、不占用户数据目录——`listScripts` 每次在清单末尾补一条虚拟项。
- */
-export const BUILTIN_SOURCE_PATH = 'builtin://内置兜底音源.js'
-
-const lxWorkerHost = createLxWorkerHost({ client: onlineHttp })
-const sourceHost = {
-  ...lxWorkerHost,
-  async listScripts(dir: string) {
-    const list = await lxWorkerHost.listScripts(dir)
-    if (list.some(s => s.path === BUILTIN_SOURCE_PATH)) return list
-    return [...list, { path: BUILTIN_SOURCE_PATH, name: '内置兜底音源.js', code: builtinFallbackSource }]
-  },
-}
-
 export const sourceManager = new SourceManager({
-  host: sourceHost,
+  host: createLxWorkerHost({ client: onlineHttp }),
+  fallbackCode: () => builtinSource.code(),
   /**
    * 出链后真拉一次（Range 2KB）：签名过期 / 要 Referer / 返回 HTML 错误页都在这步暴露，
    * 挡在播放器前面，用户就不会看到「搜得到、点一首坏一首」。
@@ -2307,12 +2296,22 @@ export interface NativeChainSource {
  * 日志里还会多一条噪音。
  */
 export function nativeScripts(): NativeChainSource[] {
+  const all = sourceManager.list()
   const enabled = new Set(sourceManager.enabledIds())
-  return sourceManager
-    .list()
+  const out = all
     .filter(s => enabled.has(s.id) && s.status !== 'error')
     .map(s => ({ name: s.name, code: sourceManager.codeOf(s.id) }))
     .filter(s => s.code.trim().length > 0)
+  /*
+   * 隐藏兜底只作为「用户已经导入并启用了音源」时的最后一条通道。
+   * 没导入任何音源、或全部被停用时绝不递过去——规矩是没音源就不能听歌。
+   * 名字沿用「内置兜底音源」，但原生不会把它写给前端列表（前端只认自己的清单）。
+   */
+  if (all.length > 0 && all.some(s => enabled.has(s.id))) {
+    const code = builtinSource.code()
+    if (code.trim()) out.push({ name: '内置兜底音源', code })
+  }
+  return out
 }
 
 /** 平台登录 cookie（原生按域名注入，与这边 COOKIE_HOSTS 同一张表） */

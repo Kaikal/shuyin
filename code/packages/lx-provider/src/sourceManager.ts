@@ -92,7 +92,20 @@ export interface SourceManagerOptions {
    * 共享变量会被别的平台覆盖，校验就会拿着错的时长去判。
    */
   verify?: (url: string, expect?: { duration?: number; title?: string }) => Promise<void>
+  /**
+   * 隐藏兜底音源的脚本文本（随应用发布，可按远程更新覆盖）。
+   *
+   * **不是普通音源**：不会出现在 `list()` / 设置页 / `getReadySourcesFor()`，
+   * 只在这个平台前面所有用户音源都失败时作为最后一条通道尝试；而且必须满足
+   * 「用户至少导入并启用了音源」才会启用——没导入音源的规矩是绝不能听歌，
+   * 不能因为内置兜底绕过 `NoSourceError`。
+   */
+  fallbackCode?: () => string | null
 }
+
+const HIDDEN_FALLBACK_PREFIX = '__builtin_fallback__'
+const HIDDEN_FALLBACK_PLATFORMS: PlatformSource[] = ['wy', 'tx', 'kw', 'kg', 'mg']
+const isHiddenFallbackId = (id: string): boolean => id.startsWith(HIDDEN_FALLBACK_PREFIX)
 
 /**
  * 一次取链的结局，喂给上层的「音源体检」记账。
@@ -181,6 +194,7 @@ export class SourceManager {
   /** 正在跑的这一轮装载（完成即 resolve，永不 reject）。取链前要等它 */
   private pendingLoad: Promise<void> | null = null
   private verify?: (url: string, expect?: { duration?: number; title?: string }) => Promise<void>
+  private fallbackCode?: () => string | null
   /**
    * 要扫描的音源目录。
    *
@@ -197,6 +211,7 @@ export class SourceManager {
     if (this.dir) this.dirs = [this.dir]
     this.timeoutMs = opts.timeoutMs ?? SOURCE_TIMEOUT_MS
     this.verify = opts.verify
+    this.fallbackCode = opts.fallbackCode
   }
 
   /* ---------------- 订阅 ---------------- */
@@ -473,6 +488,34 @@ export class SourceManager {
     })
   }
 
+  /**
+   * 隐藏兜底通道：不在音源列表里，只有用户导入并启用了音源时才允许挂上。
+   *
+   * 返回值永远不是 `this.sources` 的成员——设置页看不到、删不到、体检也不记账。
+   * `getMusicUrl` 把它排在用户音源之后；用户音源正常时根本不会轮到它。
+   */
+  private hiddenFallback(): LoadedSource | null {
+    const code = this.fallbackCode?.()?.trim() ?? ''
+    if (!code) return null
+    if (!this.sources.length) return null
+    if (!this.sources.some(s => this.isEnabled(s.id))) return null
+    /* id 带正文指纹：远端更新脚本后旧 Worker 实例不会被当成同一个音源复用 */
+    const id = `${HIDDEN_FALLBACK_PREFIX}:${hashId(code)}`
+    this.codes.set(id, code)
+    return {
+      id,
+      name: '备用通道',
+      filePath: 'builtin://fallback.js',
+      status: 'ready',
+      supports: HIDDEN_FALLBACK_PLATFORMS.map(source => ({
+        source,
+        qualitys: ['128k', '320k', 'flac'],
+        actions: ['musicUrl'],
+      })),
+      outbound: [],
+    }
+  }
+
   /* ---------------- 取播放链接 ---------------- */
 
   /**
@@ -533,6 +576,9 @@ export class SourceManager {
       await this.waitLoaded()
     }
     const chain = this.chainFor(platform).filter(s => !opts.exclude?.includes(s.id))
+    /* 隐藏兜底排在所有用户音源之后；没导入/全停用时 hiddenFallback() 返回 null */
+    const hidden = opts.sourceId ? null : this.hiddenFallback()
+    if (hidden) chain.push(hidden)
     const tries = opts.sourceId ? chain.filter(s => s.id === opts.sourceId) : chain
     if (!tries.length) throw new NoPlayableSourceError(platform, [])
 
@@ -608,9 +654,11 @@ export class SourceManager {
             if (done) return
             done = true
             if (timer) clearTimeout(timer)
-            // 记住「这个平台用哪个源成功过」，下次它排最前
-            this.lastGood.set(platform, hit.sourceId)
-            this.onResult?.({ sourceId: hit.sourceId, ok: true, songKey })
+            // 记住「这个平台用哪个源成功过」，下次它排最前；隐藏兜底不记名
+            if (!isHiddenFallbackId(hit.sourceId)) {
+              this.lastGood.set(platform, hit.sourceId)
+              this.onResult?.({ sourceId: hit.sourceId, ok: true, songKey })
+            }
             finish(() => resolve(hit))
           },
           (e: unknown) => {
@@ -624,7 +672,9 @@ export class SourceManager {
              * 只报「这一源这一档没成」，**不在这里判对错**。
              * 版权没拿到、音质档不支持，同样是失败——那是上游按错误文案分的活。
              */
-            this.onResult?.({ sourceId: src.id, ok: false, songKey, error: emsg })
+            if (!isHiddenFallbackId(src.id)) {
+              this.onResult?.({ sourceId: src.id, ok: false, songKey, error: emsg })
+            }
             if (e instanceof SoftVerifyError) {
               soft = { url: e.url, sourceId: src.id, sourceName: src.name, quality: e.quality }
             }
@@ -638,9 +688,11 @@ export class SourceManager {
                * 让用户听到声音，比让他看着「没有可用音源」去点换源要好。
                */
               if (opts.allowUnverified && soft) {
-                this.lastGood.set(platform, soft.sourceId)
-                /* 出得来链就算这个源活着：体检那边据此解除「失效」标记 */
-                this.onResult?.({ sourceId: soft.sourceId, ok: true, songKey })
+                if (!isHiddenFallbackId(soft.sourceId)) {
+                  this.lastGood.set(platform, soft.sourceId)
+                  /* 出得来链就算这个源活着：体检那边据此解除「失效」标记 */
+                  this.onResult?.({ sourceId: soft.sourceId, ok: true, songKey })
+                }
                 finish(() => resolve({ ...soft!, unverified: true }))
                 return
               }
