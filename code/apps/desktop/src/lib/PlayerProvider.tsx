@@ -3088,7 +3088,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       && typeof st.duration === 'number' && st.duration > 0
       && typeof st.position === 'number' && st.position >= st.duration - 1.5
     const nat = !atTail && typeof st.index === 'number' ? st.index : -1
-    const auto = Math.max(a, r, nat >= 0 && nat < q.queue.length ? nat : -1)
+    /*
+     * `relayed` 是原生明确点名的目标（含终态等待自愈的挂起曲）：
+     * 它比 `auto`/帧 `index` 都权威，且允许往更靠前的下标对齐（锁屏按
+     * 「上一曲」失败停在上一首时，旧 index 更大，取 max 会把界面拉回旧歌）。
+     * 只有原生 user play 会清掉它，所以残留风险由原生的清除路径兜住。
+     */
+    const rIdx = r >= 0 && r < q.queue.length ? r : -1
+    const natIdx = nat >= 0 && nat < q.queue.length ? nat : -1
+    const auto = rIdx >= 0 ? rIdx : Math.max(a, natIdx)
     if (auto < 0) return
     if (q.index === auto) return
     /*
@@ -3100,8 +3108,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      * （2026-12-03 app.log：idx 4→3→4 反复加载「阿勒泰的故事」）。
      *
      * 后向对齐（原生 loop 绕回 0）只在原生真的在播时才成立，不受这条影响。
+     * 例外：`relayed` 明确点名了目标（`rIdx >= 0`），按它对齐。
      */
-    if (st.playing !== true && auto < q.index) return
+    if (st.playing !== true && rIdx < 0 && auto < q.index) return
     const t = q.queue[auto]
     /* 队列刚被换掉、原生手里的下标越界：等下一次对齐，不要瞎写 index */
     if (!t) return

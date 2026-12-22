@@ -179,6 +179,9 @@ mod health {
     }
 
     static TBL: Mutex<Option<HashMap<String, St>>> = Mutex::new(None);
+    /// 上一次「全量放出来」的时刻（Unix 毫秒，0 = 还没放过）
+    static LAST_RESET_AT: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
 
     /// 连续失败几次就熔断
     const FAILS_TO_TRIP: u32 = 3;
@@ -238,10 +241,7 @@ mod health {
         })
     }
 
-    /// 全部源都在冷却时用：清空冷却，给它们一次机会。
-    ///
-    /// 典型场景是「刚换 WiFi / 刚恢复网络」——那时候所有源都因为断网被熔断，
-    /// 抱着冷却不放等于一首也放不了。
+    /// 清空所有源的冷却与连败计数（供显式用户操作 / 受节流的全冷却兜底调用）。
     pub fn reset_all() {
         with(|m| {
             for s in m.values_mut() {
@@ -250,7 +250,30 @@ mod health {
             }
         });
     }
+
+    /// 记录「刚刚全量放出来过」的时刻。
+    pub fn mark_reset(now: u64) {
+        LAST_RESET_AT.store(now, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 受节流的全量放行：距离上次放行不足 `gap_ms` 就拒绝（返回 false）。
+    ///
+    /// 为什么必须节流：以前全冷却就直接 `reset_all()`，没网的时候每一次取链
+    /// 都把死源全部放出来再烧一轮预算，5 个源 × 12 秒，整条后台接力又慢又吵。
+    /// 恢复网络后最多等一个 `gap_ms` 窗口就能重新全量试一次。
+    pub fn try_reset_all(now: u64, gap_ms: u64) -> bool {
+        let last = LAST_RESET_AT.load(std::sync::atomic::Ordering::SeqCst);
+        if last > 0 && now.saturating_sub(last) < gap_ms {
+            return false;
+        }
+        LAST_RESET_AT.store(now, std::sync::atomic::Ordering::SeqCst);
+        reset_all();
+        true
+    }
 }
+
+/// 全冷却兜底放行的最小间隔（30 秒一次）。
+const COLD_RESET_GAP_MS: u64 = 30_000;
 
 /// 用户主动要播（锁屏/耳机按键、界面点播放/切歌）时清一次熔断冷却。
 ///
@@ -260,6 +283,7 @@ mod health {
 /// 真挂的源这一次失败后会重新熔断，代价可控。
 pub fn clear_health_cooldown() {
     health::reset_all();
+    health::mark_reset(wall_ms());
 }
 
 /// 这条失败像不像「网络不通」——只有这种才进熔断。
@@ -386,6 +410,31 @@ pub(crate) fn net_storm_recent(window_ms: u64) -> bool {
 /* 宿主句柄                                                             */
 /* ------------------------------------------------------------------ */
 
+/// 取链任务的取消令牌。
+///
+/// 同一个脚本线程上的新任务会自增 `epoch`，旧任务的 `seq` 立刻小于它：
+/// 旧任务在 `pump` / 脚本加载 / 音质循环的每个检查点发现 `cancelled()` 就
+/// 收手交还线程，不再把后续切歌堵在身后（锁屏连按下一首时最明显）。
+#[derive(Clone)]
+struct Cancel {
+    epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    seq: u64,
+}
+
+impl Cancel {
+    fn new(epoch: &std::sync::Arc<std::sync::atomic::AtomicU64>) -> Cancel {
+        let seq = epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        Cancel {
+            epoch: epoch.clone(),
+            seq,
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.epoch.load(std::sync::atomic::Ordering::SeqCst) > self.seq
+    }
+}
+
 /// 发给某个脚本线程的一条活儿。
 enum Job {
     Resolve {
@@ -394,8 +443,16 @@ enum Job {
         raw: serde_json::Value,
         cookies: HashMap<String, String>,
         budget_ms: u64,
+        cancel: Cancel,
         reply: Sender<Result<String, String>>,
     },
+}
+
+/// 一个脚本线程槽位：发送端 + 该槽位的任务代次。
+#[derive(Clone)]
+struct Slot {
+    tx: Sender<Job>,
+    epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// 日志口：多线程共享（脚本线程、HTTP 线程都要写）。
@@ -414,7 +471,7 @@ pub type LogFn = std::sync::Arc<dyn Fn(&str) + Send + Sync + 'static>;
 pub struct ScriptHost {
     log: LogFn,
     /// key（名字 + 正文指纹）→ 该脚本的线程
-    slots: std::sync::Arc<std::sync::Mutex<HashMap<String, Sender<Job>>>>,
+    slots: std::sync::Arc<std::sync::Mutex<HashMap<String, Slot>>>,
 }
 
 /// 脚本线程编号：HTTP 收件箱按它认领结果。
@@ -441,14 +498,14 @@ impl ScriptHost {
     }
 
     /// 取这个脚本的线程；没有就起一个（线程一启动就自己加载脚本）。
-    fn slot_for(&self, source: &ChainSource) -> Result<Sender<Job>, String> {
+    fn slot_for(&self, source: &ChainSource) -> Result<Slot, String> {
         let key = source.key();
         let mut slots = match self.slots.lock() {
             Ok(g) => g,
             Err(_) => return Err("音源宿主锁损坏".into()),
         };
-        if let Some(tx) = slots.get(&key) {
-            return Ok(tx.clone());
+        if let Some(slot) = slots.get(&key) {
+            return Ok(slot.clone());
         }
         /*
          * 上限 16 个槽。
@@ -469,8 +526,21 @@ impl ScriptHost {
             .name(format!("shuyin-src:{}", source.label()))
             .spawn(move || slot_main(owned, log, rx, owner))
             .map_err(|e| format!("{}: 取链线程起不来 {e}", source.label()))?;
-        slots.insert(key, tx.clone());
-        Ok(tx)
+        let slot = Slot {
+            tx,
+            epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        slots.insert(key, slot.clone());
+        Ok(slot)
+    }
+
+    /// 作废某条脚本上正在跑的旧任务（不新建槽位；线程空闲时是空操作）。
+    fn cancel_running(&self, key: &str) {
+        if let Ok(slots) = self.slots.lock() {
+            if let Some(slot) = slots.get(key) {
+                slot.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
     }
 
     /// 并发跑整条脚本链：谁先给出 URL 用谁，等待上限是**一条脚本**的预算。
@@ -508,13 +578,9 @@ impl ScriptHost {
         budget_ms: u64,
         deny: &[String],
     ) -> Result<String, String> {
-        self.resolve_impl(scripts, platform, quality, raw, cookies, budget_ms, deny, true)
+        self.resolve_impl(scripts, platform, quality, raw, cookies, budget_ms, deny)
     }
 
-    /// `allow_cold_retry`：这一轮全失败、而还有源在冷却时，是否清空冷却再试一轮。
-    ///
-    /// 外层入口一律 true；重试那一轮传 false，防止两个死源互相把对方"放出来"
-    /// 转成死循环。
     #[allow(clippy::too_many_arguments)]
     fn resolve_impl(
         &self,
@@ -525,7 +591,6 @@ impl ScriptHost {
         cookies: &HashMap<String, String>,
         budget_ms: u64,
         deny: &[String],
-        allow_cold_retry: bool,
     ) -> Result<String, String> {
         if scripts.is_empty() {
             return Err("没有可用音源脚本".into());
@@ -547,6 +612,7 @@ impl ScriptHost {
             String,
             std::sync::mpsc::Receiver<Result<String, String>>,
             u64,
+            Cancel,
         );
         let mut wait: Vec<Pending> = Vec::new();
         /*
@@ -571,30 +637,39 @@ impl ScriptHost {
             }
         }
         /*
-         * 全都在冷却：给这一轮一次机会。
+         * 全都在冷却：**受节流地**给这一轮一次机会。
          *
-         * 刚换 WiFi / 刚恢复网络时所有源都会被熔断，这时候还抱着冷却不放，
-         * 用户看到的就是「一首也放不了、还显示全部在冷却」。
+         * 以前这里无条件 `reset_all()`，网络断着的时候每次取链都把死源全部
+         * 放出来再各烧一轮预算。现在 30 秒最多放行一次；节流窗内直接快速
+         * 返回「全部冷却中」，让上层按等源处理，别再吃歌单。
          */
         if live.is_empty() && !cooled.is_empty() {
-            (self.log)(&format!(
-                "[srchost] {} 个音源全在冷却 -> 清空冷却，给这一轮一次机会",
-                cooled.len()
-            ));
-            health::reset_all();
-            live = std::mem::take(&mut cooled);
+            let now2 = wall_ms();
+            if health::try_reset_all(now2, COLD_RESET_GAP_MS) {
+                (self.log)(&format!(
+                    "[srchost] {} 个音源全在冷却 -> 清空冷却，给这一轮一次机会",
+                    cooled.len()
+                ));
+                live = std::mem::take(&mut cooled);
+            } else {
+                let mut msg = String::from("全部冷却中");
+                for source in cooled {
+                    let left = health::cool_left(&source.key(), now2) / 1000;
+                    errs.push(format!("{}: 冷却中（还剩 {left}s）", source.label()));
+                }
+                if !errs.is_empty() {
+                    msg.push('：');
+                    msg.push_str(&errs.join("；"));
+                }
+                return Err(msg);
+            }
         }
         /*
-         * 这一轮里有源在冷却，就记一笔：活着的那些**全都失败**时我们还要回头
-         * 找它们一次（见函数末尾）。
-         *
-         * 2026-12-11 的日志正是这个形状：星海 / 星澜 / 杰翔 三个源各被「128k
-         * 返回空地址」判了几次连败 → 一起冷到 30 分钟后；只剩「轻量音源」一个，
-         * 而它对酷狗只回 404 / 没有播放地址 → 连续 5 首一首都没放出来
-         * （16:20:58 到 16:21:16，用户说的「停了、不自己接了」）。
+         * 其余在冷却的源：旧任务一律作废（不新发活儿），并把冷却状态写进
+         * 错误串（上层 `relay_net_fail` / `judge_net_storm` 据此判「等源」）。
          */
-        let had_cooled = !cooled.is_empty();
         for source in cooled {
+            self.cancel_running(&source.key());
             errs.push(format!(
                 "{}: 冷却中（还剩 {}s）",
                 source.label(),
@@ -602,27 +677,30 @@ impl ScriptHost {
             ));
         }
         for source in live {
-            let tx = match self.slot_for(source) {
-                Ok(tx) => tx,
+            let slot = match self.slot_for(source) {
+                Ok(slot) => slot,
                 Err(e) => {
                     errs.push(e);
                     continue;
                 }
             };
             let (rtx, rrx) = channel();
+            /* 新任务在发送前抢代次：同槽位正在跑的旧任务立刻变成「已取消」 */
+            let cancel = Cancel::new(&slot.epoch);
             let job = Job::Resolve {
                 platform: platform.to_string(),
                 quality: quality.to_string(),
                 raw: raw.clone(),
                 cookies: cookies.clone(),
                 budget_ms: per.as_millis() as u64,
+                cancel: cancel.clone(),
                 reply: rtx,
             };
-            if tx.send(job).is_err() {
+            if slot.tx.send(job).is_err() {
                 errs.push(format!("{}: 取链线程已退出", source.label()));
                 continue;
             }
-            wait.push((source.key(), source.label(), rrx, wall_ms()));
+            wait.push((source.key(), source.label(), rrx, wall_ms(), cancel));
         }
 
         /*
@@ -655,6 +733,12 @@ impl ScriptHost {
         let slow_ms = (per.as_millis() as u64) * 82 / 100;
         let note_fail = |key: &str, e: &str, slow: bool| -> String {
             /*
+             * 被同槽位新任务抢占而取消：不是源的错，不记熔断/连败。
+             */
+            if e.contains("取链已取消") {
+                return e.to_string();
+            }
+            /*
              * 三种都算「这个源给不出可用的地址」：
              *   · 网络层失败（超时 / DNS / 连不上）——`net_like`；
              *   · 明确回了「无效URL」——FFAPI 这类，一路都在回这句，
@@ -679,7 +763,7 @@ impl ScriptHost {
                 if taken[i] {
                     continue;
                 }
-                let (key, label, rx, started) = &wait[i];
+                let (key, label, rx, started, _) = &wait[i];
                 match rx.try_recv() {
                     Ok(Ok(url)) if !url.is_empty() => {
                         taken[i] = true;
@@ -755,27 +839,16 @@ impl ScriptHost {
          * "K×H测试: 取链超时（已超时）"，第二条到底试没试过、为什么死，
          * 日志完全看不出来——2026-11-26 那轮排查就是这么被带偏的。
          */
-        for (i, (key, label, _, _)) in wait.iter().enumerate() {
+        for (i, (key, label, _, _, cancel)) in wait.iter().enumerate() {
             if !taken[i] {
+                if cancel.cancelled() {
+                    errs.push(format!("{label}: 取链已取消"));
+                    continue;
+                }
                 /* 抽水抽到 deadline = 这条源没在预算里给出地址，一定是白等满 */
                 let e = note_fail(key, "取链超时", true);
                 errs.push(format!("{label}: {e}"));
             }
-        }
-        /*
-         * **活着的源全灭了，而还有源在冷却：把冷却清掉，再试一轮。**
-         *
-         * 熔断的本意是「别在死源上白等」，但它的代价在 2026-12-11 暴露得很清楚：
-         * 家庭 WiFi 抽风那阵子三个能出链的源一起被熔断，只剩一个本来就不行的源，
-         * 于是每一首都要等它失败、然后跳走。用户听到的是「一连几首都没声音」。
-         *
-         * 只重试一轮（`allow_cold_retry` 传 false），不会在真断网时变成死循环；
-         * 真断网的情况下这一轮也是快速失败（host 级熔断会立刻回错）。
-         */
-        if allow_cold_retry && had_cooled {
-            (self.log)("[srchost] 活着的音源全失败、仍有源在冷却 -> 清空冷却，再试一轮");
-            health::reset_all();
-            return self.resolve_impl(scripts, platform, quality, raw, cookies, budget_ms, deny, false);
         }
         Err(errs.join("；"))
     }
@@ -809,7 +882,7 @@ fn slot_main(source: ChainSource, log: LogFn, rx: std::sync::mpsc::Receiver<Job>
      * 通常几百毫秒到 1 秒。放在第一条活儿之前做，就不吃取链的预算——
      * 以前是在同一条线程里「加载 + 取链」串着算，第一个脚本光加载就占掉一截。
      */
-    let mut loaded = match load_script(&source, &HashMap::new(), &log, owner) {
+    let mut loaded = match load_script(&source, &HashMap::new(), &log, owner, None) {
         Ok(l) => Some(l),
         // 加载失败不杀线程：cookie 变了/清单刚修好时下一条活儿再试一次
         Err(e) => {
@@ -819,26 +892,57 @@ fn slot_main(source: ChainSource, log: LogFn, rx: std::sync::mpsc::Receiver<Job>
     };
 
     while let Ok(job) = rx.recv() {
-        let Job::Resolve { platform, quality, raw, cookies, budget_ms, reply } = job;
+        let Job::Resolve { platform, quality, raw, cookies, budget_ms, cancel, reply } = job;
+        if cancel.cancelled() {
+            let _ = reply.send(Err("取链已取消".into()));
+            continue;
+        }
         let t0 = Instant::now();
         let mut left_budget = budget_ms;
         let mut skip_quality = 0usize;
         let r = loop {
+            if cancel.cancelled() {
+                break Err("取链已取消".to_string());
+            }
             if loaded.is_none() {
-                match load_script(&source, &cookies, &log, owner) {
+                match load_script(&source, &cookies, &log, owner, Some(&cancel)) {
                     Ok(l) => loaded = Some(l),
                     Err(e) => break Err(e),
                 }
+            }
+            if cancel.cancelled() {
+                break Err("取链已取消".to_string());
             }
             let l = loaded.as_mut().unwrap();
             // cookie 每轮可能变（用户刚登录），取链前刷一遍
             *l.cookies.borrow_mut() = cookies.clone();
             let inited = l.inited.clone();
             let res = l.ctx.with(|ctx| {
-                resolve_in(&ctx, &inited, &platform, &quality, &raw, left_budget, skip_quality)
+                resolve_in(
+                    &ctx,
+                    &inited,
+                    &platform,
+                    &quality,
+                    &raw,
+                    left_budget,
+                    skip_quality,
+                    Some(&cancel),
+                )
             });
             match res {
                 Ok(url) => break Ok(url),
+                Err(f) if f.cancelled => {
+                    /*
+                     * 被同槽位的新任务抢占时脚本可能正卡在一个等不到回调的
+                     * Promise 里（或刚好已到超时边界）。这个 Runtime 不再可信，
+                     * 必须丢掉重建——否则下一个任务会在残留的死 Promise 上
+                     * 继续空等满预算（测试 `timeout_rebuilds_runtime_for_next_call`
+                     * 与「抢占后旧 Runtime 污染新任务」都是这条）。
+                     */
+                    loaded = None;
+                    owner = OWNER_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    break Err(f.msg);
+                }
                 Err(f) if f.timeout_at.is_some() => {
                     let idx = f.timeout_at.unwrap_or(0);
                     let levels = quality_ladder(&inited, &platform, &quality).len();
@@ -881,6 +985,9 @@ fn slot_main(source: ChainSource, log: LogFn, rx: std::sync::mpsc::Receiver<Job>
         if r.is_err() || ms > 3_000 {
             match &r {
                 Ok(_) => log(&format!("srchost resolve {label} ok {ms}ms")),
+                Err(e) if e.contains("取链已取消") => {
+                    log(&format!("srchost resolve {label} 已取消 {ms}ms"))
+                }
                 Err(e) => log(&format!("srchost resolve {label} fail {ms}ms: {e}")),
             }
         }
@@ -894,9 +1001,13 @@ fn load_script(
     cookies: &HashMap<String, String>,
     log: &LogFn,
     owner: u32,
+    cancel: Option<&Cancel>,
 ) -> Result<Loaded, String> {
     if source.code.trim().is_empty() {
         return Err("脚本正文是空的".into());
+    }
+    if cancel.map(|c| c.cancelled()).unwrap_or(false) {
+        return Err("取链已取消".into());
     }
     let code = &source.code;
     let rt = Runtime::new().map_err(|e| format!("QuickJS 初始化失败: {e}"))?;
@@ -908,7 +1019,10 @@ fn load_script(
         ctx.eval::<(), _>(code.as_bytes())
             .map_err(|e| format!("脚本执行出错: {}", js_err(&ctx, e)))?;
         // 有些脚本在 setTimeout 里才 send('inited')：给它几拍
-        pump(&ctx, wall_ms() + 3_000);
+        pump(&ctx, wall_ms() + 3_000, cancel);
+        if cancel.map(|c| c.cancelled()).unwrap_or(false) {
+            return Err("取链已取消".into());
+        }
         Ok(())
     })?;
     let inited = ctx.with(|ctx| -> Result<serde_json::Value, String> {
@@ -931,15 +1045,18 @@ fn load_script(
 struct HandlerFail {
     msg: String,
     timed_out: bool,
+    cancelled: bool,
 }
 
 /// 一条脚本取链失败的汇总（带上超时发生在哪一档，便于重载后跳过它）。
 struct ScriptFail {
     msg: String,
     timeout_at: Option<usize>,
+    cancelled: bool,
 }
 
 /// 在一个脚本上下文里按音质阶梯调 `musicUrl`。
+#[allow(clippy::too_many_arguments)]
 fn resolve_in(
     ctx: &Ctx<'_>,
     inited: &serde_json::Value,
@@ -948,7 +1065,16 @@ fn resolve_in(
     raw: &serde_json::Value,
     budget_ms: u64,
     skip_quality: usize,
+    cancel: Option<&Cancel>,
 ) -> Result<String, ScriptFail> {
+    let cancelled_now = || cancel.map(|c| c.cancelled()).unwrap_or(false);
+    if cancelled_now() {
+        return Err(ScriptFail {
+            msg: "取链已取消".into(),
+            timeout_at: None,
+            cancelled: true,
+        });
+    }
     /*
      * 脚本显式声明了「支持哪些平台」时，没声明的一律不调——和前端
      * `SourceManager.chainFor(platform)` 的过滤一致。只声明了 tx 的脚本
@@ -962,24 +1088,37 @@ fn resolve_in(
             return Err(ScriptFail {
                 msg: format!("音源未声明支持 {platform}"),
                 timeout_at: None,
+                cancelled: false,
             });
         }
     }
     let ladder = quality_ladder(inited, platform, quality);
     let start = skip_quality.min(ladder.len());
     if start >= ladder.len() {
-        return Err(ScriptFail { msg: "取链失败".into(), timeout_at: None });
+        return Err(ScriptFail {
+            msg: "取链失败".into(),
+            timeout_at: None,
+            cancelled: false,
+        });
     }
     /* 墙钟（见 `wall_ms` 的注释：Instant 在 iOS 进程挂起期间不走） */
     let deadline = wall_ms() + budget_ms;
     let mut last = String::from("取链失败");
     let slots = ladder.len();
     for (i, q) in ladder.iter().enumerate().skip(start) {
+        if cancelled_now() {
+            return Err(ScriptFail {
+                msg: "取链已取消".into(),
+                timeout_at: None,
+                cancelled: true,
+            });
+        }
         let left = deadline.saturating_sub(wall_ms());
         if left == 0 {
             return Err(ScriptFail {
                 msg: format!("{last}（已超时）"),
                 timeout_at: None,
+                cancelled: false,
             });
         }
         /*
@@ -1005,19 +1144,31 @@ fn resolve_in(
             "action": "musicUrl",
             "info": { "type": q, "musicInfo": raw },
         });
-        match call_handler(ctx, &payload, sub_deadline) {
+        match call_handler(ctx, &payload, sub_deadline, cancel) {
             Ok(url) if !url.is_empty() => return Ok(url),
             Ok(_) => last = format!("音质 {q} 返回了空地址"),
+            Err(e) if e.cancelled => {
+                return Err(ScriptFail {
+                    msg: "取链已取消".into(),
+                    timeout_at: None,
+                    cancelled: true,
+                });
+            }
             Err(e) if e.timed_out => {
                 return Err(ScriptFail {
                     msg: format!("音质 {q}: {}", e.msg),
                     timeout_at: Some(i),
+                    cancelled: false,
                 });
             }
             Err(e) => last = format!("音质 {q}: {}", e.msg),
         }
     }
-    Err(ScriptFail { msg: last, timeout_at: None })
+    Err(ScriptFail {
+        msg: last,
+        timeout_at: None,
+        cancelled: false,
+    })
 }
 
 /// 把请求音质压到 `cap` 这一档（比它高的都换成它）。
@@ -1085,17 +1236,47 @@ fn call_handler(
     ctx: &Ctx<'_>,
     payload: &serde_json::Value,
     deadline_at: u64,
+    cancel: Option<&Cancel>,
 ) -> Result<String, HandlerFail> {
+    if cancel.map(|c| c.cancelled()).unwrap_or(false) {
+        return Err(HandlerFail {
+            msg: "取链已取消".into(),
+            timed_out: false,
+            cancelled: true,
+        });
+    }
     let lit = json_literal(payload);
     ctx.eval::<(), _>(format!("globalThis.__lx_start({lit})").as_bytes())
         .map_err(|e| HandlerFail {
             msg: format!("调用处理器失败: {}", js_err(ctx, e)),
             timed_out: false,
+            cancelled: false,
         })?;
-    pump(ctx, deadline_at);
+    pump(ctx, deadline_at, cancel);
+    if cancel.map(|c| c.cancelled()).unwrap_or(false) {
+        return Err(HandlerFail {
+            msg: "取链已取消".into(),
+            timed_out: false,
+            cancelled: true,
+        });
+    }
+    let cancelled: bool = ctx
+        .eval("!!globalThis.__lx_state.cancelled")
+        .unwrap_or(false);
+    if cancelled {
+        return Err(HandlerFail {
+            msg: "取链已取消".into(),
+            timed_out: false,
+            cancelled: true,
+        });
+    }
     let done: bool = ctx.eval("globalThis.__lx_state.done").unwrap_or(false);
     if !done {
-        return Err(HandlerFail { msg: "取链超时".into(), timed_out: true });
+        return Err(HandlerFail {
+            msg: "取链超时".into(),
+            timed_out: true,
+            cancelled: false,
+        });
     }
     /*
      * 预算到点是被 `pump` **强制**置 `done = true` 的：这时 `value` 还是空的，
@@ -1112,11 +1293,19 @@ fn call_handler(
      */
     let timed_out: bool = ctx.eval("!!globalThis.__lx_state.timedout").unwrap_or(false);
     if timed_out {
-        return Err(HandlerFail { msg: "取链超时".into(), timed_out: true });
+        return Err(HandlerFail {
+            msg: "取链超时".into(),
+            timed_out: true,
+            cancelled: false,
+        });
     }
     let err: String = ctx.eval("globalThis.__lx_state.error").unwrap_or_default();
     if !err.is_empty() {
-        return Err(HandlerFail { msg: err.trim().to_string(), timed_out: false });
+        return Err(HandlerFail {
+            msg: err.trim().to_string(),
+            timed_out: false,
+            cancelled: false,
+        });
     }
     let v: String = ctx.eval("globalThis.__lx_state.value").unwrap_or_default();
     Ok(v)
@@ -1127,8 +1316,15 @@ fn call_handler(
 /// HTTP 是异步的：请求线程把结果放进收件箱，这里每拍 `__lx_harvest()` 一次，
 /// 把 promise resolve 掉，紧接着的 `execute_pending_job()` 就会跑 `.then`。
 /// 顺序不能反——先收割再跑微任务，否则这一拍的结果要等到下一拍（多 12ms）。
-fn pump(ctx: &Ctx<'_>, deadline_at: u64) {
+fn pump(ctx: &Ctx<'_>, deadline_at: u64, cancel: Option<&Cancel>) {
+    let cancelled = || cancel.map(|c| c.cancelled()).unwrap_or(false);
     loop {
+        if cancelled() {
+            let _ = ctx.eval::<(), _>(
+                "globalThis.__lx_state.cancelled = true; globalThis.__lx_state.done = true",
+            );
+            return;
+        }
         while ctx.execute_pending_job() {}
         if ctx.eval::<bool, _>("globalThis.__lx_state.done").unwrap_or(true) {
             return;
@@ -1140,6 +1336,12 @@ fn pump(ctx: &Ctx<'_>, deadline_at: u64) {
         }
         let left = ctx.eval::<i32, _>("globalThis.__lx_tick()").unwrap_or(0);
         if ctx.eval::<bool, _>("globalThis.__lx_state.done").unwrap_or(true) {
+            return;
+        }
+        if cancelled() {
+            let _ = ctx.eval::<(), _>(
+                "globalThis.__lx_state.cancelled = true; globalThis.__lx_state.done = true",
+            );
             return;
         }
         if wall_ms() >= deadline_at {
@@ -1503,7 +1705,7 @@ const HOST_SHIM: &str = r#"
 (function () {
   var handlers = [];
   globalThis.__lx_handlers = handlers;
-  globalThis.__lx_state = { done: true, value: '', error: '', timedout: false };
+  globalThis.__lx_state = { done: true, value: '', error: '', timedout: false, cancelled: false };
   globalThis.__lx_inited = null;
   globalThis.__lx_logs = [];
   globalThis.self = globalThis;
@@ -2121,7 +2323,7 @@ const HOST_SHIM: &str = r#"
      * 请求 id 是进程内全局自增的，每个等待者只认自己的 id；超时的旧
      * Runtime 会整体重建（见 `slot_main`），不会再和新任务混在一起。
      */
-    globalThis.__lx_state = { done: false, value: '', error: '', timedout: false, waiters: waiters };
+    globalThis.__lx_state = { done: false, value: '', error: '', timedout: false, cancelled: false, waiters: waiters };
     var st = globalThis.__lx_state;
     try {
       if (!handlers.length) throw new Error('该音源没有注册 request 处理器');
@@ -2690,6 +2892,80 @@ mod tests {
     }
 
     /// 熔断：连续三次网络失败进冷却，成功一次就复活。
+    /// 全冷却兜底放行必须受节流：短时间窗内反复调用不能再把死源全放出来。
+    #[test]
+    fn health_reset_all_is_throttled() {
+        let k = "测试源#resetthrottle";
+        let t = 50_000_000u64;
+        assert_eq!(health::note_net_fail(k, t), None);
+        assert_eq!(health::note_net_fail(k, t), None);
+        assert!(health::note_net_fail(k, t).is_some());
+        assert!(health::cooling(k, t));
+        health::mark_reset(t);
+        assert!(
+            !health::try_reset_all(t + 10_000, COLD_RESET_GAP_MS),
+            "节流窗内不许放行"
+        );
+        assert!(health::cooling(k, t + 10_000), "拒绝放行时冷却必须保留");
+        assert!(
+            health::try_reset_all(t + COLD_RESET_GAP_MS, COLD_RESET_GAP_MS),
+            "过了节流窗才放行"
+        );
+        assert!(!health::cooling(k, t + COLD_RESET_GAP_MS));
+    }
+
+    /// 同一脚本槽位上的新任务必须抢占卡住的旧任务，不能排队等旧任务超时。
+    #[test]
+    fn new_resolve_preempts_stuck_job_on_same_slot() {
+        let code = r#"
+          lx.on('request', function (payload) {
+            if (payload.info && payload.info.musicInfo && payload.info.musicInfo.hang) {
+              return new Promise(function () {});
+            }
+            return 'https://example.com/fast';
+          });
+          lx.send('inited', { sources: { tx: { qualitys: ['128k'] } } });
+        "#;
+        let src = ChainSource {
+            name: "可抢占源".into(),
+            code: code.into(),
+        };
+        let host = ScriptHost::new();
+        let host1 = host.clone();
+        let src1 = src.clone();
+        let old = std::thread::spawn(move || {
+            host1.resolve(
+                &[src1],
+                "tx",
+                "128k",
+                &serde_json::json!({ "hang": true }),
+                &HashMap::new(),
+                10_000,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        let t0 = Instant::now();
+        let url = host
+            .resolve(
+                &[src],
+                "tx",
+                "128k",
+                &serde_json::json!({}),
+                &HashMap::new(),
+                10_000,
+            )
+            .expect("新任务必须抢占成功");
+        assert_eq!(url, "https://example.com/fast");
+        assert!(
+            t0.elapsed().as_millis() < 2_500,
+            "被抢占的旧任务不能堵住新任务：{:?}",
+            t0.elapsed()
+        );
+        let r = old.join().unwrap();
+        let e = r.expect_err("旧任务应被取消");
+        assert!(e.contains("取链已取消"), "旧任务应报取链已取消：{e}");
+    }
+
     #[test]
     fn health_opens_after_three_net_fails() {
         /* key 带后缀，避开并行跑的其他用例（表是进程级静态） */
@@ -2774,7 +3050,7 @@ mod tests {
                 "globalThis.__lx_handlers.push(function(){ return new Promise(function(){}); })",
             )
             .unwrap();
-            let r = call_handler(&ctx, &serde_json::json!({}), wall_ms() + 120);
+            let r = call_handler(&ctx, &serde_json::json!({}), wall_ms() + 120, None);
             let e = r.unwrap_err();
             assert_eq!(e.msg, "取链超时");
             assert!(e.timed_out, "超时要标出来，好让宿主重建 Runtime");
@@ -2782,7 +3058,7 @@ mod tests {
                 "globalThis.__lx_handlers[0] = function(){ return Promise.resolve(''); }",
             )
             .unwrap();
-            let ok = call_handler(&ctx, &serde_json::json!({}), wall_ms() + 500);
+            let ok = call_handler(&ctx, &serde_json::json!({}), wall_ms() + 500, None);
             assert_eq!(ok.unwrap(), "");
         });
     }
