@@ -704,6 +704,32 @@ fn play_url(
     )
 }
 
+/// 在线取链前点名待播目标：前端 `startLoad` 在 `resolvePlayUrl` 之前同步调用。
+///
+/// 目的：用户点歌后立刻锁屏时 WKWebView 的 JS 被冻住，取链 promise 回不来；
+/// 原生按这个目标在后台用原料链接力取链并起播（见 `player.rs::try_pending_relay`）。
+#[tauri::command]
+fn set_pending_target(
+    player: State<'_, Player>,
+    index: i64,
+    epoch: Option<u64>,
+    want: Option<bool>,
+    id: Option<String>,
+) {
+    player.set_pending_target(
+        index,
+        epoch.unwrap_or(0),
+        want.unwrap_or(true),
+        id.unwrap_or_default(),
+    );
+}
+
+/// 换队列时显式清掉待播目标；`reset_relay=true` 同时作废旧下标上的挂起目标 / 在飞取链。
+#[tauri::command]
+fn clear_pending_target(player: State<'_, Player>, reset_relay: Option<bool>) {
+    player.clear_pending_target(reset_relay.unwrap_or(false));
+}
+
 /// 预告表：前端把「接下来几首」已经取到的直链递过来。
 ///
 /// 为什么需要它（iOS 独有）：后台播放时 WebView 的 JS 会被系统冻住，
@@ -5060,6 +5086,8 @@ pub fn run() {
             native_chain,
             play_file,
             play_url,
+            set_pending_target,
+            clear_pending_target,
             net_request,
             smtc_update,
             pip_lyric_toggle,

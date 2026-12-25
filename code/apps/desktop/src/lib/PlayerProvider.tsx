@@ -12,7 +12,7 @@ import {
   playTracks, removeFromQueue, reorderQueue, skipNext, skipPrev,
   type LocalTrack, type LyricsDoc, type QueueState, type RepeatMode,
 } from '@shuyin/core'
-import { bridge, isAndroid, type ScanProgressPayload, type ScanScope } from './bridge'
+import { bridge, isAndroid, type PlayerStateSnapshot, type ScanProgressPayload, type ScanScope } from './bridge'
 import { lastKnownPlayerState } from './native/android'
 import { forceOnlineLyrics, loadLyrics, lyricAt } from './lyrics'
 import { KEYS, SCAN_VERSION, settings } from './settings'
@@ -274,6 +274,18 @@ type LiveProbe = {
   track_url?: string | null
 }
 
+/** `startLoad` 的选项（冻结恢复重试时要原样带回去） */
+type StartLoadOpts = {
+  startAt?: number | (() => number)
+  autoplay?: boolean
+  restore?: boolean
+  keepPause?: boolean
+  why?: string
+  bypassCache?: boolean
+  fallbackQuality?: string
+  keepSound?: boolean
+}
+
 /** 这一帧里「原生手上有没有一首已经加载好的歌」 */
 function hasNativeSource(live: LiveProbe | null): boolean {
   if (!live) return false
@@ -499,6 +511,18 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const pendingIndex = useRef<number | null>(null)
   /** 挡箭牌立起的时间（见 `pendingIndex`）。**墙钟**：挂起期间照走，识别冻结残值全靠它 */
   const pendingAt = useRef(0)
+  /**
+   * 切后台那一刻还在取链的轮次（`onlineSeq` + 目标下标）。
+   *
+   * WKWebView 冻住后 `resolvePlayUrl` 的 promise 和 `setTimeout` 一起停在半空；
+   * 回到前台时用它识别「这是冻结残值」，先跟原生 pending 接管结果对账 / 重试，
+   * 不能再像以前那样一醒来就 loadfail → 3 秒后跳下一首。
+   */
+  const frozenLoad = useRef<{ seq: number; index: number; at: number } | null>(null)
+  /** 本轮 `startLoad` 的选项：冻结恢复重试时沿用（进度 / 音质回退等语义不丢） */
+  const lastLoadOpts = useRef<StartLoadOpts | undefined>(undefined)
+  /** 回前台 / 残值 reject 的统一收口（定义在 startLoad 之后，经 ref 调用避免顺序问题） */
+  const reconcileFrozenRef = useRef<(reason: string) => Promise<boolean>>(() => Promise.resolve(false))
   /**
    * 本轮加载起点的墙钟（Date.now()）。
    *
@@ -923,23 +947,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    */
   const startLoad = useCallback((
     track: LocalTrack, index: number,
-    opts?: {
-      startAt?: number | (() => number)
-      autoplay?: boolean; restore?: boolean; keepPause?: boolean; why?: string
-      bypassCache?: boolean; fallbackQuality?: string
-      /**
-       * **换音质专用**：取链期间不把正在响的上一版按住。
-       *
-       * 换歌必须静音（界面已经换、声音还是旧的会被当成「没点中」），
-       * 但换音质是**同一首歌**——旧档位继续响、新档位好了无缝换过去，
-       * 用户听到的是「音质变好了」而不是「断了 N 秒才有声」。
-       * 取链失败还有 fallbackQuality 兜着，歌不会断。
-       */
-      keepSound?: boolean
-    },
+    opts?: StartLoadOpts,
   ) => {
     lazyRestored.current = false
     loadExpect.current = track.duration || 0
+    /* 新的一轮确实是前台发起的：之前冻结留下的残值标记作废（这一轮若再挂起会重新立） */
+    frozenLoad.current = null
+    lastLoadOpts.current = opts
     /*
      * **这里绝不主动清「暂停锁」。**
      *
@@ -1126,6 +1140,19 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     setOnlineActual(null)
     setOnlineNotice(null)
     /*
+     * **在线取链前先把目标同步交给原生**（2026-12-25「切歌单播放，立马锁屏」）：
+     *
+     * 取链要 1~11 秒，这期间用户锁屏 WKWebView 的 JS 会被立刻冻住，下面的
+     * `resolvePlayUrl` promise 连 reject 都回不来；原生按这份 pending 用原料链
+     * 现场取链接力，回前台再按原生结果对账，而不是等一个冻结的 promise。
+     * `want` 与 `autoplay && !autoCancel` 同口径：暂停态预加载不能借它自动出声。
+     */
+    void bridge.setPendingTarget(index, {
+      epoch: ep,
+      want: (opts?.autoplay ?? true) && !autoCancel.current,
+      id: track.id,
+    })
+    /*
      * 先看缓存。
      *
      * 听过的歌在本地有一份（见 lib/audioCache.ts），直接当本地文件播：
@@ -1143,6 +1170,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       if (seq !== onlineSeq.current) return
       if (hit) {
         /* 链已经在手上：不需要那 900ms 的「按住上一首」，直接换源 */
+        frozenLoad.current = null
         cancelPress()
         /*
          * 命中缓存必须留痕。
@@ -1209,6 +1237,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       })
         .then(r => {
           if (seq !== onlineSeq.current) return
+          /* 链已经在 JS 这边拿到了：旧冻结标记撤掉，回前台走普通对账即可 */
+          if (frozenLoad.current?.seq === seq) frozenLoad.current = null
           cancelPress()
           setOnlineBusy(false)
           pullFail.current = 0
@@ -1309,8 +1339,22 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             warmCache(track.id, r.url, 15000, undefined, srcTag)
           }
         })
-        .catch(e => {
+        .catch(async e => {
           if (seq !== onlineSeq.current) return
+          /*
+           * **冻结残值收口**（2026-12-25）：锁屏前发起的 `resolvePlayUrl` 在 JS 冻住
+           * 期间不回；回前台后它可能带着旧超时直接 reject。此时不能像前台普通失败
+           * 那样 loadfail → 3 秒后跳歌：先跟原生对账（后台 pending 可能已经接到歌），
+           * 没接上就按本轮最新目标重试一次取链；重试本身再失败才走正常失败分支。
+           */
+          const frozenish = frozenLoad.current?.seq === seq
+            || Date.now() - loadAtWall.current > 12_000
+          if (frozenish && !autoCancel.current) {
+            const handled = await reconcileFrozenRef.current('reject')
+            if (handled || seq !== onlineSeq.current) return
+          }
+          if (seq !== onlineSeq.current) return
+          if (frozenLoad.current?.seq === seq) frozenLoad.current = null
           cancelPress()
           setOnlineBusy(false)
           stopLoading()
@@ -1346,6 +1390,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
            */
           if (e instanceof NoSourceError) {
             if (loadedRef.current === key) loadedRef.current = null
+            /* 这首确定取不到链：原生那边的待播目标也撤掉，别在后台反复空试 */
+            void bridge.clearPendingTarget(false)
             /* 也一样贴在歌词位：这句话恰恰最需要被看见，又不该在顶部反复弹 */
             setTrackError(detail)
             void bridge.trace(`nosource idx=${index} kind=${e.kind} msg=${detail}`)
@@ -1362,6 +1408,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
            * 失败计数的清零条件：取链成功 / 缓存命中 / 真的出声（见上面的 pullFail）。
            */
           pullFail.current += 1
+          /* 这一轮取链失败：前端这一侧的待播目标作废，别让原生后台继续拿旧目标空试 */
+          void bridge.clearPendingTarget(false)
           /*
            * **这一首没加载成功，把「已加载」的记录抹掉。**
            *
@@ -1461,6 +1509,152 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         })
     })
   }, [startLoading, stopLoading, commitSnapshot])
+
+  /**
+   * 原生在后台已经把这首接上了（或按 pending 跳过失败曲接到下一首）：
+   * 前端立刻对齐下标 / 进度 / 转圈，并作废还在半空的旧取链 promise。
+   *
+   * 以前回前台只能靠 250ms 帧或 2s 看门狗的对齐，而 `loadingRef` / `pendingIndex`
+   * 还会把对齐挡 20 秒；挡住期间冻结的 promise 一 reject 就 loadfail/跳歌。
+   */
+  const finishNativeTakeover = useCallback((st: PlayerStateSnapshot, why: string) => {
+    window.clearTimeout(skipTimer.current)
+    skipTimer.current = 0
+    failRetry.current = null
+    playWant.current = null
+    stopLoading()
+    setOnlineBusy(false)
+    pendingIndex.current = null
+    frozenLoad.current = null
+    skipBurst.current = { n: 0, halted: false }
+    /* 作废旧一轮 JS 取链：它迟到的 then/catch 看到 seq 变了都会安静退出 */
+    onlineSeq.current += 1
+    const q = queueRef.current
+    const n = q.queue.length
+    const valid = (v: unknown): number => (
+      typeof v === 'number' && Number.isInteger(v) && v >= 0 && v < n ? v : -1
+    )
+    const r = valid(st.relayed)
+    const a = valid(st.auto)
+    const nat = valid(st.index)
+    const idx = r >= 0 ? r : Math.max(a, nat)
+    if (idx >= 0) {
+      const t = q.queue[idx]
+      if (t) {
+        lastPlayedIndex.current = idx
+        loadedRef.current = trackKey(t)
+        curLoad.current = { track: t, index: idx }
+        loadExpect.current = t.duration || 0
+        curOnlineRef.current = isOnlineTrack(t)
+        if (q.index !== idx) {
+          queueRef.current = { ...q, index: idx }
+          setQueueState(s => (s.index === idx ? s : { ...s, index: idx }))
+        }
+      }
+    }
+    const cur = snapRef.current
+    const playing = st.playing === true
+    const position = st.position > 0 ? st.position : cur.position
+    const duration = st.duration > 0 ? st.duration : cur.duration
+    if (cur.playing !== playing || Math.abs(position - cur.position) > 0.2 || Math.abs(duration - cur.duration) > 0.2) {
+      commitSnapshot({ ...cur, playing, position, duration })
+    }
+    setLastError(null)
+    setTrackError(null)
+    pullFail.current = 0
+    retryTries.current = { key: '', n: 0 }
+    void bridge.trace(
+      `fg-native adopt idx=${idx} playing=${playing ? 1 : 0} relayed=${st.relayed ?? -1}`
+      + ` auto=${st.auto ?? -1} why=${why}`,
+    )
+  }, [stopLoading, commitSnapshot])
+
+  /**
+   * 冻结残值 / 回前台的统一收口：
+   *   1. 原生已经在播 → 采纳原生结果（含后台 pending 跳跃后的下标）；
+   *   2. 原生明确被用户暂停/停止（带 pending 字段的新原生，`want=false`）→ 不替用户开播；
+   *   3. 原生没接上 → 以本轮仍最新的目标（或原生已推进的目标）重试一次取链，
+   *      旧冻结 promise 被 `onlineSeq` 作废，不会一醒来就 loadfail/跳歌。
+   */
+  const reconcileFrozenLoad = useCallback(async (reason: string): Promise<boolean> => {
+    const round = onlineSeq.current
+    const frozen = frozenLoad.current
+    if (!(loadingRef.current || pendingIndex.current != null || frozen)) return false
+    if (autoCancel.current) return false
+    const st = await bridge.playerState().catch(() => null) as PlayerStateSnapshot | null
+    if (!st) return false
+    if (round !== onlineSeq.current) return false
+    if (!frozen && !loadingRef.current && pendingIndex.current == null) return false
+    const q = queueRef.current
+    const n = q.queue.length
+    const valid = (v: unknown): number => (
+      typeof v === 'number' && Number.isInteger(v) && v >= 0 && v < n ? v : -1
+    )
+    const r = valid(st.relayed)
+    const a = valid(st.auto)
+    const nat = valid(st.index)
+    const nIdx = r >= 0 ? r : Math.max(a, nat)
+    const pend = typeof st.pending === 'number' && st.pending >= 0 && st.pending < n ? st.pending : -1
+    const wantT = pendingIndex.current ?? frozen?.index ?? curLoad.current?.index ?? q.index
+    /* 1. 原生已经在出声：采纳（但排除「pending 还没交出去、响的还是旧歌」） */
+    if (st.playing === true && nIdx >= 0) {
+      const oldWhilePending = pend >= 0 && wantT >= 0 && nIdx !== wantT
+        && r !== nIdx && a !== nIdx
+      if (!oldWhilePending) {
+        finishNativeTakeover(st, `native:${reason}`)
+        return true
+      }
+    }
+    /*
+     * 2. 原生明确停在暂停/停止/让路态。只对新原生认（快照里带 pending 字段，
+     * Android 旧快照没有）；否则会把安卓刚点歌还没 play_url 的 loading 误停。
+     */
+    if (st.want === false && typeof st.pending === 'number') {
+      window.clearTimeout(skipTimer.current)
+      skipTimer.current = 0
+      failRetry.current = null
+      playWant.current = null
+      stopLoading()
+      setOnlineBusy(false)
+      pendingIndex.current = null
+      onlineSeq.current += 1
+      frozenLoad.current = null
+      const cur = snapRef.current
+      if (cur.playing !== false) commitSnapshot({ ...cur, playing: false })
+      void bridge.trace(
+        `frozen pause idx=${wantT} why=${reason} pending=${pend}`
+        + ` playing=${st.playing === true ? 1 : 0}`,
+      )
+      return true
+    }
+    /* 3. 原生没接上：按最新目标重试取链（原生 relayed 可能已经跳到下一首） */
+    let target = r >= 0 ? r : -1
+    if (target < 0 && pend >= 0) target = pend
+    if (target < 0 && wantT >= 0 && wantT < n) target = wantT
+    if (target < 0) return false
+    const t = q.queue[target]
+    if (!t) return false
+    frozenLoad.current = null
+    if (q.index !== target) {
+      queueRef.current = { ...q, index: target }
+      lastPlayedIndex.current = target
+      setQueueState(s => (s.index === target ? s : { ...s, index: target }))
+    }
+    const saved = lastLoadOpts.current
+    void bridge.trace(
+      `frozen retry idx=${target} why=${reason} pending=${pend} relayed=${r}`
+      + ` want=${st.want === true ? 1 : st.want === false ? 0 : '?'}`
+      + ` playing=${st.playing === true ? 1 : 0}`,
+    )
+    startLoad(t, target, {
+      ...(saved ?? {}),
+      why: `resume-frozen:${reason}`,
+      autoplay: saved?.autoplay ?? true,
+      restore: saved?.restore,
+    })
+    return true
+  }, [startLoad, stopLoading, commitSnapshot, finishNativeTakeover])
+  reconcileFrozenRef.current = reconcileFrozenLoad
 
   /* 启动：恢复音量/队列 + 拉取曲库 + 订阅事件 */
   useEffect(() => {
@@ -3296,6 +3490,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    * 前端 —— 宁可短暂接不上，也不能放错歌。
    */
   const clearChain = useCallback(() => {
+    /*
+     * 换队列 = 另一条时间线：先明确作废旧下标上的待播目标 / 挂起 relay。
+     * 原生 `set_chain` 对空链本身保留 pending（那是「新链还没推来」的中间态），
+     * 所以「换队列作废」必须由这一句明确送达。
+     */
+    void bridge.clearPendingTarget(true)
     if (!isIOS) return
     void bridge.invoke('native_chain', {
       payload: { scripts: [], cookies: {}, items: [], loop: false },
@@ -3374,8 +3574,29 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    */
   useEffect(() => {
     if ((!isAndroid && !isIOS) || typeof document === 'undefined') return
+    const syncNow = () => {
+      void bridge.playerState().then(st => {
+        syncNativeIndexRef.current(st)
+        const cur = snapRef.current
+        /* 播放态/进度也顺手纠一次：事件流断过的话，界面会停在曲终那一刻 */
+        if (st.playing !== cur.playing) {
+          commitSnapshot({ ...cur, playing: st.playing, position: st.position > 0 ? st.position : cur.position })
+        }
+      }).catch(() => { /* 问不到就算了 */ })
+    }
     const onVis = () => {
       if (document.visibilityState === 'hidden') {
+        /*
+         * 记下「切后台时还在取链」这一轮：WKWebView 冻住后 promise / 定时器都停在
+         * 半空，回前台要靠它认出冻结残值（见 reconcileFrozenLoad）。
+         */
+        if (loadingRef.current || pendingIndex.current != null) {
+          frozenLoad.current = {
+            seq: onlineSeq.current,
+            index: pendingIndex.current ?? loadIndex.current ?? curLoad.current?.index ?? queueRef.current.index,
+            at: Date.now(),
+          }
+        }
         /*
          * 两条路一起走，因为它们死后**互相不能替代**：
          *   · 原料表（native_chain）：同步拼、同步发，冻结前一定落得下；
@@ -3387,14 +3608,20 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         void buildPrefetchRef.current(queueRef.current)
         return
       }
-      void bridge.playerState().then(st => {
-        syncNativeIndexRef.current(st)
-        const cur = snapRef.current
-        /* 播放态/进度也顺手纠一次：事件流断过的话，界面会停在曲终那一刻 */
-        if (st.playing !== cur.playing) {
-          commitSnapshot({ ...cur, playing: st.playing, position: st.position > 0 ? st.position : cur.position })
-        }
-      }).catch(() => { /* 问不到就算了 */ })
+      /*
+       * 回前台：若后台时还有取链在飞 / 原生待播目标，先走统一收口（采纳原生
+       * 接管结果、或按本轮目标重试），别让旧 `pendingIndex`/`loadingRef` 把对齐
+       * 挡到 20 秒后，再让冻结的 promise reject 触发 loadfail/跳歌。
+       */
+      const staleLoad = loadingRef.current && Date.now() - loadAtWall.current > 12_000
+      if (frozenLoad.current || staleLoad) {
+        void reconcileFrozenRef.current('visible').then(handled => {
+          if (handled) return
+          if (!loadingRef.current && pendingIndex.current == null) syncNow()
+        }).catch(() => { /* 问不到就算了 */ })
+        return
+      }
+      syncNow()
     }
     document.addEventListener('visibilitychange', onVis)
     return () => document.removeEventListener('visibilitychange', onVis)

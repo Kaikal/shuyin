@@ -1042,6 +1042,11 @@ pub struct PlayerSnapshot {
     /// 就要好几秒，900ms 就判死会把刚起来的播放推倒重来（用户看到的正是
     /// 「点播放又自动暂停、又从头加载」）。
     pub rebuilding: bool,
+    /// 用户当前是否想播放（`want_play`）。与安卓快照的 `want` 同名，
+    /// 回前台对账时用它区分「原生还在等链」和「用户在锁屏上按过暂停」。
+    pub want: bool,
+    /// 前端交给原生、还没被后台接管的待播目标下标（-1 = 没有）。
+    pub pending: i64,
 }
 
 /// 前端事先递过来的「接下来几首」直链。
@@ -1373,6 +1378,27 @@ pub struct Shared {
     ///     要不要重新拉起静默保活，否则 iOS 会把进程挂起、重试线程跟着冻死
     ///     （2026-12-21 日志：让路暂停写了 `pause_at` 直接杀掉自愈，静音 42 分钟）。
     pub relay_waiting: AtomicBool,
+    /// 前端在线取链期间点名的待播目标（下标；`usize::MAX` = 无）。
+    ///
+    /// 为什么需要它（2026-12-25 反馈「切换歌单播放，立马锁屏，然后音乐加载不出来」）：
+    /// 前端 `startLoad` 要先 `resolvePlayUrl`（1~11 秒）才 `play_url`。用户在取链
+    /// 期间锁屏，WKWebView 的 JS 立刻被系统冻住，那个 promise 和它的回调一起挂在
+    /// 半空；原生虽然手里有整张原料链，却只知道「上一首」的下标，不知道用户点的是
+    /// 哪一首，于是后台只能空等，回前台时旧 promise 才 reject → 直接 loadfail/跳歌。
+    /// 现在前端在取链前同步把目标下标、代号、意图交给原生，后台由音频线程接力。
+    pub pending_target: AtomicUsize,
+    /// 点名时的前端意图代号（旧代号不能覆盖新点名 / 新 Play）。
+    pub pending_epoch: AtomicU64,
+    /// 点名时用户是否要出声（`autoplay && !autoCancel`）。
+    /// false = 只准备不出声（例如暂停态/恢复态预加载），后台绝不自动接管。
+    pub pending_want: AtomicBool,
+    /// 点名曲目的前端 id（`online:平台:…` / 本地 id）。新链里同下标但不同 id
+    /// 说明是换了队列的旧表，不能按那一项去播（宁可等新链）。
+    pub pending_id: Mutex<String>,
+    /// 点名时刻（Unix 毫秒）。
+    pub pending_at: AtomicU64,
+    /// 下次允许尝试后台接管的时刻（Unix 毫秒；0 = 立即）。
+    pub pending_try_at: AtomicU64,
     /// 最近播过的那几首的音源（index → 直链/本地路径），给锁屏「上一曲」用。
     ///
     /// 上一曲的目标歌刚刚还在响，它那条地址我们已经拿到过（预告表递来的，
@@ -1433,6 +1459,12 @@ impl Default for Shared {
             has_sink: AtomicBool::new(false),
             relay_retrying: AtomicBool::new(false),
             relay_waiting: AtomicBool::new(false),
+            pending_target: AtomicUsize::new(usize::MAX),
+            pending_epoch: AtomicU64::new(0),
+            pending_want: AtomicBool::new(false),
+            pending_id: Mutex::new(String::new()),
+            pending_at: AtomicU64::new(0),
+            pending_try_at: AtomicU64::new(0),
             audio_interrupted: AtomicBool::new(false),
             interrupt_at: AtomicU64::new(0),
             interrupt_try_at: AtomicU64::new(0),
@@ -1783,6 +1815,12 @@ impl Player {
                                 ));
                             }
                         }
+                        /*
+                         * 新的 Play 已经落地（用户点播 / 原生 relay 接上 / 内部自救）：
+                         * 前端交来的待播目标已经兑现，清掉——之后任何后台检查都不能
+                         * 再按同一个旧目标重复接管。
+                         */
+                        clear_pending_fields(&sh);
                         // 这一代作废所有在飞的「后台取链」结果（见 relay_next 的 gen 校验）
                         sh.load_gen.fetch_add(1, Ordering::SeqCst);
                         /* 新的 Play 已经开始：换歌挂起结束，之后 Resume 不再被挡 */
@@ -2377,7 +2415,9 @@ impl Player {
                         {
                             let waiting = sh.relay_waiting.load(Ordering::SeqCst)
                                 || sh.relay_inflight.load(Ordering::SeqCst) > 0
-                                || sh.relay_target.load(Ordering::SeqCst) != usize::MAX;
+                                || sh.relay_target.load(Ordering::SeqCst) != usize::MAX
+                                || (sh.pending_target.load(Ordering::SeqCst) != usize::MAX
+                                    && sh.pending_want.load(Ordering::SeqCst));
                             if waiting && !sh.playing.load(Ordering::SeqCst) {
                                 sh.want_play.store(true, Ordering::SeqCst);
                                 sh.hold_spent.store(false, Ordering::SeqCst);
@@ -2473,6 +2513,27 @@ impl Player {
                          * `relay_target != MAX` 正好就是「换歌挂起中」：取到链的
                          * `Cmd::Play` 会把它清掉并自动起播，这里什么都不用做。
                          */
+                        /*
+                         * 先处理「前端点名、还在取链」的待播目标：用户按播放 / 系统
+                         * 送来 resume 时，若 pending 还在，绝不能走下面放旧 sink
+                         * 的路（那是上一首），也不能被原来那首的空 sink 拖着重载。
+                         * 立即按 pending 目标接管；链还没就绪就保留 pending 并
+                         * 继续等（后台由 tick 接力，前台由 JS 取链落地）。
+                         */
+                        let pt = sh.pending_target.load(Ordering::SeqCst);
+                        if pt != usize::MAX {
+                            sh.want_play.store(true, Ordering::SeqCst);
+                            sh.pending_want.store(true, Ordering::SeqCst);
+                            sh.hold_spent.store(false, Ordering::SeqCst);
+                            sh.pause_hold_until.store(0, Ordering::SeqCst);
+                            *sh.pause_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            #[cfg(target_os = "ios")]
+                            sh.hold_until.store(now_ms() + HOLD_MS, Ordering::SeqCst);
+                            log_line(&format!("resume: 按待播目标 idx={pt} 接管"));
+                            let _ = try_pending_relay(&sh, &tx_self, false);
+                            /* 旧 sink 是上一首：无论接管成没成都不能放它 */
+                            continue;
+                        }
                         let pend = sh.relay_target.load(Ordering::SeqCst);
                         if pend != usize::MAX {
                             if sh.relay_inflight.load(Ordering::SeqCst) > 0 {
@@ -2728,7 +2789,8 @@ impl Player {
                     Ok(Cmd::Stop) => {
                         /* 真停了：状态式保活也不许再接管 */
                         sh.want_play.store(false, Ordering::SeqCst);
-                        sh.relay_waiting.store(false, Ordering::SeqCst);
+                        clear_pending_fields(&sh);
+                        reset_relay_targets(&sh, true);
                         sh.hold_spent.store(false, Ordering::SeqCst);
                         if let Some(s) = sink.take() {
                             s.stop();
@@ -2893,6 +2955,45 @@ impl Player {
                 // 顺带采样「声卡位置」——歌词、进度条都以它为准（见 Shared::played）
                 if last_tick.elapsed() >= Duration::from_millis(150) {
                     last_tick = Instant::now();
+                    /*
+                     * 后台待播目标接力（2026-12-25「切歌单播放，立马锁屏，加载不出来」）：
+                     *
+                     * 前端取链前已把目标下标交给原生（`pending`），WS 冻住后这里按目标
+                     * 调 relay 现场取链。`playing=true` 时说明旧歌还在响——900ms 的
+                     * `HaltForSwitch` 定时器在后台没跑到；先把旧歌按住，下一拍再交
+                     * pending。所有条件都满足才动，用户暂停 / 让路（want_play=false）
+                     * / 正在飞别的 relay 时一律不抢。
+                     */
+                    let pend = sh.pending_target.load(Ordering::SeqCst);
+                    if pend != usize::MAX
+                        && sh.pending_want.load(Ordering::SeqCst)
+                        && sh.want_play.load(Ordering::SeqCst)
+                        && sh.app_bg.load(Ordering::SeqCst)
+                        && sh.pause_hold_until.load(Ordering::SeqCst) == 0
+                        && sh
+                            .pause_at
+                            .lock()
+                            .map(|g| g.is_none())
+                            .unwrap_or(false)
+                    {
+                        if sh.playing.load(Ordering::SeqCst) {
+                            let now = now_ms();
+                            let at = sh.pending_try_at.load(Ordering::SeqCst);
+                            if at == 0 || now >= at {
+                                sh.pending_try_at
+                                    .store(now.saturating_add(300), Ordering::SeqCst);
+                                log_line(&format!(
+                                    "pending: 后台新目标 idx={pend} 先停旧歌 idx={}",
+                                    sh.index.load(Ordering::SeqCst)
+                                ));
+                                let _ = tx_self.send(Cmd::HaltForSwitch {
+                                    duration_hint: 0.0,
+                                });
+                            }
+                        } else {
+                            let _ = try_pending_relay(&sh, &tx_self, true);
+                        }
+                    }
                     let playing = sh.playing.load(Ordering::SeqCst);
                     /* 墙钟位置：只在「声卡计数不可信」时兜底用 */
                     let wall = {
@@ -3388,6 +3489,20 @@ impl Player {
         epoch: u64,
     ) -> Result<(), String> {
         /*
+         * 迟到的旧播放先丢掉，**副作用一个都不能有**（与音频线程里那段判据一致）。
+         *
+         * 如果不先判：上一轮迟到的 `play_url` 会把刚点名的新 pending 清掉、把
+         * `load_gen` 抬高，导致新一轮后台接管/relay 被误伤，而它自己又会在
+         * 音频线程里被 `epoch < latest` 跳过——两边都没播。
+         */
+        if epoch > 0 && epoch_stale(&self.shared, epoch) {
+            log_line(&format!(
+                "play skipped idx={index} ep={epoch} < latest={}",
+                self.shared.latest_epoch.load(Ordering::SeqCst)
+            ));
+            return Ok(());
+        }
+        /*
          * 任何**用户发起**的播放都清掉「原生自动接上一首」的标记。
          *
          * 这个标记是给前端对账用的（前端醒来发现队列下标和它不一致就跟着对齐）。
@@ -3396,9 +3511,17 @@ impl Player {
          */
         self.shared.auto.store(-1, Ordering::SeqCst);
         self.shared.relayed.store(-1, Ordering::SeqCst);
-        /* 前端/用户发起的新一次播放：整轮失败的自愈预算重新给满 */
+        /* 前台 Play 到了：待播目标已兑现，别再让后台重复接管同一个目标 */
+        clear_pending_fields(&self.shared);
+        /*
+         * 前端/用户发起的新一次播放：整轮失败的自愈预算重新给满；同时作废
+         * 所有在飞的 relay 取链（后台接手的那一轮回来也得丢弃，不能顶掉这首）。
+         */
         self.shared.relay_rounds.store(0, Ordering::SeqCst);
         self.shared.relay_cursor.store(usize::MAX, Ordering::SeqCst);
+        self.shared.relay_target.store(usize::MAX, Ordering::SeqCst);
+        self.shared.relay_waiting.store(false, Ordering::SeqCst);
+        self.shared.load_gen.fetch_add(1, Ordering::SeqCst);
         /*
          * 发出去之前就把「最新代号」抬起来：音频线程可能正卡在上一条的建流里，
          * 等它抬头看这一条时，这里已经是最新值——它就能立刻作废。
@@ -3421,18 +3544,63 @@ impl Player {
     /// 前端在队列/音质变化时整份递过来。原生只在「直链表空了」时才用它现场取链，
     /// 平时不碰（前台 JS 自己会补表，配额留给它）。
     pub fn set_chain(&self, payload: crate::srchost::ChainPayload) {
-        if let Ok(mut c) = self.shared.chain.lock() {
+        let sh = &self.shared;
+        let pending_idx = sh.pending_target.load(Ordering::SeqCst);
+        let pending_id = sh.pending_id.lock().map(|g| g.clone()).unwrap_or_default();
+        let relay_idx = sh.relay_target.load(Ordering::SeqCst);
+        let (same, empty, has_pending, has_relay) = {
+            let Ok(mut c) = sh.chain.lock() else { return };
+            let same = same_chain_items(&c, &payload);
+            let empty = payload.items.is_empty();
+            let has_pending = pending_idx != usize::MAX
+                && chain_has_pending(&payload.items, pending_idx, &pending_id);
+            let has_relay = relay_idx != usize::MAX
+                && chain_has_pending(&payload.items, relay_idx, "");
             *c = payload;
+            (same, empty, has_pending, has_relay)
+        };
+        /*
+         * 重复推同一张链（2026-12-25 事故：8061/8064 两次 items=25）：
+         * 什么都不能动。否则会把刚开始的后台 pending 接管 / 在飞 relay 打断。
+         */
+        if same {
+            return;
         }
         /*
-         * 换队列 = 另一条时间线：上一轮挂起的上下曲目标、最近播过的地址
-         * 都按旧下标算的，留着会让「上一曲」跳到新队列里一首不相干的歌。
+         * 空链：可能只是 `clearChain` 之后、新链还没推来的中间态，也可能是
+         * 切后台那一下递到一半。pending / relay_target 都保留，等下一份链；
+         * 真正「换队列作废旧下标」由前端 `clear_pending_target(reset_relay)` 明确做。
          */
-        self.shared.relay_target.store(usize::MAX, Ordering::SeqCst);
-        self.shared.relay_cursor.store(usize::MAX, Ordering::SeqCst);
-        self.shared.relay_rounds.store(0, Ordering::SeqCst);
-        if let Ok(mut v) = self.shared.recent_src.lock() {
-            v.clear();
+        if empty {
+            return;
+        }
+        /* 非空的新链：还包含待播目标就保留；下标/曲目对不上就作废 */
+        if pending_idx != usize::MAX && !has_pending {
+            clear_pending_fields(sh);
+            log_line(&format!(
+                "chain 新队列不含 pending idx={pending_idx} -> 作废待播目标"
+            ));
+        }
+        /* 挂起的上下曲目标同理：仅当新链里仍是同一项才保留，否则清掉并作废在飞 relay */
+        if relay_idx != usize::MAX && !has_relay {
+            reset_relay_targets(sh, true);
+            if let Ok(mut v) = sh.recent_src.lock() {
+                v.clear();
+            }
+            log_line(&format!(
+                "chain 新队列不含 relay idx={relay_idx} -> 清掉挂起目标"
+            ));
+        } else {
+            /*
+             * 新队列的另一条时间线：游标 / 轮数 / 最近地址按旧下标算，作废旧账。
+             * 挂起目标仍在（同下标且同曲）时保留 `relay_target`，在飞 relay 的
+             * `load_gen` 不动——它正取的那一项还是这一首。
+             */
+            sh.relay_cursor.store(usize::MAX, Ordering::SeqCst);
+            sh.relay_rounds.store(0, Ordering::SeqCst);
+            if let Ok(mut v) = sh.recent_src.lock() {
+                v.clear();
+            }
         }
     }
 
@@ -3470,7 +3638,99 @@ impl Player {
         self.shared
             .interrupt_resume
             .store(false, Ordering::SeqCst);
+        /*
+         * 用户暂停：前端交来的待播目标作废，同时作废在飞的 relay 取链
+         * （否则取链线程回来照样发 `Cmd::Play`，pause 之后又自己响起来）。
+         * 同步清一遍是必要的：IPC 命令与音频线程之间还有排队窗口。
+         */
+        clear_pending_fields(&self.shared);
+        self.shared.load_gen.fetch_add(1, Ordering::SeqCst);
         let _ = self.tx.send(Cmd::Pause { hold: true });
+    }
+
+    /*
+     * ---- 原生待播目标（pending）：前端在线取链前同步点名 ----
+     */
+    /// 前端开始在线取链时点名「我要播第 index 首」。
+    ///
+    /// · `epoch` 与 `play_url` 同源，旧轮次的迟到点名直接丢弃；
+    /// · `want=true`（用户点名/自动续播）会把暂停姿态一并纠正：置 `want_play`、
+    ///   清 `pause_at` / `pause_hold_until` / `hold_spent`。用户本来停在暂停态，
+    ///   点歌后立刻锁屏——900ms 的 `HaltForSwitch` 定时器可能跟着 WebView 一起
+    ///   冻住，这时不能再指望它去旧壳里改意图，必须在点名这一刻就改好。
+    /// · `want=false`（暂停态预加载/恢复）只记目标，不动暂停锁，后台不会自动播。
+    pub fn set_pending_target(&self, index: i64, epoch: u64, want: bool, id: String) {
+        let sh = &self.shared;
+        if index < 0 {
+            clear_pending_fields(sh);
+            log_line("pending: cleared by frontend");
+            return;
+        }
+        if epoch > 0 && epoch_stale(sh, epoch) {
+            log_line(&format!(
+                "pending skipped idx={index} ep={epoch} < latest={}",
+                sh.latest_epoch.load(Ordering::SeqCst)
+            ));
+            return;
+        }
+        if epoch > 0 {
+            sh.latest_epoch.fetch_max(epoch, Ordering::SeqCst);
+        }
+        let idx = index as usize;
+        let old_id = sh.pending_id.lock().map(|g| g.clone()).unwrap_or_default();
+        let same_idx = sh.pending_target.load(Ordering::SeqCst) == idx;
+        /* 同下标但换了曲目（两条队列同下标撞车）不算同一个目标，必须重置旧账 */
+        let same = same_idx && (old_id.is_empty() || id.is_empty() || old_id == id);
+        sh.pending_target.store(idx, Ordering::SeqCst);
+        sh.pending_epoch.store(epoch, Ordering::SeqCst);
+        sh.pending_want.store(want, Ordering::SeqCst);
+        sh.pending_at.store(now_ms(), Ordering::SeqCst);
+        if let Ok(mut g) = sh.pending_id.lock() {
+            if !same || !id.is_empty() {
+                *g = id;
+            }
+        }
+        if !same {
+            /*
+             * 新的点名 = 另一条时间线：上一轮挂起的上下曲目标、游标、旧快照里
+             * 的 auto/relayed 都不能再代表「当前第几首」。在飞的 relay 用
+             * `load_gen` 作废——如果它恰好先取完链，迟到结果会被丢掉。
+             */
+            sh.pending_try_at.store(0, Ordering::SeqCst);
+            reset_relay_targets(sh, true);
+        }
+        if want {
+            sh.want_play.store(true, Ordering::SeqCst);
+            *sh.pause_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            sh.pause_hold_until.store(0, Ordering::SeqCst);
+            sh.hold_spent.store(false, Ordering::SeqCst);
+            sh.relay_waiting.store(false, Ordering::SeqCst);
+        }
+        log_line(&format!(
+            "pending set idx={idx} ep={epoch} want={} id={} same={}",
+            want as u8,
+            sh.pending_id.lock().map(|g| g.clone()).unwrap_or_default(),
+            same as u8
+        ));
+    }
+
+    /// 换队列时前端显式清掉旧下标的目标（`clearChain` 配套）。
+    ///
+    /// `reset_relay=true` 同时作废挂起 target / 游标 / 在飞取链与最近播放地址；
+    /// 空链本身不清 pending（见 `set_chain`），所以换队列的「作废」必须由这里
+    /// 明确送达，不能靠 `set_chain` 猜。
+    pub fn clear_pending_target(&self, reset_relay: bool) {
+        clear_pending_fields(&self.shared);
+        if reset_relay {
+            reset_relay_targets(&self.shared, true);
+            if let Ok(mut v) = self.shared.recent_src.lock() {
+                v.clear();
+            }
+        }
+        log_line(&format!(
+            "pending clear reset_relay={}",
+            reset_relay as u8
+        ));
     }
 
     /// 带代号的暂停：迟到的旧暂停作废，接受的暂停把 `latest_epoch` 抬到这一轮。
@@ -3535,6 +3795,8 @@ impl Player {
         self.shared.relay_waiting.load(Ordering::SeqCst)
             || self.shared.relay_inflight.load(Ordering::SeqCst) > 0
             || self.shared.relay_target.load(Ordering::SeqCst) != usize::MAX
+            || (self.shared.pending_target.load(Ordering::SeqCst) != usize::MAX
+                && self.shared.pending_want.load(Ordering::SeqCst))
     }
 
     /// iOS：别的 App 让出音频后，给还在等源的 relay 重新续上静默保活。
@@ -3757,6 +4019,17 @@ impl Player {
          * `Cmd::Play` 会看 `audio_interrupted` 决定要不要重建；`route_flapped`
          * 留给下一轮真正的 resume。
          */
+        /*
+         * 前端点名了一首还在取链（pending）：用户此刻按播放 = 现在就要听这一首，
+         * 绝不能把 `sink` 里停着的**上一首**放出来（卡上是新歌、耳朵里是旧歌）。
+         * 交给音频线程按 pending 目标接管：链就绪就直接 relay，否则保留 pending
+         * 等链 / 后台 tick；`Cmd::Resume` 处理完不会碰旧 sink。
+         */
+        if self.shared.pending_target.load(Ordering::SeqCst) != usize::MAX {
+            crate::srchost::clear_health_cooldown();
+            let _ = self.tx.send(Cmd::Resume);
+            return true;
+        }
         let pending = self.shared.relay_target.load(Ordering::SeqCst);
         if pending != usize::MAX {
             if self.shared.relay_inflight.load(Ordering::SeqCst) > 0 {
@@ -3861,6 +4134,9 @@ impl Player {
     }
 
     pub fn stop(&self) {
+        /* 用户停止：待播目标与在飞取链当场作废，别等音频线程排队 */
+        clear_pending_fields(&self.shared);
+        reset_relay_targets(&self.shared, true);
         let _ = self.tx.send(Cmd::Stop);
     }
     pub fn seek(&self, secs: f64) {
@@ -4002,6 +4278,11 @@ impl Player {
             sleep,
             sleep_track,
             rebuilding: sh.rebuilding.load(Ordering::SeqCst),
+            want: sh.want_play.load(Ordering::SeqCst),
+            pending: match sh.pending_target.load(Ordering::SeqCst) {
+                usize::MAX => -1,
+                i => i as i64,
+            },
         }
     }
 }
@@ -4576,8 +4857,17 @@ const EPOCH_RESET_GRACE_MS: u64 = 4_000;
 fn apply_pause_intent(sh: &Shared, hold: bool) {
     sh.want_play.store(false, Ordering::SeqCst);
     if !hold {
+        /*
+         * 让路（来电 / 别的 App 抢音频）：用户并没有说「别放了」。
+         * pending / relay_waiting / pause_at 一律保留，只是 `want_play=false`
+         * 让后台 pending 接管与状态式保活都暂停——不抢回焦点；系统还回
+         * 音频后 `Cmd::Resume` / `RearmRelayHold` 会把想要播放的意图接回来。
+         */
         return;
     }
+    /* 用户明确按了暂停：前端交来的待播目标作废，在飞的取链也一并停手 */
+    clear_pending_fields(sh);
+    sh.load_gen.fetch_add(1, Ordering::SeqCst);
     sh.relay_waiting.store(false, Ordering::SeqCst);
     /*
      * 用户主动暂停 ≠ 断网等待：快照里的「断网等待」标当场清掉。
@@ -4630,6 +4920,70 @@ const RELAY_NET_RETRY_MAX: usize = 30;
 const RELAY_NET_RETRY_SECS: u64 = 30;
 /// 自愈期间清空音源熔断冷却的最小间隔：给恢复的源重试机会，但不每轮重踩死源。
 const HEALTH_CLEAR_GAP_MS: u64 = 60_000;
+/// 后台待播目标（pending）两轮接管尝试之间的最小间隔。
+///
+/// 链还没推过来 / 音源宿主还没注入时 `relay_dir` 会立刻返回 false；音频线程
+/// 150ms 一拍，不节流会每拍打一次日志、白烧 CPU，也看不清「到底等了多久」。
+const PENDING_RETRY_GAP_MS: u64 = 1_500;
+
+/// 清掉前端交来的待播目标（不影响 relay_target / 正在飞的 relay）。
+fn clear_pending_fields(sh: &Shared) {
+    sh.pending_target.store(usize::MAX, Ordering::SeqCst);
+    sh.pending_epoch.store(0, Ordering::SeqCst);
+    sh.pending_want.store(false, Ordering::SeqCst);
+    sh.pending_at.store(0, Ordering::SeqCst);
+    sh.pending_try_at.store(0, Ordering::SeqCst);
+    if let Ok(mut g) = sh.pending_id.lock() {
+        g.clear();
+    }
+}
+
+/// 换队列时把「按旧下标算的」relay / pending 一并作废。
+///
+/// `bump_gen` = 让还在飞的 relay 取链线程回来时自己丢弃结果。
+fn reset_relay_targets(sh: &Shared, bump_gen: bool) {
+    sh.relay_target.store(usize::MAX, Ordering::SeqCst);
+    sh.relay_cursor.store(usize::MAX, Ordering::SeqCst);
+    sh.relay_rounds.store(0, Ordering::SeqCst);
+    sh.relay_waiting.store(false, Ordering::SeqCst);
+    sh.auto.store(-1, Ordering::SeqCst);
+    sh.relayed.store(-1, Ordering::SeqCst);
+    if bump_gen {
+        sh.load_gen.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// 两份原料链是不是「同一张队列的重复推送」。
+///
+/// 2026-12-25 事故里同一张 25 首的新链被推了两次（队列 effect 一次、切后台
+/// 一次）。第二次若按「换队列」处理，会把刚被后台 pending 接管在飞的 relay
+/// 一枪打死（`relay_target` 被清），音乐就永远加载不出来。
+fn same_chain_items(a: &crate::srchost::ChainPayload, b: &crate::srchost::ChainPayload) -> bool {
+    if a.items.len() != b.items.len() || a.looping != b.looping {
+        return false;
+    }
+    a.items.iter().zip(b.items.iter()).all(|(x, y)| {
+        x.index == y.index
+            && x.id == y.id
+            && x.platform == y.platform
+            && x.title == y.title
+            && x.artist == y.artist
+    })
+}
+
+/// 新链里有没有待播目标那一项；带了 id 就一起核对，防换队列后同下标撞车。
+fn chain_has_pending(
+    items: &[crate::srchost::ChainItem],
+    index: usize,
+    id: &str,
+) -> bool {
+    if index == usize::MAX {
+        return false;
+    }
+    items.iter().any(|it| {
+        it.index == index && (id.is_empty() || it.id.is_empty() || it.id == id)
+    })
+}
 
 /// 曲终兜底：直链表空了，**原生自己现场取链**接下一首。
 ///
@@ -5630,6 +5984,94 @@ fn relay_dir(
         }
     });
     true
+}
+
+/// 后台接管前端交来的待播目标（pending）。
+///
+/// 触发条件（`require_bg=true`：音频线程 tick 用）：
+///   · 不在出声、App 在后台、pending 存在且用户想播（`pending_want && want_play`）；
+///   · 没有在飞 relay、没有别的挂起目标、用户没按暂停（`pause_at` 无值、
+///     `pause_hold_until == 0`）。
+/// `require_bg=false` 给 `Cmd::Resume` 用（用户按播放 = 立即要听，不管前后台）。
+///
+/// 返回 true = `relay_dir` 已接管（后续成功/失败/重试都由 relay 自己的
+/// `relay_fail` / `relay_retry_later` 收口），pending 已清；
+/// 返回 false = 链/宿主/网络还没准备好，pending 保留，带节流等下一次。
+fn try_pending_relay(sh: &Arc<Shared>, tx: &Sender<Cmd>, require_bg: bool) -> bool {
+    let target = sh.pending_target.load(Ordering::SeqCst);
+    if target == usize::MAX {
+        return false;
+    }
+    if !sh.pending_want.load(Ordering::SeqCst) || !sh.want_play.load(Ordering::SeqCst) {
+        return false;
+    }
+    if sh.playing.load(Ordering::SeqCst) {
+        return false;
+    }
+    if require_bg && !sh.app_bg.load(Ordering::SeqCst) {
+        return false;
+    }
+    if sh.relay_inflight.load(Ordering::SeqCst) > 0 {
+        return false;
+    }
+    if sh.relay_target.load(Ordering::SeqCst) != usize::MAX {
+        return false;
+    }
+    if sh
+        .pause_at
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(true)
+    {
+        return false;
+    }
+    if sh.pause_hold_until.load(Ordering::SeqCst) != 0 {
+        return false;
+    }
+    let now = now_ms();
+    let try_at = sh.pending_try_at.load(Ordering::SeqCst);
+    if try_at != 0 && now < try_at {
+        return false;
+    }
+    sh.pending_try_at
+        .store(now.saturating_add(PENDING_RETRY_GAP_MS), Ordering::SeqCst);
+    let id = sh.pending_id.lock().map(|g| g.clone()).unwrap_or_default();
+    let (ready, chain_len) = {
+        let Ok(chain) = sh.chain.lock() else {
+            return false;
+        };
+        (
+            chain_has_pending(&chain.items, target, &id),
+            chain.items.len(),
+        )
+    };
+    if !ready {
+        log_line(&format!(
+            "pending: 链未就绪 idx={target} id={id} chain={chain_len} 保留待重试"
+        ));
+        return false;
+    }
+    log_line(&format!(
+        "pending: 后台接管 idx={target} bg={}",
+        sh.app_bg.load(Ordering::SeqCst) as u8
+    ));
+    /*
+     * `relay_dir(same=true)` 用它当起点来「找**这一首**」而不是下一首。
+     * 先放进去；失败（宿主/脚本/原料缺失）再恢复 MAX，别把别的路挡死。
+     */
+    sh.relay_target.store(target, Ordering::SeqCst);
+    if relay_dir(sh, tx, 0, Dir::Next, true, true) {
+        /* 已交 relay 接管：pending 使命完成，失败自愈由 relay_fail/retry_later 负责 */
+        clear_pending_fields(sh);
+        log_line(&format!("pending: 已交 relay 接管 idx={target}"));
+        true
+    } else {
+        sh.relay_target.store(usize::MAX, Ordering::SeqCst);
+        log_line(&format!(
+            "pending: relay 未接管 idx={target}（链/宿主未就绪）保留待重试"
+        ));
+        false
+    }
 }
 
 /// 一次 relay 失败之后的统一收尾：跳过一首再试 → 全废才置 `ended` + 自愈重试。
@@ -7097,5 +7539,242 @@ mod tests {
         assert!(!sh.playing.load(Ordering::SeqCst));
         assert_eq!(sh.index.load(Ordering::SeqCst), 194, "引擎下标保持旧歌");
         assert!(matches!(rx.try_recv(), Ok(Cmd::HaltForSwitch { .. })));
+    }
+
+    fn chain_payload(items: Vec<ChainItem>) -> ChainPayload {
+        ChainPayload {
+            scripts: vec![],
+            cookies: Default::default(),
+            items,
+            looping: true,
+        }
+    }
+
+    /// 前端在线取链前点名 pending：want=true 要把暂停态一并纠正成「要播」，
+    /// 清掉 pause_at / pause_hold_until / hold_spent，重置旧的 relay 旧账；
+    /// 迟到的旧 epoch 点名不能覆盖新的。
+    #[test]
+    fn set_pending_with_want_fixes_paused_state() {
+        let (p, _rx) = bare_player();
+        let sh = &p.shared;
+        sh.pause_at.lock().unwrap().replace(Instant::now());
+        sh.pause_hold_until.store(now_ms() + 60_000, Ordering::SeqCst);
+        sh.hold_spent.store(true, Ordering::SeqCst);
+        sh.want_play.store(false, Ordering::SeqCst);
+        sh.relay_target.store(3, Ordering::SeqCst);
+        sh.relay_cursor.store(3, Ordering::SeqCst);
+        sh.relay_rounds.store(4, Ordering::SeqCst);
+        sh.relay_waiting.store(true, Ordering::SeqCst);
+        sh.auto.store(2, Ordering::SeqCst);
+        sh.relayed.store(2, Ordering::SeqCst);
+        let gen0 = sh.load_gen.load(Ordering::SeqCst);
+
+        p.set_pending_target(0, 7, true, "tx_0".into());
+        assert_eq!(sh.pending_target.load(Ordering::SeqCst), 0);
+        assert!(sh.pending_want.load(Ordering::SeqCst));
+        assert!(sh.want_play.load(Ordering::SeqCst));
+        assert!(sh.pause_at.lock().unwrap().is_none());
+        assert_eq!(sh.pause_hold_until.load(Ordering::SeqCst), 0);
+        assert!(!sh.hold_spent.load(Ordering::SeqCst));
+        assert!(!sh.relay_waiting.load(Ordering::SeqCst));
+        assert_eq!(sh.relay_target.load(Ordering::SeqCst), usize::MAX);
+        assert_eq!(sh.relay_cursor.load(Ordering::SeqCst), usize::MAX);
+        assert_eq!(sh.relay_rounds.load(Ordering::SeqCst), 0);
+        assert_eq!(sh.auto.load(Ordering::SeqCst), -1);
+        assert_eq!(sh.relayed.load(Ordering::SeqCst), -1);
+        assert!(sh.load_gen.load(Ordering::SeqCst) > gen0);
+        assert_eq!(sh.latest_epoch.load(Ordering::SeqCst), 7);
+
+        /* 迟到的旧代号点名：整条忽略，不能把新目标/新意图改掉 */
+        p.set_pending_target(9, 6, false, "tx_9".into());
+        assert_eq!(sh.pending_target.load(Ordering::SeqCst), 0);
+        assert!(sh.pending_want.load(Ordering::SeqCst));
+    }
+
+    /// want=false（暂停态预加载 / 恢复 noAuto）只记目标，不替用户解暂停锁。
+    #[test]
+    fn set_pending_without_want_keeps_pause_lock() {
+        let (p, _rx) = bare_player();
+        let sh = &p.shared;
+        sh.pause_at.lock().unwrap().replace(Instant::now());
+        sh.want_play.store(false, Ordering::SeqCst);
+        p.set_pending_target(2, 1, false, "tx_2".into());
+        assert_eq!(sh.pending_target.load(Ordering::SeqCst), 2);
+        assert!(!sh.pending_want.load(Ordering::SeqCst));
+        assert!(sh.pause_at.lock().unwrap().is_some());
+        assert!(!sh.want_play.load(Ordering::SeqCst));
+    }
+
+    /// 用户暂停（hold=true）清 pending；让路暂停（hold=false）保留 pending 但
+    /// `want_play=false`，后台 tick 不会被它重新抢回焦点。
+    #[test]
+    fn pause_intent_pending_rules() {
+        let (p, _rx) = bare_player();
+        let sh = &p.shared;
+        p.set_pending_target(0, 3, true, "tx_0".into());
+        apply_pause_intent(sh, false);
+        assert_eq!(sh.pending_target.load(Ordering::SeqCst), 0, "让路不清 pending");
+        assert!(sh.pending_want.load(Ordering::SeqCst));
+        assert!(!sh.want_play.load(Ordering::SeqCst));
+        assert!(sh.pause_at.lock().unwrap().is_none());
+
+        apply_pause_intent(sh, true);
+        assert_eq!(sh.pending_target.load(Ordering::SeqCst), usize::MAX);
+        assert!(!sh.pending_want.load(Ordering::SeqCst));
+        assert!(sh.pause_at.lock().unwrap().is_some());
+    }
+
+    /// 前台 `play_url` 到达：清 pending、作废在飞 relay（抬 load_gen），
+    /// 并且旧代号（迟到）那条一个副作用都不许有。
+    #[test]
+    fn frontend_play_clears_pending_and_stale_play_hurts_nothing() {
+        let (p, rx) = bare_player();
+        let sh = &p.shared;
+        p.set_pending_target(0, 5, true, "tx_0".into());
+        let gen0 = sh.load_gen.load(Ordering::SeqCst);
+        p.play_url("https://example.invalid/a.mp3", 0, 200.0, 0.0, true, 5)
+            .expect("入队成功");
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Play { index: 0, .. })));
+        assert_eq!(sh.pending_target.load(Ordering::SeqCst), usize::MAX);
+        assert!(!sh.pending_want.load(Ordering::SeqCst));
+        assert!(sh.load_gen.load(Ordering::SeqCst) > gen0, "前台 Play 作废在飞 relay");
+        assert_eq!(sh.relay_target.load(Ordering::SeqCst), usize::MAX);
+
+        p.set_pending_target(1, 9, true, "tx_1".into());
+        let gen1 = sh.load_gen.load(Ordering::SeqCst);
+        p.play_url("https://example.invalid/old.mp3", 0, 100.0, 0.0, true, 8)
+            .expect("迟到旧 Play 被静默忽略");
+        assert!(rx.try_recv().is_err(), "迟到旧 Play 不该入队");
+        assert_eq!(sh.pending_target.load(Ordering::SeqCst), 1, "新 pending 不受旧 Play 影响");
+        assert_eq!(sh.load_gen.load(Ordering::SeqCst), gen1);
+    }
+
+    /// `HaltForSwitch` 只是换歌前按住旧歌：不写暂停、不清 pending。
+    #[test]
+    fn halt_for_switch_keeps_pending() {
+        let (p, rx) = bare_player();
+        p.set_pending_target(0, 2, true, "tx_0".into());
+        p.halt_for_switch(3, "load:list");
+        assert!(matches!(rx.try_recv(), Ok(Cmd::HaltForSwitch { .. })));
+        assert_eq!(p.shared.pending_target.load(Ordering::SeqCst), 0);
+        assert!(p.shared.pending_want.load(Ordering::SeqCst));
+    }
+
+    /// `set_chain` 的 pending 生命周期：
+    /// 空链保留；同内容重复推送（8061/8064）原样保留（含在飞 relay）；
+    /// 新链含 pending 下标/曲目保留；不含或同下标换歌则作废。
+    #[test]
+    fn set_chain_preserves_or_invalidates_pending() {
+        let (p, _rx) = bare_player();
+        let sh = &p.shared;
+        p.set_pending_target(0, 4, true, "tx_0".into());
+
+        /* 空链：保留 pending 等新链 */
+        p.set_chain(chain_payload(vec![]));
+        assert_eq!(sh.pending_target.load(Ordering::SeqCst), 0);
+
+        /* 新链包含目标：保留；并让在飞 relay 存活 */
+        let c1 = chain_payload(vec![item(0), item(1), item(2)]);
+        p.set_chain(c1.clone());
+        assert_eq!(sh.pending_target.load(Ordering::SeqCst), 0);
+        sh.relay_target.store(0, Ordering::SeqCst);
+        sh.relay_inflight.store(1, Ordering::SeqCst);
+        sh.relay_rounds.store(2, Ordering::SeqCst);
+        sh.relay_cursor.store(0, Ordering::SeqCst);
+        let gen = sh.load_gen.load(Ordering::SeqCst);
+
+        /* 同内容重复推：pending / relay_target / 在飞计数 / 游标全保留 */
+        p.set_chain(c1);
+        assert_eq!(sh.pending_target.load(Ordering::SeqCst), 0);
+        assert_eq!(sh.relay_target.load(Ordering::SeqCst), 0);
+        assert_eq!(sh.relay_inflight.load(Ordering::SeqCst), 1);
+        assert_eq!(sh.relay_cursor.load(Ordering::SeqCst), 0);
+        assert_eq!(sh.relay_rounds.load(Ordering::SeqCst), 2);
+        assert_eq!(sh.load_gen.load(Ordering::SeqCst), gen);
+
+        /* 新链不含目标下标：pending 与挂起 relay 都作废，在飞 relay 被 gen 作废 */
+        p.set_chain(chain_payload(vec![item(5), item(6)]));
+        assert_eq!(sh.pending_target.load(Ordering::SeqCst), usize::MAX);
+        assert_eq!(sh.relay_target.load(Ordering::SeqCst), usize::MAX);
+        /* 在飞计数由取链线程的 RelayGuard 自己回落；这里被抬高的 load_gen 让它回来即丢 */
+        assert!(sh.load_gen.load(Ordering::SeqCst) > gen);
+        sh.relay_inflight.store(0, Ordering::SeqCst);
+
+        /* 同下标但换了曲目（同 index 不同 id）也要作废 */
+        p.set_pending_target(0, 5, true, "tx_0".into());
+        let mut other = item(0);
+        other.id = "tx_other".into();
+        p.set_chain(chain_payload(vec![other, item(1)]));
+        assert_eq!(sh.pending_target.load(Ordering::SeqCst), usize::MAX);
+    }
+
+    /// 后台 pending 触发条件：满足时按目标调 relay 并清 pending；链未就绪时
+    /// 保留 pending 且节流重试；任何前置条件不满足都不动。
+    #[test]
+    fn pending_background_takeover() {
+        /* 链未就绪：返回 false，pending 保留，写节流时刻 */
+        let (p, rx) = bare_player();
+        let sh = p.shared.clone();
+        sh.pending_target.store(0, Ordering::SeqCst);
+        sh.pending_want.store(true, Ordering::SeqCst);
+        sh.want_play.store(true, Ordering::SeqCst);
+        sh.app_bg.store(true, Ordering::SeqCst);
+        assert!(!try_pending_relay(&sh, &p.tx, true));
+        assert_eq!(sh.pending_target.load(Ordering::SeqCst), 0);
+        assert!(sh.pending_try_at.load(Ordering::SeqCst) > now_ms());
+        assert!(rx.try_recv().is_err());
+
+        /* 节流窗口内：不重复打印/尝试 */
+        assert!(!try_pending_relay(&sh, &p.tx, true));
+
+        /* 前置条件逐个否定 */
+        sh.pending_try_at.store(0, Ordering::SeqCst);
+        sh.pending_want.store(false, Ordering::SeqCst);
+        assert!(!try_pending_relay(&sh, &p.tx, true));
+        sh.pending_want.store(true, Ordering::SeqCst);
+        sh.want_play.store(false, Ordering::SeqCst);
+        assert!(!try_pending_relay(&sh, &p.tx, true));
+        sh.want_play.store(true, Ordering::SeqCst);
+        sh.playing.store(true, Ordering::SeqCst);
+        assert!(!try_pending_relay(&sh, &p.tx, true));
+        sh.playing.store(false, Ordering::SeqCst);
+        sh.app_bg.store(false, Ordering::SeqCst);
+        assert!(!try_pending_relay(&sh, &p.tx, true));
+        sh.app_bg.store(true, Ordering::SeqCst);
+        sh.pause_at.lock().unwrap().replace(Instant::now());
+        assert!(!try_pending_relay(&sh, &p.tx, true));
+        *sh.pause_at.lock().unwrap() = None;
+
+        /* 链路就绪：用 recent_src 现成地址，relay(ready) 直接发 Play 并交棒 */
+        *sh.chain.lock().unwrap() = chain_payload(vec![item(0), item(1)]);
+        sh.recent_src
+            .lock()
+            .unwrap()
+            .push((0, TrackSrc::Url("https://example.invalid/a.mp3".into())));
+        sh.pending_try_at.store(0, Ordering::SeqCst);
+        assert!(try_pending_relay(&sh, &p.tx, true));
+        assert_eq!(sh.pending_target.load(Ordering::SeqCst), usize::MAX);
+        assert_eq!(sh.relay_target.load(Ordering::SeqCst), 0);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::HaltForSwitch { .. })));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Play { index: 0, .. })));
+    }
+
+    /// `resume()`/`stop()`/`clear_pending_target` 的 pending 收口。
+    #[test]
+    fn stop_and_queue_reset_clear_pending() {
+        let (p, rx) = bare_player();
+        let sh = &p.shared;
+        p.set_pending_target(0, 3, true, "tx_0".into());
+        p.stop();
+        assert_eq!(sh.pending_target.load(Ordering::SeqCst), usize::MAX);
+        assert_eq!(sh.relay_target.load(Ordering::SeqCst), usize::MAX);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Stop)));
+
+        p.set_pending_target(1, 4, true, "tx_1".into());
+        sh.relay_target.store(1, Ordering::SeqCst);
+        p.clear_pending_target(true);
+        assert_eq!(sh.pending_target.load(Ordering::SeqCst), usize::MAX);
+        assert_eq!(sh.relay_target.load(Ordering::SeqCst), usize::MAX);
+        assert!(!sh.relay_waiting.load(Ordering::SeqCst));
     }
 }

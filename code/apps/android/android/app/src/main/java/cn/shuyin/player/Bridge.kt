@@ -330,6 +330,23 @@ class Bridge(private val web: WebView) {
             null
         }
         /*
+         * 待播目标（对应 iOS/Rust 的 pending 后台接力）：安卓端 WebView 锁屏时
+         * 不会被整页挂起，且原生没有内嵌 QuickJS 音源宿主、拿不到取链能力，
+         * 后台接力仍由 JS 的 resolvePlayUrl 完成；这里只留痕并回成功，让前端
+         * 统一调用不报错。回前台冻结残值由 JS visibilitychange 收口重试。
+         */
+        "set_pending_target" -> {
+            LockScreen.trace(
+                "pending set idx=${a.optInt("index", -1)} ep=${a.optLong("epoch", 0L)}" +
+                    " want=${a.optBoolean("want", true)} id=${a.optString("id", "")} (js-driven)",
+            )
+            null
+        }
+        "clear_pending_target" -> {
+            LockScreen.trace("pending clear resetRelay=${a.optBoolean("resetRelay", false)}")
+            null
+        }
+        /*
          * `why` 只是日志：排查「自己停下来了」时，光看 `src=frontend pause` 分不清
          * 是「换歌前的按住」（startLoad）、「用户点的那一下」（toggle）还是兜底里的
          * 取消。带上发起方，lock.log 里一眼能对上（2026-11-15 又绕了一轮）。

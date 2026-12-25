@@ -237,6 +237,10 @@ export interface PlayerStateSnapshot {
   pf?: number
   /** 原生正在重建输出流（iOS 拔耳机 / 蓝牙改道 / 被打断后恢复） */
   rebuilding?: boolean
+  /** 原生当前的播放意图（用户/系统是不是要出声） */
+  want?: boolean
+  /** 前端交来的待播目标下标（-1 / 缺省 = 没有；Android 没有这个字段） */
+  pending?: number
 }
 
 export interface ScanProgressPayload {
@@ -386,6 +390,34 @@ export const bridge = {
       autoplay: opts?.autoplay ?? true,
       epoch: opts?.epoch ?? 0,
     })
+  },
+  /**
+   * 在线取链开始前把「我要播第 index 首」同步告诉原生。
+   *
+   * iOS 在锁屏后会冻住 WKWebView，`resolvePlayUrl` 的 promise 回不来；原生靠这份
+   * pending 目标在后台用原料链接力取链（`player.rs::try_pending_relay`）。
+   * `want=false`（暂停态预加载）只记目标，后台不会擅自出声。
+   */
+  async setPendingTarget(
+    index: number,
+    opts?: { epoch?: number; want?: boolean; id?: string },
+  ): Promise<void> {
+    if (!isNative) return
+    try {
+      await invoke('set_pending_target', {
+        index,
+        epoch: opts?.epoch ?? 0,
+        want: opts?.want ?? true,
+        id: opts?.id ?? '',
+      })
+    } catch { /* 桌面/旧原生没有这条命令：不影响正常取链 */ }
+  },
+  /** 换队列 / 作废旧下标时清掉原生待播目标；resetRelay 同时清挂起 relay 与游标。 */
+  async clearPendingTarget(resetRelay = false): Promise<void> {
+    if (!isNative) return
+    try {
+      await invoke('clear_pending_target', { resetRelay })
+    } catch { /* 旧原生没有这条命令 */ }
   },
   /**
    * 暂停 / 续播。

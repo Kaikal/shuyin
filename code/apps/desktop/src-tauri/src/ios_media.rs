@@ -1624,6 +1624,8 @@ fn handle_remote_command(cmd: &str) {
     match cmd {
         "playpause" => toggle_playback(app),
         "prev" | "next" => {
+            /* 这条路径以前不打日志，8140 的 `why=prev` 分不清是用户按的还是这里转发 */
+            crate::append_log(app, &format!("pip.cmd {cmd} -> frontend"));
             let _ = app.emit(
                 "hotkey://action",
                 serde_json::json!({ "id": cmd, "source": "pip" }),

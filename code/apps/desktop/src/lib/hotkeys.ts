@@ -280,6 +280,8 @@ export function useGlobalHotkeys(h: HotkeyHandlers) {
      * 而「接管媒体键」在手机上根本没有入口。
      */
     if (source === 'smtc' && !isAndroid && !isIOS && !mediaOn.current) return
+    /* 切歌来源留痕：8140 那次 `why=prev` 查不到是谁按的（2026-12-25） */
+    if (id === 'prev' || id === 'next') void bridge.trace(`hotkey ${id} source=${source ?? 'key/local'}`)
     switch (id) {
       case 'playpause': fn.playpause(); break
       case 'play': fn.play(); break
