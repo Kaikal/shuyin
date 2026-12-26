@@ -91,6 +91,13 @@ struct ShuyinIslandLive: Widget {
             } minimal: {
                 islandArt(context.state, side: 18, corner: 5)
             }
+            /*
+             * Live Activity 不会仅凭展示内容把点击路由回主 App。
+             * 明确设置默认点击 URL；shuyin scheme 已在 Info.ios.plist 注册。
+             * `player` 不带歌曲参数，前端深链解析会忽略它，不会改歌或触碰播放状态。
+             * 展开态里的 AppIntent 播控按钮不受影响。
+             */
+            .widgetURL(URL(string: "shuyin://player"))
         }
     }
 }
