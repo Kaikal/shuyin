@@ -13,7 +13,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.7.batch46";
+pub const BUILD_TAG: &str = "1.0.7.batch47";
 /// 原生侧跨平台兜底取链（后台 relay / 预取 / 同曲换源共用）
 pub mod altsearch;
 /// 封面小图（原生接歌时给系统卡补封面）
@@ -37,6 +37,9 @@ pub mod sleep;
 pub mod srchost;
 #[cfg(windows)]
 pub mod wallpaper;
+/// Windows 端分享链接协议注册（`shuyin://song?…`，见模块顶部注释）
+#[cfg(windows)]
+pub mod winscheme;
 #[cfg(not(windows))]
 pub(crate) mod wallpaper {
     /// 非 Windows 占位：壁纸嵌入依赖 Win32 WorkerW（详见 wallpaper.rs），
@@ -2868,6 +2871,27 @@ fn flush_cold_open(app: &AppHandle) {
 
 /// 运行期事件：目前只接 Apple 平台的「用疏音打开」。
 ///
+/// Windows 端处理命令行 `--deeplink <url>` 参数（分享链接唤起）。
+///
+/// 注册协议后，系统用 `exe --deeplink "shuyin://song?…"` 拉起应用。两种时机：
+///   · **应用已运行**：系统再启一个进程，被单实例插件拦下并回调，这里把 URL 转交；
+///   · **冷启动**：在 `run()` 里、`app.run` 之前调用一次。
+/// 两处都收，保证点链接一定能把歌送进前端。
+#[cfg(windows)]
+fn handle_deeplink_args(app: &AppHandle, argv: &[String]) {
+    if let Some(i) = argv.iter().position(|a| a == "--deeplink") {
+        if let Some(url) = argv.get(i + 1) {
+            match tauri::Url::parse(url) {
+                Ok(u) => {
+                    stage_deeplink(app, &u);
+                    append_log(app, &format!("deeplink: 命令行收到 {url}"));
+                }
+                Err(e) => append_log(app, &format!("deeplink: --deeplink 解析失败 {url}（{e}）")),
+            }
+        }
+    }
+}
+
 /// Tauri 在 macOS / iOS 上把 openURL 转成 `RunEvent::Opened`，URL 是 `file://`。
 #[allow(unused_variables)]
 fn on_run_event(app: &AppHandle, event: tauri::RunEvent) {
@@ -4337,8 +4361,11 @@ pub fn run() {
     /* 单实例是桌面概念：iOS 上重复启动由系统管理，插件也没有移动端实现 */
     #[cfg(desktop)]
     let builder = builder
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             append_log(app, "single.instance 第二次启动，唤起主窗口");
+            /* 分享链接唤起：系统会带 `--deeplink shuyin://song?…`，转交给主进程 */
+            #[cfg(windows)]
+            handle_deeplink_args(app, argv);
             show_main_window(app);
         }));
 
@@ -5241,6 +5268,19 @@ pub fn run() {
      */
     #[cfg(target_os = "ios")]
     ios_openurl::install();
+
+    /*
+     * Windows：注册 `shuyin://` 协议（HKCU，免管理员），并收冷启动的
+     * `--deeplink` 参数。注册失败（注册表被锁等）只记日志，不阻塞启动。
+     */
+    #[cfg(windows)]
+    {
+        if let Err(e) = winscheme::register() {
+            append_log(app.handle(), &format!("winscheme.register 失败: {e}"));
+        }
+        /* 冷启动点分享链接：命令行参数在此，早于 WebView 就绪，落盘给前端取走 */
+        handle_deeplink_args(app.handle(), &std::env::args().collect::<Vec<_>>());
+    }
 
     app.run(|app_handle, event| on_run_event(app_handle, event));
 }

@@ -88,6 +88,10 @@ windows-sys = { version = "0.60", features = [
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",
 ] }
+# 分享链接唤起：启动时把 `shuyin://` 协议写进 HKCU（用户级，无需管理员），
+# 系统才会把浏览器里点开的 shuyin 链接路由给本应用。裸 windows-sys 写
+# 注册表调用太繁琐，winreg 是薄封装、行为稳定。
+winreg = "0.13"
 # 系统媒体会话（SMTC）：耳机线控 / 蓝牙 AVRCP 按键走的就是它。
 # 只用到 Media + Foundation，版本与 tauri 自己带的 windows 保持一致（0.62），
 # 否则 HWND 这类类型在两边不是同一个，编译期就对不上。

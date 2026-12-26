@@ -1489,5 +1489,76 @@
   })();
 </script>
 
+<!--
+  分享落地页（2026-12-26）：路径 `/s?p=…&id=…&t=歌名&a=歌手`。
+
+  这一步是「链接点开能打开应用」的关键跳板，之前一直缺着——App 端三端
+  （Windows/macOS/iOS/安卓）都已实现接收 `shuyin://song?…` 深链，但落地页
+  从不读参数、也从不跳这个 scheme，于是点了链接只看到下载页，应用纹丝不动。
+
+  做法：解析 query → 拼 `shuyin://song?…` → 尝试拉起应用 → 超时未拉起
+  （说明没装）就补一条「还没装疏音」的下载提示，不让用户以为链接坏了。
+-->
+<script>
+(function () {
+  /* 只认 /s（含尾斜杠 /s/）：这是分享链接的固定路径，别误伤首页 */
+  var path = location.pathname.replace(/\/+$/, '');
+  if (path !== '/s') return;
+
+  var q = new URLSearchParams(location.search);
+  var title = (q.get('t') || '').trim();
+  var artist = (q.get('a') || '').trim();
+  var platform = (q.get('p') || '').trim();
+  var sid = (q.get('id') || '').trim();
+
+  /* 没有歌名没法唤起搜索（deeplink 要求 t 非空）：直接落到下载页 */
+  if (!title) return;
+
+  /* 拼深链：参数和 App 端 deeplink.ts 的解析一一对应，短名不折行 */
+  var dl = 'shuyin://song';
+  var parts = [];
+  if (platform) parts.push('p=' + encodeURIComponent(platform));
+  if (sid) parts.push('id=' + encodeURIComponent(sid));
+  parts.push('t=' + encodeURIComponent(title));
+  if (artist) parts.push('a=' + encodeURIComponent(artist));
+  if (parts.length) dl += '?' + parts.join('&');
+
+  function showDownloadTip() {
+    /* 拉起失败（没装应用）才提示；只提示一次，8 秒后自动淡出，不挡页面 */
+    if (tipShown) return;
+    tipShown = true;
+    var tip = document.createElement('div');
+    tip.style.cssText =
+      'position:fixed;left:0;right:0;bottom:0;z-index:999;' +
+      'background:#141419;color:#f2f2f4;padding:14px 20px;' +
+      'border-top:1px solid rgba(255,255,255,.12);' +
+      'font-size:14px;line-height:1.6;text-align:center;' +
+      'box-shadow:0 -6px 24px rgba(0,0,0,.4);';
+    tip.innerHTML =
+      '<b>还没装疏音</b> · 下载装上后，再点这条链接就能直接播放 · ' +
+      '<a href="#download" style="color:#fd8a6c;text-decoration:underline">去下载</a>';
+    document.body.appendChild(tip);
+    var dl = document.getElementById('download');
+    if (dl) dl.scrollIntoView({ behavior: 'smooth' });
+    setTimeout(function () {
+      tip.style.transition = 'opacity .4s ease';
+      tip.style.opacity = '0';
+      setTimeout(function () { if (tip.parentNode) tip.parentNode.removeChild(tip); }, 450);
+    }, 8000);
+  }
+  var tipShown = false;
+
+  /* 用 location.href 跳 scheme：装上应用的系统会立刻拉起并离开本页；
+     没装时停留在本页，超时后补下载提示。1.2s 足够覆盖正常唤起。 */
+  try {
+    window.location.href = dl;
+  } catch (e) {
+    showDownloadTip();
+    return;
+  }
+  setTimeout(showDownloadTip, 1200);
+})();
+</script>
+
 </body>
 </html>

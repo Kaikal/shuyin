@@ -158,6 +158,11 @@ export function platformLink(
  *
  * 参数尽量短（微信会把长链接折行、截断）：
  *   p=平台  id=平台内 id  t=歌名  a=歌手  c=封面  u=原平台链接（落地页里「在原平台打开」用）
+ *
+ * `t`/`a` 必须非空：落地页靠 `t`（歌名）唤起 App 搜索播放，`t` 为空时
+ * `deeplink.ts` 的 `parseDeeplink` 直接返回 null 不播。从本地文件（没读出
+ * 标签）或某些入口分享时 `t.title` 可能是空串，这里用 `song.name` 兜底，
+ * 保证发出去的链接永远带歌名（2026-12-26 用户反馈：iPhone 分享链接 `t=` 为空）。
  */
 export function shareLink(
   t: { title: string; artist: string },
@@ -168,8 +173,11 @@ export function shareLink(
   if (song?.source) u.searchParams.set('p', song.source)
   const sid = ((song?.songmid || song?.id) ?? '').trim()
   if (sid) u.searchParams.set('id', sid)
-  u.searchParams.set('t', t.title)
-  if (t.artist) u.searchParams.set('a', t.artist)
+  /* 歌名兜底：t.title 为空时用平台歌名，歌手同理（singer 可能是数组） */
+  const title = (t.title || song?.name || '').trim()
+  u.searchParams.set('t', title)
+  const artist = (t.artist || song?.singer?.[0] || '').trim()
+  if (artist) u.searchParams.set('a', artist)
   if (song?.img) u.searchParams.set('c', song.img)
   const pl = platformLink(song, t)
   if (pl) u.searchParams.set('u', pl.url)
