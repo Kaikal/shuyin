@@ -13,7 +13,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.7.batch47";
+pub const BUILD_TAG: &str = "1.0.7.batch48";
 /// 原生侧跨平台兜底取链（后台 relay / 预取 / 同曲换源共用）
 pub mod altsearch;
 /// 封面小图（原生接歌时给系统卡补封面）
@@ -4365,7 +4365,7 @@ pub fn run() {
             append_log(app, "single.instance 第二次启动，唤起主窗口");
             /* 分享链接唤起：系统会带 `--deeplink shuyin://song?…`，转交给主进程 */
             #[cfg(windows)]
-            handle_deeplink_args(app, argv);
+            handle_deeplink_args(app, &argv);
             show_main_window(app);
         }));
 

@@ -18,9 +18,12 @@
 //! `%1` 是系统把整条 `shuyin://song?p=…&t=…` 原样传给进程的占位符，
 //! 命令行收到后交给 `stage_deeplink` 落盘，前端取走搜索播放。
 
+use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::process;
+
+use winreg::enums::HKEY_CURRENT_USER;
+use winreg::RegKey;
 
 /// 协议名，与前端 `deeplink.ts` / 落地页跳转一致。
 pub const SCHEME: &str = "shuyin";
@@ -35,29 +38,30 @@ pub fn register() -> Result<(), String> {
     let exe_str = format!("\"{}\"", exe.display());
     let cmd = format!("{exe_str} --deeplink \"%1\"");
 
-    winreg::Registry::current_user()
-        .create_key(format!("Software\\Classes\\{SCHEME}"))
-        .and_then(|k| {
-            /* 显示名：点开链接时系统可能用它做文案 */
-            k.set_value("", &format!("疏音分享链接"))?;
-            k.set_value("URL Protocol", &"")?;
-            Ok(())
-        })
-        .and_then(|_| {
-            let k = winreg::Registry::current_user()
-                .create_key(format!("Software\\Classes\\{SCHEME}\\shell\\open\\command"))?;
-            k.set_value("", &cmd)?;
-            Ok(())
-        })
-        .map_err(|e| format!("注册 {SCHEME}:// 协议失败: {e}"))?;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+
+    /* 协议根键：显示名 + URL Protocol 标记（后者告诉系统这是个可调起的协议） */
+    let (key, _disp) = hkcu
+        .create_subkey(format!("Software\\Classes\\{SCHEME}"))
+        .map_err(|e| format!("创建 {SCHEME} 协议键失败: {e}"))?;
+    key.set_value("", &"疏音分享链接")
+        .map_err(|e| format!("写协议显示名失败: {e}"))?;
+    key.set_value("URL Protocol", &"")
+        .map_err(|e| format!("写 URL Protocol 失败: {e}"))?;
+
+    /* 打开命令：系统把整条 URL 作为 %1 传给本进程 */
+    let (cmd_key, _disp2) = hkcu
+        .create_subkey(format!("Software\\Classes\\{SCHEME}\\shell\\open\\command"))
+        .map_err(|e| format!("创建 open command 键失败: {e}"))?;
+    cmd_key
+        .set_value("", &cmd)
+        .map_err(|e| format!("写 open command 失败: {e}"))?;
 
     Ok(())
 }
 
 /// 取当前进程 exe 的绝对路径。
 fn self_exe() -> Result<PathBuf, String> {
-    match fs::canonicalize(process::current_exe().as_ref()) {
-        Ok(p) => Ok(p),
-        Err(e) => Err(format!("取进程 exe 路径失败: {e}")),
-    }
+    let exe = env::current_exe().map_err(|e| format!("取进程 exe 路径失败: {e}"))?;
+    fs::canonicalize(&exe).map_err(|e| format!("解析进程 exe 路径失败: {e}"))
 }

@@ -1041,7 +1041,7 @@ dependencies = [
  "rustc_version",
  "toml 1.1.8+spec-1.1.0",
  "vswhom",
- "winreg",
+ "winreg 0.56.0",
 ]
 
 [[package]]
@@ -3906,6 +3906,7 @@ dependencies = [
  "walkdir",
  "windows 0.62.2",
  "windows-sys 0.60.2",
+ "winreg 0.13.0",
 ]
 
 [[package]]
@@ -5806,6 +5807,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23b97319f7b8343df12cc98938e5c3eb436064524c8d2b4e30a1d3a36eecdf81"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "winreg"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bdedba0200824e057b40a681eddf9d32457da9aa3fc8e16655d8cc20165d47a0"
+dependencies = [
+ "cfg-if",
+ "winapi",
 ]
 
 [[package]]
