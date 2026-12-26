@@ -1081,13 +1081,23 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
   /** 文字版：歌名 - 歌手 / 专辑 / 原平台链接 / 落款 + 官网 */
   const doShareText = async () => {
     if (!t) return
-    const text = shareLines(t, effectiveSong(t.id))
     try {
-      if (await bridge.shareText({ text, title: t.title, chooser: '分享歌曲' })) return
-    } catch {
-      /* 面板起不来：直接退回复制。不再额外弹错误提示——一次点击只出一条通知 */
+      void bridge.trace(`share text start "${t.title}"`)
+      const text = shareLines(t, effectiveSong(t.id))
+      try {
+        if (await bridge.shareText({ text, title: t.title, chooser: '分享歌曲' })) {
+          void bridge.trace('share text: native panel ok')
+          return
+        }
+        void bridge.trace('share text: no native panel, fallback copy')
+      } catch (e) {
+        void bridge.trace(`share text: native failed ${e instanceof Error ? e.message : e}, fallback copy`)
+      }
+      await copyShareText(text)
+    } catch (e) {
+      void bridge.trace(`share text: render failed ${e instanceof Error ? e.message : e}`)
+      toast(e instanceof Error ? e.message : '分享失败', { bad: true })
     }
-    await copyShareText(text)
   }
 
   /**
@@ -1106,6 +1116,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
     if (!t || sharingCard) return
     setSharingCard(true)
     try {
+      void bridge.trace(`share card start "${t.title}"`)
       const song = effectiveSong(t.id)
       const dataUrl = await renderShareCard({
         title: t.title,
@@ -1117,23 +1128,34 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
       })
       const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1)
       const text = shareLines(t, song)
+      void bridge.trace(`share card rendered "${t.title}" b64=${Math.round(b64.length / 1024)}KB`)
       if (bridge.isDesktop) {
         /* 桌面：卡片落盘下载目录，文字复制。saveImage 失败（目录不可写等）
            就退回只复制文字，不让用户看到「点了没反应」。 */
         try {
           const saved = await bridge.saveImage(b64, `shuyin-${t.title}.png`)
+          void bridge.trace(`share card saved ${saved}`)
           toast(`卡片已保存：${saved}`, { ok: true })
-        } catch {
+        } catch (e) {
+          void bridge.trace(`share card save failed ${e instanceof Error ? e.message : e}, fallback copy`)
           await copyShareText(text)
         }
         return
       }
       /* 卡片走到这里已经画成了，失败只会出在原生那一侧（面板没弹出来 / 主线程没接住）。
        * 不再把错误抛出去吓用户：退回复制文字，这一次点击永远有结果。 */
-      const ok = await bridge.shareImage({ b64, text }).catch(() => false)
-      if (ok) return
+      const ok = await bridge.shareImage({ b64, text }).catch(e => {
+        void bridge.trace(`share card native failed ${e instanceof Error ? e.message : e}`)
+        return false
+      })
+      if (ok) {
+        void bridge.trace('share card: native panel ok')
+        return
+      }
+      void bridge.trace('share card: no native panel, fallback copy')
       await copyShareText(text)
     } catch (e) {
+      void bridge.trace(`share card failed ${e instanceof Error ? e.message : e}`)
       toast(e instanceof Error ? e.message : '卡片生成失败', { bad: true })
     } finally {
       setSharingCard(false)

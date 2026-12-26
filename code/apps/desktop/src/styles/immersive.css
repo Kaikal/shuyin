@@ -367,10 +367,16 @@
   width: fit-content;
   max-width: 100%;
   margin-inline: auto;
-  background: rgba(5, 6, 10, 0.42);
+  /*
+   * 顶部这一排要"存在但不抢眼"（2026-12-26 用户反馈样式丑、抢眼）。
+   * 原来底板是 0.42 深的深色胶囊 + 重投影 + 0.09 的内描边，在封面糊图背景上
+   * 形成一块很突出的深色块。这里整体降对比：底板更透、投影更轻、描边更淡，
+   * 让它融进背景，但仍保留一层毛玻璃让四颗按钮与歌词/进度条分得开。
+   */
+  background: rgba(5, 6, 10, 0.26);
   box-shadow:
-    0 14px 30px rgba(0, 0, 0, 0.36),
-    inset 0 0 0 1px rgba(255, 255, 255, 0.09);
+    0 6px 18px rgba(0, 0, 0, 0.22),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.06);
   /* 弹出层要压在歌词 / 进度条上面 */
   position: relative;
   z-index: 6;
@@ -461,10 +467,10 @@
   border-color: transparent;
   background: transparent;
 }
-.imm-tools .imm-tool:hover { background: rgba(255, 255, 255, 0.09); }
+.imm-tools .imm-tool:hover { background: rgba(255, 255, 255, 0.07); }
 .imm-tools .imm-tool[aria-pressed='true'] {
   border-color: transparent;
-  background: var(--sy-accent-a20);
+  background: var(--sy-accent-a16);
 }
 /* 工具带里的芯片比顶部那些更「平」一点，跟播放控制是一家人 */
 .imm-tools .imm-chip {

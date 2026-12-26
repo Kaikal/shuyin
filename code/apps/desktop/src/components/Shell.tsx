@@ -1255,20 +1255,28 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
 
   const doShareText = useCallback(async (t: LocalTrack) => {
     if (!t) return
-    const lines = shareLines(t)
-    if (isDesktop) {
-      /* 桌面直接复制到剪贴板（原生写，Tauri/WebView 都支持） */
-      await copyShareText(lines)
-    } else {
-      /* 移动端走系统分享面板（iOS / 安卓原生），失败再回退复制 */
-      const ok = await bridge.shareText({ text: lines, title: t.title, chooser: '分享歌曲' }).catch(() => false)
-      if (!ok) await copyShareText(lines)
+    try {
+      void bridge.trace(`share text start "${t.title}"`)
+      const lines = shareLines(t)
+      if (isDesktop) {
+        /* 桌面直接复制到剪贴板（原生写，Tauri/WebView 都支持） */
+        await copyShareText(lines)
+        void bridge.trace('share text: desktop copy done')
+      } else {
+        /* 移动端走系统分享面板（iOS / 安卓原生），失败再回退复制 */
+        const ok = await bridge.shareText({ text: lines, title: t.title, chooser: '分享歌曲' }).catch(() => false)
+        if (!ok) await copyShareText(lines)
+        void bridge.trace(`share text: mobile panel ${ok ? 'ok' : 'fallback copy'}`)
+      }
+    } catch (e) {
+      void bridge.trace(`share text failed ${e instanceof Error ? e.message : e}`)
     }
   }, [copyShareText])
 
   const doShareCard = useCallback(async (t: LocalTrack) => {
     if (!t) return
     try {
+      void bridge.trace(`share card start "${t.title}"`)
       const song = effectiveSong(t.id)
       const dataUrl = await renderShareCard({
         title: t.title,
@@ -1280,19 +1288,27 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
       })
       const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1)
       const text = shareLines(t, song)
+      void bridge.trace(`share card rendered "${t.title}" b64=${Math.round(b64.length / 1024)}KB`)
       if (isDesktop) {
         /* 桌面：卡片存到下载目录，文字复制到剪贴板；存图失败就退回只复制 */
         try {
           const saved = await bridge.saveImage(b64, `shuyin-${t.title}.png`)
+          void bridge.trace(`share card saved ${saved}`)
           showToast(`卡片已保存：${saved}`)
-        } catch {
+        } catch (e) {
+          void bridge.trace(`share card save failed ${e instanceof Error ? e.message : e}, fallback copy`)
           await copyShareText(text)
         }
       } else {
-        const ok = await bridge.shareImage({ b64, text: shareLines(t, song) }).catch(() => false)
+        const ok = await bridge.shareImage({ b64, text: shareLines(t, song) }).catch(e => {
+          void bridge.trace(`share card native failed ${e instanceof Error ? e.message : e}`)
+          return false
+        })
         if (!ok) await copyShareText(shareLines(t, song))
+        void bridge.trace(`share card: mobile panel ${ok ? 'ok' : 'fallback copy'}`)
       }
     } catch (e) {
+      void bridge.trace(`share card failed ${e instanceof Error ? e.message : e}`)
       toast(e instanceof Error ? e.message : '卡片生成失败', { bad: true })
     }
   }, [copyShareText, showToast])
