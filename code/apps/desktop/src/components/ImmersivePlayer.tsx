@@ -10,7 +10,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { fmtTime, type LocalTrack } from '@shuyin/core'
 import { bridge } from '../lib/bridge'
-import { renderShareCard, shareLines } from '../lib/shareCard'
+import { renderShareCard, shareLines, shareLink } from '../lib/shareCard'
 import { isAndroid, onNative } from '../lib/native/android'
 import { isIOS } from '../lib/shellMode'
 import { useShell } from '../lib/shellMode'
@@ -1100,6 +1100,18 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
     }
   }
 
+  /** 桌面端直接打开分享落地页，避免用户需要先粘贴链接到浏览器。 */
+  const openShareLink = async () => {
+    if (!t) return
+    try {
+      const url = shareLink(t, effectiveSong(t.id))
+      await bridge.invoke('open_url', { url })
+      setShareOpen(false)
+    } catch {
+      toast('分享页打开失败', { bad: true })
+    }
+  }
+
   /**
    * 卡片图：封面 + 歌名 + 歌手 + 官网二维码。
    *
@@ -1130,12 +1142,16 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
       const text = shareLines(t, song)
       void bridge.trace(`share card rendered "${t.title}" b64=${Math.round(b64.length / 1024)}KB`)
       if (bridge.isDesktop) {
-        /* 桌面：卡片落盘下载目录，文字复制。saveImage 失败（目录不可写等）
-           就退回只复制文字，不让用户看到「点了没反应」。 */
+        /* 桌面：图片保存到下载目录，同时复制配套文字和链接。 */
         try {
           const saved = await bridge.saveImage(b64, `shuyin-${t.title}.png`)
           void bridge.trace(`share card saved ${saved}`)
-          toast(`卡片已保存：${saved}`, { ok: true })
+          try {
+            await navigator.clipboard.writeText(text)
+            toast('图片已保存，分享信息已复制', { ok: true })
+          } catch {
+            toast(`图片已保存：${saved}`, { ok: true })
+          }
         } catch (e) {
           void bridge.trace(`share card save failed ${e instanceof Error ? e.message : e}, fallback copy`)
           await copyShareText(text)
@@ -2852,22 +2868,21 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
             onClick: () => void doShareCard(),
           }] : [{
             id: 'card',
-            label: sharingCard ? '正在生成卡片…' : '生成图片卡片（存到下载目录）',
+            label: sharingCard ? '正在生成卡片…' : '保存图片卡片并复制分享信息',
             disabled: sharingCard,
             onClick: () => void doShareCard(),
           }]),
           {
             id: 'text',
             /* 链接一律是我们自己的落地页（见 shareLink）：标签不再点平台名 */
-            label: '分享文字（链接可直接打开 App）',
+            label: bridge.isDesktop ? '复制分享信息' : '分享文字',
             onClick: () => void doShareText(),
           },
-          /* 桌面上「分享文字」本来就落到复制，这一行只是把结果说明白 */
-          ...(isAndroid || isIOS ? [] : [{
-            id: 'hint',
-            label: '桌面版没有系统分享面板：卡片存下载目录，文字走复制',
-            disabled: true,
-          }]),
+          ...(!isAndroid && !isIOS ? [{
+            id: 'open-link',
+            label: '打开分享页',
+            onClick: () => void openShareLink(),
+          }] : []),
         ]}
         onClose={() => setShareOpen(false)}
       />

@@ -1529,22 +1529,26 @@
     tipShown = true;
     var tip = document.createElement('div');
     tip.style.cssText =
-      'position:fixed;left:0;right:0;bottom:0;z-index:999;' +
-      'background:#141419;color:#f2f2f4;padding:14px 20px;' +
-      'border-top:1px solid rgba(255,255,255,.12);' +
-      'font-size:14px;line-height:1.6;text-align:center;' +
-      'box-shadow:0 -6px 24px rgba(0,0,0,.4);';
+      'position:fixed;left:16px;right:16px;bottom:16px;z-index:999;' +
+      'max-width:680px;margin:auto;background:#17191f;color:#f2f2f4;padding:16px 18px;' +
+      'border:1px solid rgba(255,255,255,.14);border-radius:14px;' +
+      'font-size:14px;line-height:1.5;text-align:left;' +
+      'box-shadow:0 8px 32px rgba(0,0,0,.38);display:flex;align-items:center;gap:14px;flex-wrap:wrap;';
     tip.innerHTML =
-      '<b>还没装疏音</b> · 下载装上后，再点这条链接就能直接播放 · ' +
-      '<a href="#download" style="color:#fd8a6c;text-decoration:underline">去下载</a>';
+      '<span style="flex:1;min-width:180px"><b>用疏音播放这首歌</b><br>' +
+      '<span style="color:#aaa">如果应用没有自动打开，请点右侧按钮。</span></span>' +
+      '<button type="button" id="open-shuyin" style="border:0;border-radius:9px;padding:9px 14px;' +
+      'background:#fd8a6c;color:#17191f;font-family:inherit;font-size:14px;font-weight:600;cursor:pointer">打开疏音</button>' +
+      '<a href="#download" style="color:#c6c6ce;text-decoration:underline">下载</a>';
     document.body.appendChild(tip);
-    var dl = document.getElementById('download');
-    if (dl) dl.scrollIntoView({ behavior: 'smooth' });
+    document.getElementById('open-shuyin').addEventListener('click', function () {
+      window.location.href = dl;
+    });
     setTimeout(function () {
       tip.style.transition = 'opacity .4s ease';
       tip.style.opacity = '0';
       setTimeout(function () { if (tip.parentNode) tip.parentNode.removeChild(tip); }, 450);
-    }, 8000);
+    }, 30000);
   }
   var tipShown = false;
 
