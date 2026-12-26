@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+		注册 `shuyin://` 自定义 URL scheme（分享链接唤起）。
+
+		为什么必须有这一节（2026-12-26 用户反馈「iPhone 端分享链接打不开应用」）：
+		App 端的深链接收逻辑（`ios_openurl.rs` + `lib.rs` 的 `stage_deeplink`）早就写全了，
+		但 iOS 系统只有从 Info.plist 的 `CFBundleURLTypes` 里看到某个 scheme，才会把
+		`shuyin://song?…` 这类链接路由给这个 App。此前从没声明过，系统找不到能处理
+		`shuyin://` 的应用，点链接就只能跳到浏览器提示「无法打开」。
+
+		Tauri v2 在 iOS 上只能在配置里静态声明 scheme（运行时无法动态注册），
+		它会自动把 `src-tauri/Info.ios.plist` 合并进生成的 Info.plist，所以在这里声明即可。
+
+		`CFBundleURLName` 用 bundle identifier 反斜杠形式；`CFBundleURLSchemes` 列出
+		本 App 处理的所有 scheme，与 `deeplink.ts` / 落地页跳转保持一致。
+	-->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>cn.shuyin.player</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>shuyin</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>
