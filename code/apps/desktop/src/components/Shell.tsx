@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { fmtTime, nextIndex, prevIndex, type LocalTrack } from '@shuyin/core'
 import { usePlayer } from '../lib/PlayerProvider'
-import { isOnlineTrack, qualityChoicesFor, qualityLabel } from '../lib/online'
+import { isOnlineTrack, qualityChoicesFor, qualityLabel, effectiveSong } from '../lib/online'
 import { ChipMenu } from './ChipMenu'
 import { useTheme } from '../lib/ThemeProvider'
 import { useShell } from '../lib/shellMode'
@@ -14,13 +14,17 @@ import { lyricAt, loadLyrics } from '../lib/lyrics'
 import { Cover } from './Cover'
 import { ActionSheet } from './ActionSheet'
 import { AddToPlaylistDialog } from './AddToPlaylistDialog'
+import { ContextMenu, type MenuItem } from './ContextMenu'
 import { useDownloads } from '../lib/DownloadsProvider'
 import { consumeLongPress, longPressProps } from '../lib/longPress'
 import { useFavs, favRecOf } from '../lib/favTracks'
+import { renderShareCard, shareLines } from '../lib/shareCard'
+import { toast } from '../lib/toast'
+import { isDesktop, isTauri, bridge } from '../lib/bridge'
 import {
-  IconChevronLeft, IconChevronUp, IconClose, IconCog, IconDesktopLyric, IconDownloads, IconGrip, IconHeart, IconHeartFilled, IconInfo, IconMore, IconMusicNote, IconNext,
+  IconChevronLeft, IconChevronUp, IconClose, IconCog, IconDesktopLyric, IconDownloads, IconGrip, IconHeart, IconHeartFilled, IconInfo, IconLyric, IconMore, IconMusicNote, IconNext,
   IconPause, IconPlay, IconPlaylist, IconPrev, IconQueue, IconRepeat, IconRepeatAll, IconSearch,
-  IconShuffle, IconSliders, IconUser, IconVolume, IconVolumeLow, IconVolumeMute,
+  IconShuffle, IconSliders, IconUser, IconVolume, IconVolumeLow, IconVolumeMute, IconShare,
 } from './icons'
 
 /* ------------------------------------------------------------------ */
@@ -777,7 +781,7 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
   const cur = p.current
   const favs = useFavs()
   const listRef = useRef<HTMLDivElement>(null)
-  const [toast, setToast] = useState<{ text: string; undo?: () => void } | null>(null)
+  const [toastMsg, setToastMsg] = useState<{ text: string; undo?: () => void } | null>(null)
   /** 排序态（设计稿 07）：标题右侧「排序 / 完成」，行尾露出拖动手柄 */
   const [sorting, setSorting] = useState(false)
 
@@ -798,6 +802,8 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
   const [removedTop, setRemovedTop] = useState<Map<string, number>>(new Map())
   /** 行内「⋯」/ 长按弹出的底部动作面板（和曲库长按菜单同一套形态） */
   const [sheet, setSheet] = useState<{ t: typeof q[number]; i: number } | null>(null)
+  /** 队列行右键菜单（2026-12-26 用户反馈：右键应该弹菜单，不该直接播放） */
+  const [ctx, setCtx] = useState<{ x: number; y: number; t: typeof q[number]; i: number } | null>(null)
   /** 「加入歌单」弹窗要处理的曲目 id */
   const [addTo, setAddTo] = useState<string[] | null>(null)
   const dl = useDownloads()
@@ -869,9 +875,9 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
   }
 
   const showToast = useCallback((text: string, undo?: () => void) => {
-    setToast({ text, undo })
+    setToastMsg({ text, undo })
     window.clearTimeout(toastTimer.current)
-    toastTimer.current = window.setTimeout(() => setToast(null), 5000)
+    toastTimer.current = window.setTimeout(() => setToastMsg(null), 5000)
   }, [])
 
   const applyFlip = useCallback(() => {
@@ -1083,6 +1089,18 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
    * 从那里起手才不会被抢走。
    */
   const onPointerDown = (e: React.PointerEvent) => {
+    /*
+     * **鼠标右键不进拖动流程**（2026-12-26 用户反馈：Windows 端播放列表里
+     * 鼠标右键会变成播放当前歌曲）。
+     *
+     * 根因：这个 pointerdown 是**整列表**的拖动起手点，以前不区分按键——
+     * 右键的 pointerdown 也照建 dragRef，松手时判定成「没移动 = 点击」，
+     * 直接 `p.playList` 把这首播了。右键的 contextmenu 事件在 pointerdown
+     * 之后才来，播放已经发生，菜单永远没机会弹。
+     *
+     * 触摸指针的 button 恒为 0，只有鼠标才有非 0 的按键，按 pointerType 过滤。
+     */
+    if (e.pointerType === 'mouse' && e.button !== 0) return
     if (phone && !sorting) return
     const el = e.target as HTMLElement
     if (el.closest('.q-rm') || el.closest('.q-acts')) return
@@ -1215,6 +1233,88 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
     showToast(on ? '已收藏' : '已取消收藏')
   }, [favs.toggle, showToast])
 
+  /* ------------------------------------------------------------------ *
+   * 桌面分享（2026-12-26 用户反馈 Windows 端没有分享功能）。
+   *
+   * 桌面没有系统分享面板（iOS / 安卓走原生面板，见 ios_share.rs / Bridge.kt）。
+   * 这里两步走：
+   *   1. 把分享内容复制到剪贴板（原生剪贴板，`invoke('share_text')` 在非移动
+   *      端虽然返回 false，但前端已先写入剪贴板，保证点击一定有结果）；
+   *   2. 生成一张卡片图存到下载目录，方便用户手动打开或发送。
+   * 不在桌面端调用 `bridge.shareText`/`shareImage`（它们会返回 false 回退复制，
+   * 但会多等一次 IPC 往返）。直接本地处理更省、更可控。
+   * ------------------------------------------------------------------ */
+  const copyShareText = useCallback(async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      showToast('已复制歌曲分享信息', undefined)
+    } catch {
+      showToast('复制失败', undefined)
+    }
+  }, [showToast])
+
+  const doShareText = useCallback(async (t: LocalTrack) => {
+    if (!t) return
+    const lines = shareLines(t)
+    if (isDesktop) {
+      /* 桌面直接复制到剪贴板（原生写，Tauri/WebView 都支持） */
+      await copyShareText(lines)
+    } else {
+      /* 移动端走系统分享面板（iOS / 安卓原生），失败再回退复制 */
+      const ok = await bridge.shareText({ text: lines, title: t.title, chooser: '分享歌曲' }).catch(() => false)
+      if (!ok) await copyShareText(lines)
+    }
+  }, [copyShareText])
+
+  const doShareCard = useCallback(async (t: LocalTrack) => {
+    if (!t) return
+    try {
+      const song = effectiveSong(t.id)
+      const dataUrl = await renderShareCard({
+        title: t.title,
+        artist: t.artist,
+        album: t.album,
+        cover: t.cover,
+        img: song?.img,
+        song,
+      })
+      const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1)
+      const text = shareLines(t, song)
+      if (isDesktop) {
+        /* 桌面：卡片存到下载目录，文字复制到剪贴板；存图失败就退回只复制 */
+        try {
+          const saved = await bridge.saveImage(b64, `shuyin-${t.title}.png`)
+          showToast(`卡片已保存：${saved}`)
+        } catch {
+          await copyShareText(text)
+        }
+      } else {
+        const ok = await bridge.shareImage({ b64, text: shareLines(t, song) }).catch(() => false)
+        if (!ok) await copyShareText(shareLines(t, song))
+      }
+    } catch (e) {
+      toast(e instanceof Error ? e.message : '卡片生成失败', { bad: true })
+    }
+  }, [copyShareText, showToast])
+
+  /** 队列行右键菜单项（2026-12-26 用户反馈：右键应该弹菜单） */
+  const queueMenu = useCallback((t: LocalTrack, i: number): MenuItem[] => [
+    { id: 'play', label: '播放', icon: <IconPlay width={14} height={14} />, onSelect: () => p.playList(q, i) },
+    { id: 'next', label: '下一首播放', icon: <IconNext width={14} height={14} />, onSelect: () => { p.addToQueue(t, 'next'); showToast('已设为下一首播放') } },
+    { id: 'queue', label: '加入播放列表', icon: <IconPlaylist width={14} height={14} />, onSelect: () => { p.addToQueue(t, 'end') } },
+    { id: 'fav', label: favs.has(t.id) ? '取消收藏' : '收藏', icon: favs.has(t.id) ? <IconHeartFilled width={14} height={14} /> : <IconHeart width={14} height={14} />, onSelect: () => { void favToggleOf(t) } },
+    { id: 'd1', label: '', divider: true, onSelect: () => {} },
+    { id: 'addpl', label: '加入歌单…', icon: <IconMusicNote width={14} height={14} />, onSelect: () => setAddTo([t.id]) },
+    { id: 'dl', label: '下载', icon: <IconDownloads width={14} height={14} />, disabled: !isOnlineTrack(t), onSelect: () => { dl.download(t); showToast('已开始下载') } },
+    {
+      id: 'share', label: '分享', icon: <IconShare width={14} height={14} />,
+      onSelect: () => { void doShareText(t) },
+    },
+    { id: 'd2', label: '', divider: true, onSelect: () => {} },
+    { id: 'copy', label: '复制歌曲信息', icon: <IconLyric width={14} height={14} />, onSelect: () => { void navigator.clipboard?.writeText(`${t.title} - ${t.artist}`) } },
+    { id: 'rm', label: '从队列移除', danger: true, icon: <IconClose width={14} height={14} />, onSelect: () => removeAt(t.id) },
+  ], [p.playList, p.addToQueue, q, favs, favToggleOf, dl, showToast, doShareText, removeAt])
+
   const total = q.reduce((n, t) => n + t.duration, 0)
   const curId = cur?.id
   const favIds = favs.ids
@@ -1243,6 +1343,17 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
            补发的 click 要吞掉，否则长按完顺手把这首播了。
            排序态要关掉：那会儿长按是在拖行，弹面板等于把拖动打断 */
         {...(phone && !sorting ? longPressProps(() => setSheet({ t, i })) : {})}
+        /*
+         * 鼠标右键弹出行菜单（2026-12-26 用户反馈：Windows 端右键应该弹菜单，
+         * 不该直接播放）。React 合成 MouseEvent 没有 pointerType，用 button
+         * 判定：鼠标右键 button 恒为 2，触摸长按补发的 contextmenu 是 0/-1，
+         * 只有鼠标才弹。
+         */
+        onContextMenu={e => {
+          if (e.button !== 2) return
+          e.preventDefault()
+          setCtx({ x: e.clientX, y: e.clientY, t, i })
+        }}
         /* 手机非排序态不再走 pointerup 播放（那条路让给滚动），改用 click */
         onClick={phone && !sorting ? e => { if (consumeLongPress()) return; playAt(i) } : undefined}
         onKeyDown={e => {
@@ -1263,10 +1374,8 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
         <Cover track={t} size={28} radius={6} />
         <span className="meta">
           <span className="name">{t.title}</span>
-          {/* 设计稿 07 的副标题是「歌手 · 时长」一行，手机上不再单开时长列 */}
-          <span className="singer">
-            {t.artist}{phone && t.duration ? ` · ${fmtTime(t.duration)}` : ''}
-          </span>
+          {/* 副标题只留歌手；时长单独一列（2026-12-26 用户要手机端显示时长） */}
+          <span className="singer">{t.artist}</span>
         </span>
         <span className="dur num">{fmtTime(t.duration)}</span>
         {/*
@@ -1473,22 +1582,25 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
         onClose={() => setSheet(null)}
       />
 
-      {toast && (
+      {toastMsg && (
         <div className="toast" role="status">
-          <span>{toast.text}</span>
-          {toast.undo && <button onClick={() => { toast.undo?.(); setToast(null) }}>撤销</button>}
+          <span>{toastMsg.text}</span>
+          {toastMsg.undo && <button onClick={() => { toastMsg.undo?.(); setToastMsg(null) }}>撤销</button>}
         </div>
       )}
     </aside>
 
     {/* 「加入歌单」弹窗挂在抽屉**外面**：抽屉开合带 transform，fixed 子元素
-        会以它为定位基准，弹窗会被贴到抽屉那一块、还会被圆角裁掉。 */}
+        会以它为定位基准，弹窗会被贴到抽屉那一块、还会被圆角裁掉。
+        队列行右键菜单同理，挂在一起。 */}
     <AddToPlaylistDialog
       open={!!addTo}
       trackIds={addTo ?? []}
       onClose={() => setAddTo(null)}
       onDone={msg => showToast(msg)}
     />
+    {/* 队列行右键菜单（桌面）：点右键弹出，点外面/Esc/滚动关闭 */}
+    {ctx && !phone && <ContextMenu x={ctx.x} y={ctx.y} items={queueMenu(ctx.t, ctx.i)} onClose={() => setCtx(null)} />}
     </>
   )
 }

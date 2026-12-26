@@ -2329,8 +2329,8 @@ html[data-shell='phone'] .q-row .cover-art {
 }
 html[data-shell='phone'] .q-row .name { font-size: 16px; color: var(--hd-text-1); }
 html[data-shell='phone'] .q-row .singer { font-size: 12px; color: var(--hd-text-2); }
-/* 时长已经并进副标题（歌手 · 4:12），不再单开一列 */
-html[data-shell='phone'] .q-row .dur { display: none; }
+/* 时长单独一列（2026-12-26）：不再并进副标题，避免被 ellipsis 截断看不见 */
+html[data-shell='phone'] .q-row .dur { width: 42px; font-size: 10.5px; text-align: right; }
 html[data-shell='phone'] .q-row.current { background: var(--sy-accent-a08); }
 html[data-shell='phone'] .q-row.current::before { display: none; }
 html[data-shell='phone'] .q-row.current .name { color: var(--hd-accent-text); }

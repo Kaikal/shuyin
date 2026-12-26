@@ -13,7 +13,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.7.batch44";
+pub const BUILD_TAG: &str = "1.0.7.batch45";
 /// 原生侧跨平台兜底取链（后台 relay / 预取 / 同曲换源共用）
 pub mod altsearch;
 /// 封面小图（原生接歌时给系统卡补封面）
@@ -630,6 +630,42 @@ fn write_text_abs(path: String, text: String) -> Result<(), String> {
         let _ = std::fs::create_dir_all(parent);
     }
     std::fs::write(&path, text.as_bytes()).map_err(|e| format!("写入文件失败：{e}"))
+}
+
+/// 桌面分享卡片落盘：前端 canvas 画好 PNG（base64）后存到下载目录。
+///
+/// 桌面没有系统分享面板（iOS / 安卓走原生面板，见 ios_share.rs），
+/// 用户要拿到卡片图只能靠「存成文件」。文件名会做清理（只留 ASCII 与
+/// 中文，去掉路径分隔符等），避免歌名里的符号写进路径出问题。
+///
+/// 写**下载目录**而不是任意路径：桌面端拿到的是用户自己的下载文件夹，
+/// 不弹对话框、不打断操作，存完给个提示就能在资源管理器里看到。
+#[tauri::command]
+fn save_image(app: AppHandle, b64: String, filename: String) -> Result<String, String> {
+    use std::io::Write;
+
+    let bytes = crate::net::b64_decode(&b64).ok_or_else(|| "图片数据坏了".to_string())?;
+    if bytes.len() < 64 {
+        return Err("图片数据是空的".into());
+    }
+    /* 只留安全字符：歌名里常见 `/ \ : * ? " < > |`，写进路径轻则失败、重则越目录 */
+    let clean: String = filename
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || c.is_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+        .collect();
+    let name = if clean.trim().is_empty() { "shuyin-share.png".to_string() } else { clean };
+    let dir = default_download_dir(&app);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return Err(format!("建不了下载目录「{}」：{e}", dir.display()));
+    }
+    let path = dir.join(&name);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("建目录失败：{e}"))?;
+    }
+    let mut f = std::fs::File::create(&path).map_err(|e| format!("写文件失败：{e}"))?;
+    f.write_all(&bytes).map_err(|e| format!("写文件失败：{e}"))?;
+    drop(f);
+    Ok(path.to_string_lossy().into_owned())
 }
 
 /* ------------------------------------------------------------------ */
@@ -5077,6 +5113,7 @@ pub fn run() {
             read_b64_abs,
             take_deeplink,
             write_text_abs,
+            save_image,
             pick_save_file,
             hotkeys_apply,
             hotkeys_clear,

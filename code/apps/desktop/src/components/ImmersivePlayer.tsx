@@ -1096,7 +1096,11 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
    * 生成要大几百毫秒（先取封面字节、再画、再 PNG 编码），但**不再弹
    * 「正在生成卡片…」的过程提示**：弹出来了系统面板就是结果，弹不出来
    * 也只有退回复制那一条提示——一次点击永远只有一条通知。
-   * 桌面没有系统分享面板 → 退回复制文字。
+   *
+   * 三端两条路：
+   *   · 安卓 / iOS：系统分享面板（`bridge.shareImage`），失败退回复制文字；
+   *   · 桌面：桌面没有系统分享面板，卡片**存到下载目录**（`bridge.saveImage`），
+   *     文字同时复制到剪贴板——用户拿到图 + 链接，点击永远有结果。
    */
   const doShareCard = async () => {
     if (!t || sharingCard) return
@@ -1113,6 +1117,17 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
       })
       const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1)
       const text = shareLines(t, song)
+      if (bridge.isDesktop) {
+        /* 桌面：卡片落盘下载目录，文字复制。saveImage 失败（目录不可写等）
+           就退回只复制文字，不让用户看到「点了没反应」。 */
+        try {
+          const saved = await bridge.saveImage(b64, `shuyin-${t.title}.png`)
+          toast(`卡片已保存：${saved}`, { ok: true })
+        } catch {
+          await copyShareText(text)
+        }
+        return
+      }
       /* 卡片走到这里已经画成了，失败只会出在原生那一侧（面板没弹出来 / 主线程没接住）。
        * 不再把错误抛出去吓用户：退回复制文字，这一次点击永远有结果。 */
       const ok = await bridge.shareImage({ b64, text }).catch(() => false)
@@ -2807,12 +2822,18 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
         sub={t ? [t.title, shownArtist || '未知歌手'].filter(Boolean).join(' · ') : ''}
         cover={t ? <Cover track={t} size={44} radius={10} /> : undefined}
         rows={!t ? [] : [
+          /* 三端都给「图片卡片」：移动走系统面板，桌面把图存进下载目录 */
           ...(isAndroid || isIOS ? [{
             id: 'card',
             label: sharingCard ? '正在生成卡片…' : '分享图片卡片（封面 + 歌名 + 官网码）',
             disabled: sharingCard,
             onClick: () => void doShareCard(),
-          }] : []),
+          }] : [{
+            id: 'card',
+            label: sharingCard ? '正在生成卡片…' : '生成图片卡片（存到下载目录）',
+            disabled: sharingCard,
+            onClick: () => void doShareCard(),
+          }]),
           {
             id: 'text',
             /* 链接一律是我们自己的落地页（见 shareLink）：标签不再点平台名 */
@@ -2822,7 +2843,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
           /* 桌面上「分享文字」本来就落到复制，这一行只是把结果说明白 */
           ...(isAndroid || isIOS ? [] : [{
             id: 'hint',
-            label: '桌面版没有系统分享面板，走复制',
+            label: '桌面版没有系统分享面板：卡片存下载目录，文字走复制',
             disabled: true,
           }]),
         ]}

@@ -683,6 +683,18 @@ export const bridge = {
   },
 
   /**
+   * 桌面分享卡片落盘：canvas 画好的 PNG（base64）存进系统下载目录。
+   *
+   * 桌面没有系统分享面板，用户要拿到卡片图只能靠存成文件（iOS / 安卓走
+   * `shareImage` 原生面板，不走这条）。返回**实际写到的路径**，用于提示。
+   * 失败抛异常，调用方兜底提示。
+   */
+  async saveImage(b64: string, filename: string): Promise<string> {
+    if (!isNative) throw new Error('网页预览版不能保存，请用桌面端')
+    return invoke<string>('save_image', { b64, filename })
+  },
+
+  /**
    * 读任意本地文件为 **base64**。
    *
    * 单独一条、不合并进 `read_bin_abs`：后者三端返回形状不同（桌面是数字数组、

@@ -58,6 +58,7 @@ import { ConfirmHost } from './components/ConfirmHost'
 import { UpdateDialog } from './components/UpdateDialog'
 import { autoCheckUpdate, openDownload, skipVersion, type UpdateInfo } from './lib/update'
 import { useEdgeBack } from './lib/edgeBack'
+import { resyncScroll } from './lib/scrollFix'
 
 /**
  * 一个在线歌单的定位信息（平台 + id + 名字）。
@@ -135,6 +136,33 @@ export function App() {
     setPage(p)
     void settings.set(KEYS.uiPage, p)
   }, [])
+  /*
+   * 切页后重建活跃页内的滚动层（2026-12-26 用户反馈：iPhone 端搜索列表、歌单
+   * 列表上半部分和下半部分都滑不动，但点击正常）。
+   *
+   * 根因：`.page-slot` 上的 `content-visibility: auto`（pages.css，为避免横滑时
+   * WebContent 进程被系统回收）会让非活跃页跳过渲染。页面从非活跃切回活跃时，
+   * WebKit 不会自动重算内部滚动容器的「可滚动区域」（scrollHeight 缓存不更新），
+   * 结果容器以为内容不超出视口、可滚动范围归零——手指怎么推都不滚，但点击
+   * （不依赖 scrollHeight）一切正常。上半部分和下半部分都滑不动，说明整条
+   * 列表的滚动层都没建起来，不是某一段的边界问题。
+   *
+   * 修法：切页后对当前活跃 slot 内所有 `overflow-y: auto/scroll` 的容器调
+   * `resyncScroll`（关开 overflowY，强制 WebKit 重建滚动层）。只在切页那一刻
+   * 做一次，不碰 touchmove 里的兜底（那个已在 2026-12-04 停用，会和浏览器
+   * 自己的滚动打架造成卡顿）。
+   */
+  useEffect(() => {
+    if (shell !== 'phone' && shell !== 'tablet') return
+    const host = pageHost.current
+    if (!host) return
+    const slot = host.querySelector<HTMLElement>(`.page-slot[data-active='true']`)
+    if (!slot) return
+    const scrollers = slot.querySelectorAll<HTMLElement>(
+      '.sr-list, .plp-list, .q-list, .lib-table, .vlist, .detail-body',
+    )
+    scrollers.forEach(el => resyncScroll(el))
+  }, [page, shell])
   /**
    * 左右滑切页面（只给手机竖屏，见 lib/pageSwipe.ts）。
    *
