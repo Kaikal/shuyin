@@ -16,8 +16,8 @@ import { bridge } from '../lib/bridge'
 import { coverUrlOf } from '../lib/coverUrl'
 import { trayMenu, type TrayState } from '../lib/trayMenu'
 import {
-  IconClose, IconDesktopLyric, IconLock, IconNext, IconPause, IconPlay, IconPrev,
-  IconSettings, IconSidebar, IconUnlock, IconWave,
+  IconClose, IconCog, IconDesktopLyric, IconLock, IconNext, IconPause, IconPlay, IconPrev,
+  IconSidebar, IconUnlock, IconWave,
 } from './icons'
 
 export function TrayMenuWindow() {
@@ -132,7 +132,8 @@ export function TrayMenuWindow() {
           <span>显示主界面</span>
         </button>
         <button className="tm-item" role="menuitem" onClick={() => act('settings')}>
-          <IconSettings width={15} height={15} />
+          {/* 齿轮（同侧栏「设置」）：旧 IconSettings 是圆 + 射线，像太阳/主题切换 */}
+          <IconCog width={15} height={15} />
           <span>设置</span>
         </button>
 

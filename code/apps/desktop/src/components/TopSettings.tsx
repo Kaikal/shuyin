@@ -1,5 +1,7 @@
 /**
  * 播放页顶栏的「调节」入口：一颗按钮收起全部设置项（音质 / 音效 / 频谱 / 位置 / 视图）。
+ * 图标用齿轮（`IconCog`）：原来那颗 `IconSettings` 是「圆 + 8 根射线」，看着像
+ * 亮色 / 暗色模式切换（2026-12-27 用户反馈），齿轮语义唯一。
  *
  * 为什么重做：原来是五颗玻璃芯片横排页头，每颗都带「图标 + 名字 + 当前值 + 箭头」，
  * 整排占掉大半条顶栏、存在感压过歌名（2026-12-27 用户反馈「看着太突兀」，
@@ -14,7 +16,7 @@
  *   · 关闭带 110ms 退场动画（`data-closing`），和 ChipMenu 的下拉一个节奏
  */
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { IconSettings } from './icons'
+import { IconCog } from './icons'
 
 export function TopSettings({ title, tip, children }: { title?: string; tip?: string; children: ReactNode }) {
   const [open, setOpen] = useState(false)
@@ -59,7 +61,7 @@ export function TopSettings({ title, tip, children }: { title?: string; tip?: st
         data-tip={tip ?? title ?? '调节'}
         onClick={() => setOpen(o => !o)}
       >
-        <IconSettings width={15} height={15} />
+        <IconCog width={16} height={16} />
       </button>
       {shown && (
         <div
