@@ -2261,16 +2261,40 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
               )}
 
               {/* 唱片模式把标题/专辑搬到右栏顶部（像一张唱片摆在那儿，右边是它的信息）；
-                  封面模式没有右栏头部，标题才留在左列 */}
+                  封面模式没有右栏头部，标题才留在左列。
+                  2026-12-27 用户反馈「唱片模式和专辑模式的信息展示不一样，对齐一下」：
+                  这里补成和右栏 `.imm-head` 完全同一套字段——标题挂同一组徽章
+                  （翻唱 / 无损·在线 / 码率 / 本地格式），信息行同带「专辑 / 来源」
+                  （兜底曲目再带「实际曲目」），不再只是「专辑 · 年份 · 格式 · 码率」。
+                  位置不变，只把内容对齐。 */}
               {!vinylView && (
                 <>
-                  <h1 className="imm-title" title={t.title}>{t.title}</h1>
+                  <h1 className="imm-title" title={t.title}>
+                    <span className="imm-title-name">{t.title}</span>
+                    <span className="imm-badges">
+                      {cov && <i className="imm-badge cov" title={`这是翻唱版 · 原唱：${cov.original}`}>翻唱</i>}
+                      {p.online && (
+                        <i className="imm-badge">{p.onlineQuality ? qualityLabel(p.onlineQuality) : '在线'}</i>
+                      )}
+                      {bitrate && <i className="imm-badge">{bitrate.replace(/\s*kbps/i, '')}</i>}
+                      {!p.online && t.format && <i className="imm-badge">{t.format.toUpperCase()}</i>}
+                    </span>
+                  </h1>
                   <p className="imm-artist">
                     {shownArtist || '未知歌手'}
-                    {cov && <i className="imm-badge cov imm-cov" title={`这是翻唱版 · 原唱：${cov.original}`}>翻唱</i>}
                   </p>
-                  <p className="imm-album">
-                    {[t.album, t.year ? String(t.year) : null, t.format?.toUpperCase(), bitrate].filter(Boolean).join(' · ')}
+                  <p className="imm-album imm-album-meta">
+                    <span>专辑：{t.album || '—'}</span>
+                    {/* 兜底到的版本连歌名都不一样时也要说清楚，不然「名字」这一栏还是假的 */}
+                    {actual && shownTitle && shownTitle !== t.title && (
+                      <span>实际曲目：{shownTitle}</span>
+                    )}
+                    <span>
+                      来源：
+                      {p.online
+                        ? [p.onlineVia, p.onlineSource].filter(Boolean).join(' · ') || '在线'
+                        : '本地'}
+                    </span>
                   </p>
                 </>
               )}
@@ -2562,13 +2586,17 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                 {/* 标签行原本只挂在唱片模式的头部里。关掉唱片视图后右栏就没有
                     「歌词 / 评论」的入口了，评论功能等于消失——非唱片模式补一行。
                     手机上这行还是**翻页入口**：点「歌词 / 评论」都翻到整屏那一页
-                    （封面页只看封面，歌词页才看内容），和左滑是同一个动作。 */}
+                    （封面页只看封面，歌词页才看内容），和左滑是同一个动作。
+                    2026-12-27 用户反馈「两种模式信息展示不一样」：这里也补上
+                    「歌曲详情 / 播放列表」，和唱片模式头部那四个标签完全一致。 */}
                 {!vinylView && (
                   <div className="imm-tagrow imm-tabrow-solo">
                     <button className={'imm-tag' + (panel === 'lyric' ? ' on' : '')}
                       onClick={() => { setPanel('lyric'); if (mobile) setPager('lyric') }}>歌词</button>
                     <button className={'imm-tag' + (panel === 'comments' ? ' on' : '')}
                       onClick={() => { setPanel('comments'); if (mobile) setPager('lyric') }}>评论</button>
+                    <button className="imm-tag" onClick={onOpenDetail}>歌曲详情</button>
+                    <button className="imm-tag" onClick={onOpenQueue}>播放列表</button>
                   </div>
                 )}
                 {/* Folia 是「歌词渲染方式」，不是「沉浸式专属」：只要开了动效，

@@ -1017,25 +1017,46 @@ html:not([data-reduced-motion='true']) .imm[data-open='true'] .imm-cover[data-pl
   50% { transform: translateY(-6px); }
 }
 
+/*
+ * 专辑模式的标题行：标题 + 徽章（翻唱 / 无损·在线 / 码率 / 本地格式），
+ * 和唱片模式右栏 `.imm-head-title` 是同一套字段（2026-12-27 用户反馈
+ * 「唱片模式和专辑模式的信息展示不一样，对齐一下」）。
+ * 改成 flex 后 `text-overflow` 对容器不再生效，省略号交给名字那层 `.imm-title-name`。
+ */
 .imm-title {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  max-width: 100%;
   margin: 0 0 8px;
   font-size: 30px;
   line-height: 1.24;
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--sy-text-1);
+}
+.imm-title-name {
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.imm-title .imm-badges { flex: none; }
 .imm-artist { margin: 0 0 4px; font-size: 13.5px; color: var(--sy-text-2); }
+/*
+ * 专辑模式的信息行：和唱片模式 `.imm-head-meta` 一样带「专辑：」「来源：」标签，
+ * 同一组间距（4px 18px）居中排；放不下就整项换行，不再用省略号把「来源」裁掉。
+ */
 .imm-album {
   margin: 0 0 18px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 18px;
+  max-width: 100%;
   font-size: 11.5px;
   color: var(--sy-text-3);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 .imm-progress { max-width: 400px; margin-bottom: 12px; }
 
