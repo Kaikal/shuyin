@@ -18,8 +18,8 @@ android {
     defaultConfig {
         minSdk 24
         targetSdk 34
-        versionCode 1007
-        versionName '1.0.7'
+        versionCode 1008
+        versionName '1.0.8'
         resValue "string", "app_name", "疏音"
     }
 

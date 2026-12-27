@@ -9,7 +9,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/version-1.0.7-blue.svg)](https://shuyin.pages.dev/#download)
+[![Version](https://img.shields.io/badge/version-1.0.8-blue.svg)](https://shuyin.pages.dev/#download)
 [![License](https://img.shields.io/github/license/Kaikal/shuyin)](https://github.com/Kaikal/shuyin/blob/main/LICENSE)
 [![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB.svg)](https://tauri.app/)
 [![React](https://img.shields.io/badge/React-19-61DAFB.svg)](https://react.dev/)
@@ -431,6 +431,16 @@ python code/apps/site/tools/publish-gitee.py   # 上传安装包至 Gitee Releas
 界面「关于」中显示的是原生 `app_version`，无需手动填写。发布后需同步 `code/apps/site/downloads.json` 与更新清单 `version.json`（tag 格式为 `v<版本>`）。
 
 ## 更新日志
+
+**1.0.8**（2026-12-27）
+
+- 分享链接全链路可用：官网 `/s` 落地页解析参数跳 `shuyin://` 深链、未安装提示下载；iOS 注册 `shuyin://` URL scheme、Windows 注册表注册协议并修复路径与单实例时序；应用开着时点分享链接也能直接唤起播放对应歌曲（`app://deeplink` 事件）
+- 新增全局分享面板 ShareSheet：搜索 / 歌单 / 队列的分享入口统一，支持复制分享文字、保存分享卡片图
+- 播放页顶栏重设计：五颗设置芯片（音质 / 音效 / 频谱 / 位置 / 视图）收进一颗「调节」按钮 + 弹出面板，平板端同步适配；专辑模式布局与唱片模式对齐；工具带按钮常显文字
+- 灵动岛支持点击回跳主 App
+- 修复后台被系统掐网时误判「歌坏了」连续跳歌：原生等网、回前台立刻重试
+- 修复队列换源后原生还挂着上一首导致的串歌 / 起不来（播放源对账）
+- 修复 Windows 端打包失败（协议注册的 winreg API 用法）
 
 **1.0.7**（2026-12-21）
 
