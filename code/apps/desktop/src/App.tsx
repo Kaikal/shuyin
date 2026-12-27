@@ -425,12 +425,14 @@ export function App() {
     setDeskOn(true)
     void settings.set(KEYS.deskOn, true)
     /*
-     * 用户主动打开时把主窗口让开。
-     * 桌面屏默认置底，主窗口整块盖在它上面——不让开的话，点完按钮屏幕上
-     * 什么变化都没有，看起来就是「点了没反应」。启动时恢复（reveal=false）不能让，
-     * 否则每次开应用主窗口都自己消失，用户会以为崩了。
+     * **不再把主窗口藏起来**（2026-12-27 用户反馈）。
+     *
+     * 以前这里为了「让用户看见壁纸层」调了 `hide_main`：主窗口一点就消失，
+     * 看起来像「点了个按钮把应用/音乐关了」。用户明确不要这个行为——
+     * 音乐桌面照常开（按钮亮起），主窗口留在原地，想看得自己最小化。
+     * 既然界面不会有别的变化，这里用一条 toast 把结果说清楚。
      */
-    if (reveal) void bridge.invoke('hide_main')
+    if (reveal) toast('音乐桌面已开启 · 最小化窗口即可看到', { ok: true, ms: 3200 })
   }, [])
 
   const closeDesk = useCallback(async () => {

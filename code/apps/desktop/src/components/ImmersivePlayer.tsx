@@ -10,7 +10,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { fmtTime, type LocalTrack } from '@shuyin/core'
 import { bridge } from '../lib/bridge'
-import { renderShareCard, shareLines, shareLink } from '../lib/shareCard'
+import { openShare } from './ShareSheet'
 import { isAndroid, onNative } from '../lib/native/android'
 import { isIOS } from '../lib/shellMode'
 import { useShell } from '../lib/shellMode'
@@ -49,7 +49,7 @@ import {
   IconCheck, IconChevronDown, IconChevronLeft, IconComment, IconDesktopLyric, IconDisc, IconDownload, IconFolder, IconFrame, IconFullscreen,
   IconFullscreenExit, IconHeart, IconHeartFilled, IconInfo, IconLyric, IconMonitor, IconMore, IconNext, IconPause, IconPlay,
   IconPrev, IconQueue, IconQueueLines, IconRefresh, IconRepeat, IconRepeatAll, IconShare, IconShuffle, IconSliders, IconSparkle,
-  IconMusicNote, IconSpeaker, IconVolume, IconVolumeMute, IconWave,
+  IconMusicNote, IconPulse, IconSpeaker, IconVolume, IconVolumeMute, IconWave,
 } from './icons'
 import { LYRIC_ALIGN_LIST, useLyricAlign } from '../lib/lyricAlign'
 
@@ -247,10 +247,6 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
    * 现在胶囊本身就是入口：点开列出这首歌真有的档位，选一个当场换。
    */
   const [qualSheet, setQualSheet] = useState(false)
-  /* 分享面板：图片卡片 / 文字链接两条路，见 shareCard.ts 开头那段说明 */
-  const [shareOpen, setShareOpen] = useState(false)
-  /* 卡片在画布上生成中：防止连点堆出好几张图 */
-  const [sharingCard, setSharingCard] = useState(false)
   /* 定时关闭（安卓）：真值在原生，这里只负责弹面板 */
   const [sleepSheet, setSleepSheet] = useState(false)
   /* 手机桌面歌词的开关态（安卓 = 系统悬浮窗，iOS = 画中画字幕）。真值在原生侧 */
@@ -1060,125 +1056,6 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
     return () => { alive = false }
   }, [t?.id, p.online, t?.duration])
 
-  /**
-   * 分享。
-   *
-   * 安卓 / iOS 走**系统分享面板**（`Intent.ACTION_SEND` / `UIActivityViewController`）：
-   * 微信、QQ、短信、便签都在里面。以前这里试的是 `navigator.share` —— WebView 里
-   * 没有这个对象（它是 Chrome 浏览器的 API），于是每次都静默掉到「复制文本」，
-   * 用户点了分享界面毫无反应，原话就是「分享按钮点不了」。
-   *
-   * 分享什么由上面的分享面板决定（图片卡片 / 文字链接），见 `shareCard.ts`。
-   */
-  const copyShareText = async (text: string) => {
-    try {
-      await navigator.clipboard.writeText(text)
-      toast('已复制歌曲信息', { ok: true })
-    } catch {
-      toast('复制失败', { bad: true })
-    }
-  }
-
-  /** 文字版：歌名 - 歌手 / 专辑 / 原平台链接 / 落款 + 官网 */
-  const doShareText = async () => {
-    if (!t) return
-    try {
-      void bridge.trace(`share text start "${t.title}"`)
-      const text = shareLines(t, effectiveSong(t.id))
-      try {
-        if (await bridge.shareText({ text, title: t.title, chooser: '分享歌曲' })) {
-          void bridge.trace('share text: native panel ok')
-          return
-        }
-        void bridge.trace('share text: no native panel, fallback copy')
-      } catch (e) {
-        void bridge.trace(`share text: native failed ${e instanceof Error ? e.message : e}, fallback copy`)
-      }
-      await copyShareText(text)
-    } catch (e) {
-      void bridge.trace(`share text: render failed ${e instanceof Error ? e.message : e}`)
-      toast(e instanceof Error ? e.message : '分享失败', { bad: true })
-    }
-  }
-
-  /** 桌面端直接打开分享落地页，避免用户需要先粘贴链接到浏览器。 */
-  const openShareLink = async () => {
-    if (!t) return
-    try {
-      const url = shareLink(t, effectiveSong(t.id))
-      await bridge.invoke('open_url', { url })
-      setShareOpen(false)
-    } catch {
-      toast('分享页打开失败', { bad: true })
-    }
-  }
-
-  /**
-   * 卡片图：封面 + 歌名 + 歌手 + 官网二维码。
-   *
-   * 生成要大几百毫秒（先取封面字节、再画、再 PNG 编码），但**不再弹
-   * 「正在生成卡片…」的过程提示**：弹出来了系统面板就是结果，弹不出来
-   * 也只有退回复制那一条提示——一次点击永远只有一条通知。
-   *
-   * 三端两条路：
-   *   · 安卓 / iOS：系统分享面板（`bridge.shareImage`），失败退回复制文字；
-   *   · 桌面：桌面没有系统分享面板，卡片**存到下载目录**（`bridge.saveImage`），
-   *     文字同时复制到剪贴板——用户拿到图 + 链接，点击永远有结果。
-   */
-  const doShareCard = async () => {
-    if (!t || sharingCard) return
-    setSharingCard(true)
-    try {
-      void bridge.trace(`share card start "${t.title}"`)
-      const song = effectiveSong(t.id)
-      const dataUrl = await renderShareCard({
-        title: t.title,
-        artist: t.artist,
-        album: t.album,
-        cover: t.cover,
-        img: song?.img,
-        song,
-      })
-      const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1)
-      const text = shareLines(t, song)
-      void bridge.trace(`share card rendered "${t.title}" b64=${Math.round(b64.length / 1024)}KB`)
-      if (bridge.isDesktop) {
-        /* 桌面：图片保存到下载目录，同时复制配套文字和链接。 */
-        try {
-          const saved = await bridge.saveImage(b64, `shuyin-${t.title}.png`)
-          void bridge.trace(`share card saved ${saved}`)
-          try {
-            await navigator.clipboard.writeText(text)
-            toast('图片已保存，分享信息已复制', { ok: true })
-          } catch {
-            toast(`图片已保存：${saved}`, { ok: true })
-          }
-        } catch (e) {
-          void bridge.trace(`share card save failed ${e instanceof Error ? e.message : e}, fallback copy`)
-          await copyShareText(text)
-        }
-        return
-      }
-      /* 卡片走到这里已经画成了，失败只会出在原生那一侧（面板没弹出来 / 主线程没接住）。
-       * 不再把错误抛出去吓用户：退回复制文字，这一次点击永远有结果。 */
-      const ok = await bridge.shareImage({ b64, text }).catch(e => {
-        void bridge.trace(`share card native failed ${e instanceof Error ? e.message : e}`)
-        return false
-      })
-      if (ok) {
-        void bridge.trace('share card: native panel ok')
-        return
-      }
-      void bridge.trace('share card: no native panel, fallback copy')
-      await copyShareText(text)
-    } catch (e) {
-      void bridge.trace(`share card failed ${e instanceof Error ? e.message : e}`)
-      toast(e instanceof Error ? e.message : '卡片生成失败', { bad: true })
-    } finally {
-      setSharingCard(false)
-    }
-  }
-
   useEffect(() => {
     if (!dlOpen) return
     const onDown = (e: PointerEvent) => {
@@ -1323,6 +1200,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
     <>
       {p.online && (
         <ChipMenu
+          icon={<IconSpeaker width={13} height={13} />}
           label="音质"
           value={p.onlineQuality ? qualityLabel(p.onlineQuality) : (p.onlineBusy ? '取链中' : '—')}
           activeId={p.onlineQuality ?? undefined}
@@ -1380,6 +1258,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
           width={230}        />
       )}
       <ChipMenu
+        icon={<IconDisc width={13} height={13} />}
         label="视图"
         value={vinyl ? '唱片' : '封面'}
         activeId={vinyl ? 'vinyl' : 'cover'}
@@ -1535,13 +1414,34 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
   )
 
   /**
+   * 分享当前曲目：统一走全局分享面板（`ShareSheet.tsx`）。
+   *
+   * 以前播放页自带一套分享逻辑（本地 state + 自己的 ActionSheet），
+   * 和列表右键的分享是两份实现——桌面端修了「面板看不清 / 不提示保存位置」，
+   * 播放页这边没跟上。现在只保留这一个入口，三端行为完全一致。
+   */
+  const shareCurrent = () => {
+    if (!t) return
+    const song = effectiveSong(t.id)
+    openShare({
+      title: t.title,
+      artist: shownArtist || t.artist || '',
+      album: t.album,
+      cover: t.cover,
+      img: song?.img,
+      song,
+      coverNode: <Cover track={t} size={44} radius={10} />,
+    })
+  }
+
+  /**
    * 播放页右键菜单。
    * 以前这里什么都不弹：主窗口全局把系统菜单（刷新/另存为）关掉了，
    * 而播放页自己没有兜一个自定义菜单，右键就等于没反应。
    */
   const immMenu: MenuItem[] = t ? [
     { id: 'detail', label: '歌曲详情', icon: <IconInfo width={13} height={13} />, onSelect: onOpenDetail },
-    { id: 'share', label: '分享', icon: <IconShare width={13} height={13} />, onSelect: () => setShareOpen(true) },
+    { id: 'share', label: '分享', icon: <IconShare width={13} height={13} />, onSelect: shareCurrent },
     { id: 'queue', label: '播放列表', icon: <IconQueue width={13} height={13} />, onSelect: onOpenQueue },
     {
       id: 'lyrics',
@@ -1715,6 +1615,19 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                 +Folia 的歌词观感 / 视图）。原来五颗芯片横排页头太占地方，
                 2026-12-27 用户反馈「看着太突兀」后重做。点一下就生效的开关
                 在下面的播放按钮旁，别把两类混在一起。 */}
+            {/* 分享：以前只有右键菜单和手机「更多」里有，播放页上找不到
+                （2026-12-27 用户反馈「播放页也添加一个分享按钮吧，不然不好找」）。
+                顶栏常驻一颗，三端都显示，点了弹同一个分享面板。 */}
+            {t && (
+              <button
+                className="icon-btn imm-icobtn"
+                aria-label="分享"
+                title="分享这首歌"
+                onClick={shareCurrent}
+              >
+                <IconShare width={15} height={15} />
+              </button>
+            )}
             <TopSettings title="音质 · 音效 · 频谱 · 位置 · 视图">{menus}</TopSettings>
             {/* 音乐桌面 / 全屏：两个都是桌面窗口层面的事。
                 安卓上 musicDesk 是空实现、全屏按钮只是把系统栏再藏一次（=没有全屏），
@@ -2181,7 +2094,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                 <IconComment width={19} height={19} />
                 <span>评论</span>
               </button>
-              <button className="imm-mact" onClick={() => setShareOpen(true)}>
+              <button className="imm-mact" onClick={shareCurrent}>
                 <IconShare width={19} height={19} />
                 <span>分享</span>
               </button>
@@ -2421,7 +2334,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                     <IconComment width={20} height={20} />
                     <span>评论</span>
                   </button>
-                  <button className="imm-act" onClick={() => setShareOpen(true)}>
+                  <button className="imm-act" onClick={shareCurrent}>
                     <IconShare width={20} height={20} />
                     <span>分享</span>
                   </button>
@@ -2735,7 +2648,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
             disabled: !p.online,
             onClick: () => void doDownload(p.onlineQuality ?? undefined),
           },
-          { id: 'share', label: '分享', icon: <IconShare width={20} height={20} />, onClick: () => setShareOpen(true) },
+          { id: 'share', label: '分享', icon: <IconShare width={20} height={20} />, onClick: shareCurrent },
         ] : []}
         rows={t ? [
           /* 音质：以前手机上完全没有入口（桌面那颗芯片在触屏上藏起来了）。
@@ -2849,46 +2762,6 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
             : []),
         ]}
         onClose={() => setQualSheet(false)}
-      />
-
-      {/*
-       * 分享：先选「发什么」，再交给系统面板。
-       *
-       * 为什么不在点分享时直接弹面板：卡片图和纯文本是两种收件体验，微信收到
-       * 图片只认图、收到文本只认字，混在一条 intent 里必被丢掉一半。让用户选一次
-       * 比猜一次好。桌面没有系统面板，只留复制文字（有 toast，点了看得见结果）。
-       */}
-      <ActionSheet
-        open={shareOpen && !!t}
-        title="分享"
-        sub={t ? [t.title, shownArtist || '未知歌手'].filter(Boolean).join(' · ') : ''}
-        cover={t ? <Cover track={t} size={44} radius={10} /> : undefined}
-        rows={!t ? [] : [
-          /* 三端都给「图片卡片」：移动走系统面板，桌面把图存进下载目录 */
-          ...(isAndroid || isIOS ? [{
-            id: 'card',
-            label: sharingCard ? '正在生成卡片…' : '分享图片卡片（封面 + 歌名 + 官网码）',
-            disabled: sharingCard,
-            onClick: () => void doShareCard(),
-          }] : [{
-            id: 'card',
-            label: sharingCard ? '正在生成卡片…' : '保存图片卡片并复制分享信息',
-            disabled: sharingCard,
-            onClick: () => void doShareCard(),
-          }]),
-          {
-            id: 'text',
-            /* 链接一律是我们自己的落地页（见 shareLink）：标签不再点平台名 */
-            label: bridge.isDesktop ? '复制分享信息' : '分享文字',
-            onClick: () => void doShareText(),
-          },
-          ...(!isAndroid && !isIOS ? [{
-            id: 'open-link',
-            label: '打开分享页',
-            onClick: () => void openShareLink(),
-          }] : []),
-        ]}
-        onClose={() => setShareOpen(false)}
       />
 
       {/* 频谱设置（样式 + 位置）：从「更多」面板里点开。

@@ -2008,6 +2008,15 @@ html[data-shell='phone'] .settings-page .tc-del { width: 16px; height: 16px; top
 }
 .sheet-row.danger { color: var(--hd-danger); }
 .sheet-row:disabled { color: var(--hd-text-4); }
+/* 行里两行文字（label + 结果小字）：有 sub 时行高自适应，小字折行不撑破面板 */
+.sheet-row-txt { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; text-align: left; }
+.sheet-row-sub {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--hd-text-2);
+  word-break: break-all;
+}
+.sheet-row.has-sub { height: auto; min-height: 48px; padding: 6px 0; }
 .sheet-chev { transform: rotate(-90deg); color: var(--hd-text-4); }
 /* 单选当前项（音质这类）：整行换成强调色 + 右侧一个勾 */
 .sheet-row.is-checked { color: var(--hd-accent-text); }
@@ -2039,6 +2048,59 @@ html[data-shell='phone'] .settings-page .tc-del { width: 16px; height: 16px; top
 }
 .sheet-sw[data-on='1'] { background: var(--hd-accent); }
 .sheet-sw[data-on='1']::after { transform: translateX(18px); background: #14161c; }
+
+/*
+ * 桌面壳层（data-shell='desk'）：`.sheet` 这一整套原本只为触屏三形态写，
+ * `--hd-*` 令牌在桌面上一个都没定义 —— `background: var(--hd-bg-sheet)` 判无效，
+ * 面板整块透明，底下播放页的歌词 / 封面直接透上来（2026-12-27 用户反馈
+ * 「分享页看着是花的、看不清」）。
+ *
+ * 桌面这里补一套不透明的居中卡片：鼠标环境下贴底全宽既远又难扫读。
+ * 颜色全部取桌面主题令牌（--sy-*），浅色 / 自定义主题自然跟着走。
+ */
+html[data-shell='desk'] .sheet-scrim {
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+html[data-shell='desk'] .sheet-scrim.open { background: rgba(0, 0, 0, 0.58); }
+html[data-shell='desk'] .sheet {
+  width: min(420px, 100%);
+  max-height: 80vh;
+  padding: 18px 20px 12px;
+  border-radius: 16px;
+  background: var(--sy-bg-elevated);
+  border: 1px solid var(--sy-line);
+  color: var(--sy-text-1);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+}
+html[data-shell='desk'] .sheet-title { color: var(--sy-text-1); }
+html[data-shell='desk'] .sheet-sub { color: var(--sy-text-2); font-size: 12px; }
+html[data-shell='desk'] .sheet-x { color: var(--sy-text-2); }
+html[data-shell='desk'] .sheet-x:hover { color: var(--sy-text-1); }
+html[data-shell='desk'] .sheet-rows { border-top-color: var(--sy-line); }
+html[data-shell='desk'] .sheet-row {
+  height: 46px;
+  padding: 0 8px;
+  margin: 0 -8px;
+  width: calc(100% + 16px);
+  border-radius: 8px;
+  color: var(--sy-text-1);
+}
+html[data-shell='desk'] .sheet-row:hover { background: var(--sy-row-hover); }
+html[data-shell='desk'] .sheet-row.danger { color: var(--sy-error); }
+html[data-shell='desk'] .sheet-row:disabled { color: var(--sy-text-4); }
+html[data-shell='desk'] .sheet-row:disabled:hover { background: none; }
+html[data-shell='desk'] .sheet-row-sub { color: var(--sy-text-2); }
+html[data-shell='desk'] .sheet-row.has-sub { height: auto; min-height: 46px; padding: 6px 8px; }
+html[data-shell='desk'] .sheet-chev { color: var(--sy-text-3); }
+html[data-shell='desk'] .sheet-check { color: var(--sy-accent); }
+html[data-shell='desk'] .sheet-act { color: var(--sy-text-2); }
+html[data-shell='desk'] .sheet-act .sa-ico { background: var(--sy-surface); color: var(--sy-text-1); }
+html[data-shell='desk'] .sheet-act.on .sa-ico { color: var(--sy-accent); }
+html[data-shell='desk'] .sheet-act.on .sa-lb { color: var(--sy-accent-soft); }
+html[data-shell='desk'] .sheet-sw { background: var(--sy-surface-border); }
+html[data-shell='desk'] .sheet-sw[data-on='1'] { background: var(--sy-accent); }
 
 /* 减弱动效：只淡入，不位移 */
 html[data-reduced-motion='true'] .sheet { transform: none; }

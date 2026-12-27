@@ -27,6 +27,11 @@ export interface SheetAction {
 export interface SheetRow {
   id: string
   label: string
+  /**
+   * 第二行小字（如「已保存到：D:\…\shuyin-xxx.png」）。
+   * 用来把「动作做完的结果」留在面板里，用户不用去猜东西存哪了。
+   */
+  sub?: string
   onClick?(): void
   danger?: boolean
   chevron?: boolean
@@ -152,13 +157,16 @@ export function ActionSheet({ open, title, sub, cover, actions = [], rows = [], 
             {rows.map(r => (
               <button
                 key={r.id}
-                className={'sheet-row' + (r.danger ? ' danger' : '') + (r.checked ? ' is-checked' : '')}
+                className={'sheet-row' + (r.danger ? ' danger' : '') + (r.checked ? ' is-checked' : '') + (r.sub ? ' has-sub' : '')}
                 disabled={r.disabled}
                 role={r.sw ? 'switch' : undefined}
                 aria-checked={r.sw ? !!r.on : undefined}
                 onClick={() => { r.onClick?.(); if (!r.keepOpen) onClose() }}
               >
-                <span>{r.label}</span>
+                <span className="sheet-row-txt">
+                  <span>{r.label}</span>
+                  {r.sub && <span className="sheet-row-sub">{r.sub}</span>}
+                </span>
                 {r.sw
                   ? <span className="sheet-sw" data-on={r.on ? '1' : '0'} aria-hidden="true" />
                   : r.chevron ? <IconChevronDown className="sheet-chev" width={14} height={14} /> : null}

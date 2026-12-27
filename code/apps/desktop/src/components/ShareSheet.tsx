@@ -17,7 +17,7 @@
  * 面板宿主挂在 App 根部（`<ShareSheetHost/>`）：右键菜单选中「分享」后
  * 菜单本身会立刻卸载，如果面板状态挂在菜单组件里，面板会跟着一起消失。
  */
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import type { SearchSong } from '@shuyin/lx-provider'
 import { ActionSheet } from './ActionSheet'
 import { bridge } from '../lib/bridge'
@@ -33,6 +33,8 @@ export interface ShareTarget {
   /** 在线曲目的原始图床链（`SearchSong.img`） */
   img?: string
   song?: SearchSong | null
+  /** 面板头部左侧那块封面（调用方传 `<Cover …/>`，没有就不显示） */
+  coverNode?: ReactNode
 }
 
 interface HostState {
@@ -105,7 +107,20 @@ export function ShareSheet({
   onClose(): void
 }) {
   const [sharingCard, setSharingCard] = useState(false)
+  /**
+   * 卡片图这次存到哪儿了。
+   *
+   * 用户反馈（2026-12-27）：「保存位置也没有提示，不知道去哪找」——
+   * 以前 toast 只说「图片已保存」。现在把路径同时写进 toast 和面板里的第二行，
+   * 并给一行「打开图片所在文件夹」，点完直接落到文件上。
+   */
+  const [savedPath, setSavedPath] = useState('')
   const desktop = bridge.isDesktop
+
+  /* 换歌 / 重新打开面板：上一首的保存路径不能赖在新歌上 */
+  useEffect(() => {
+    setSavedPath('')
+  }, [target])
 
   const copyText = async (text: string) => {
     const ok = await writeClipboard(text)
@@ -144,8 +159,12 @@ export function ShareSheet({
            存图失败（目录不可写等）就退回只复制文字，点击永远有结果。 */
         try {
           const saved = await bridge.saveImage(b64, `shuyin-${target.title}.png`)
+          setSavedPath(saved)
           const copied = await writeClipboard(text)
-          toast(copied ? '图片已保存，分享信息已复制' : `图片已保存：${saved}`, { ok: true })
+          toast(
+            copied ? `图片已保存到：${saved}，分享信息已复制` : `图片已保存到：${saved}`,
+            { ok: true, ms: 4200 },
+          )
         } catch {
           await copyText(text)
         }
@@ -180,9 +199,23 @@ export function ShareSheet({
             : desktop
               ? '保存图片卡片并复制分享信息'
               : '分享图片卡片（封面 + 歌名 + 官网码）',
+          /* 存完把路径留在面板里：不用去猜「到底存哪了」 */
+          sub: desktop && savedPath ? `已保存到：${savedPath}` : undefined,
           disabled: sharingCard,
+          /* 桌面：存完不关面板，让用户看得到路径和下面那行「打开文件夹」 */
+          keepOpen: desktop,
           onClick: () => void doShareCard(),
         },
+        ...(desktop && savedPath
+          ? [
+              {
+                id: 'reveal',
+                label: '打开图片所在文件夹',
+                chevron: true,
+                onClick: () => void bridge.revealInFolder(savedPath),
+              },
+            ]
+          : []),
         {
           id: 'text',
           label: desktop ? '复制分享信息' : '分享文字',
@@ -204,6 +237,7 @@ export function ShareSheet({
       open={open && !!target}
       title="分享"
       sub={target ? [target.title, target.artist || '未知歌手'].filter(Boolean).join(' · ') : ''}
+      cover={target?.coverNode}
       rows={rows}
       onClose={onClose}
     />
