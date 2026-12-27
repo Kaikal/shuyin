@@ -330,6 +330,16 @@ class PlaybackService : Service() {
     @Volatile
     private var netStall = false
     private var netCb: ConnectivityManager.NetworkCallback? = null
+    /**
+     * prepare 看门狗因为「网被系统挂起」而选择继续等（见 [armPrepWatch]）。
+     * 用户把应用拉起来时 [onAppForeground] 看它一眼，立刻重开当前曲目，不等退避。
+     */
+    @Volatile
+    private var prepNetWait = false
+    /** [retryNetStall] 的节流：上一次探活是什么时候（elapsedRealtime） */
+    private var netProbeAt = 0L
+    /** [retryNetStall] 的探活线程是否还在跑（同一时刻只允许一个） */
+    private var netProbeBusy = false
 
     /**
      * 用户意图代号（前端 `epochRef` 发来的单调自增数）。
@@ -550,23 +560,7 @@ class PlaybackService : Service() {
                 override fun onAvailable(network: Network) {
                     if (!netStall) return
                     netStall = false
-                    LockScreen.trace("net back → 续播 idx=$index pos=${NowPlaying.pos}")
-                    main.post {
-                        if (!wantPlay || mp == null) return@post
-                        /*
-                         * 网回来了不等于可以抢焦点起播：
-                         * 用户可能已经暂停 / 焦点被抖音等抢走；以前这里直接 `mp.start()`
-                         * 绕过焦点状态机，会盖在别人的声音上。走 requestFocus 检查再起。
-                         */
-                        if (focusLost || focusPaused || !requestFocus(force = true)) {
-                            LockScreen.trace("net back: 焦点不在手 / 其他音频占用，不自动起播")
-                            return@post
-                        }
-                        mp?.start()
-                        startForegroundSafe()
-                        push()
-                        updateNotif()
-                    }
+                    main.post { resumeAfterNet("callback") }
                 }
             }
             cm.registerDefaultNetworkCallback(cb)
@@ -575,6 +569,67 @@ class PlaybackService : Service() {
         } catch (t: Throwable) {
             LockScreen.trace("netWatch 注册失败 ${t.javaClass.simpleName}")
         }
+    }
+
+    /**
+     * 网回来之后把「断网期间停下的那一首」接上（主线程调用）。
+     *
+     * 两条来路：系统 `NetworkCallback.onAvailable`（[netWatch]）和 [retryNetStall]
+     * 的主动探活。Doze 掐网再恢复时网卡本身没变，**`onAvailable` 经常根本不发**，
+     * 所以不能只靠回调。
+     */
+    private fun resumeAfterNet(why: String): Boolean {
+        if (destroyed || !wantPlay || mp == null) return false
+        /*
+         * 网回来了不等于可以抢焦点起播：
+         * 用户可能已经暂停 / 焦点被抖音等抢走；以前这里直接 `mp.start()`
+         * 绕过焦点状态机，会盖在别人的声音上。走 requestFocus 检查再起。
+         */
+        if (focusLost || focusPaused || !requestFocus(force = true)) {
+            LockScreen.trace("net back($why): 焦点不在手 / 其他音频占用，不自动起播")
+            return false
+        }
+        LockScreen.trace("net back($why) → 续播 idx=$index pos=${NowPlaying.pos}")
+        try { mp?.start() } catch (_: Throwable) {}
+        startForegroundSafe()
+        push()
+        updateNotif()
+        return true
+    }
+
+    /**
+     * 断网后 ExoPlayer 把重试退避用完（`netStall`）时的「网回来没有」主动探活。
+     *
+     * 为什么不能只等 [netWatch]：Doze / 厂商省电冻结掐的是**按 UID 的出网权限**，
+     * 网卡、IP、默认网络都没变，`onAvailable` 不会再来一次。而用户把应用打开
+     * （网络解冻）恰恰是最需要「立刻接着放」的时刻——这里跟着 tick 每 4 秒
+     * 在后台线程做一次 DNS 解析，通了就续播；没通什么也不做，不耗电也不打扰。
+     */
+    private fun retryNetStall() {
+        if (!netStall || !wantPlay || mp == null || destroyed) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - netProbeAt < 4_000L || netProbeBusy) return
+        netProbeAt = now
+        netProbeBusy = true
+        Thread({
+            val ok = try {
+                java.net.InetAddress.getByName("u.y.qq.com")
+                true
+            } catch (_: Throwable) {
+                false
+            }
+            main.post {
+                netProbeBusy = false
+                if (!ok) return@post
+                NetHealth.markOk()
+                if (destroyed || !netStall || !wantPlay || mp == null) return@post
+                netStall = false
+                if (!resumeAfterNet("probe")) {
+                    /* 焦点不在手（别的 App 正在出声）：保留 netStall，4 秒后再探一次 */
+                    if (!destroyed && wantPlay && mp != null) netStall = true
+                }
+            }
+        }, "sy-netprobe").apply { isDaemon = true }.start()
     }
 
     /**
@@ -614,6 +669,15 @@ class PlaybackService : Service() {
             /* 焦点在别的 App 手里 / 别家正在放媒体或录像：后台自愈不许抢回来 */
             if (focusPaused || focusLost || otherAudioActive()) {
                 LockScreen.trace("err-skip 撤: 其他 App 正在使用音频 idx=$at why=$why")
+                return@postDelayed
+            }
+            /*
+             * 网被系统挂起时**不许自己往下跳**（2026-12-27 华为日志）：
+             * 这不是这一首坏了，是后台网络被 Doze / 省电冻结掐了。跳下一首一样打不开，
+             * 只会把预告表一首首吃空；等网回来（用户打开应用 / 亮屏）接着放这一首才对。
+             */
+            if (NetHealth.suspended()) {
+                LockScreen.trace("err-skip 撤: 网络被系统挂起，等网回来再续播 idx=$at why=$why")
                 return@postDelayed
             }
             val next = takePrefetch()
@@ -690,13 +754,63 @@ class PlaybackService : Service() {
                     main.postDelayed(this, PREP_TIMEOUT_MS)
                     return
                 }
-                onPrepTimeout(
+                /*
+                 * **没进展 ≠ 播放器卡死：先看是不是网被系统挂起了。**
+                 *
+                 * 2026-12-27 华为日志：熄屏退后台一阵之后，进程的 DNS / TCP 全是
+                 * 0~4ms 瞬间失败（Doze / 省电冻结）。这时 ExoPlayer 既不会 READY
+                 * 也不会报错，以前 25 秒就收尸 → 报「播放器无响应」→ 前端 salvage
+                 * 重新取链（还是瞬间失败）→ 判歌坏跳下一首；用户把应用一打开网络
+                 * 就恢复，歌其实一点问题没有。
+                 *
+                 * 所以：已知被挂起就继续等（[onAppForeground] / [retryNetStall]
+                 * 会在网回来时接上）；不确定就后台探一次 DNS 再决定，别在主线程上
+                 * 解析（最坏会卡住界面）。
+                 */
+                if (NetHealth.suspended()) {
+                    prepNetWait = true
+                    LockScreen.trace("prep wait idx=$index 网络被系统挂起，继续等不杀播放器 (buffered=$buf pos=${pos / 1000}s)")
+                    lastBuf = -1
+                    main.postDelayed(this, PREP_TIMEOUT_MS)
+                    return
+                }
+                probeNetThenTimeout(
                     player,
+                    watch,
                     "prepare ${PREP_TIMEOUT_MS / 1000}s 无进展 (buffered=${buf}ms pos=${pos / 1000}s)",
                 )
             }
         }
         main.postDelayed(tick, PREP_TIMEOUT_MS)
+    }
+
+    /**
+     * 看门狗要收尸前，先在后台线程确认「网是不是还被系统掐着」。
+     *
+     * 解析失败 = 被挂起：不杀播放器，重新排一轮看门狗继续等（见 [armPrepWatch]）。
+     * 解析成功 / 超时 = 网是通的，真是播放器卡死，照旧 [onPrepTimeout] 收尸。
+     */
+    private fun probeNetThenTimeout(player: AudioEngine, watch: Int, why: String) {
+        Thread({
+            val blocked = try {
+                java.net.InetAddress.getByName("u.y.qq.com")
+                false
+            } catch (_: Throwable) {
+                true
+            }
+            main.post {
+                if (destroyed || watch != prepWatch || mp !== player || prepared) return@post
+                if (blocked) {
+                    prepNetWait = true
+                    LockScreen.trace("prep wait idx=$index DNS 瞬间失败，网络被系统挂起，继续等不杀播放器")
+                    /* 重新排一轮（lastBuf 从 0 起，下一拍没涨会再探一次） */
+                    armPrepWatch(player, watch)
+                    return@post
+                }
+                NetHealth.markOk()
+                onPrepTimeout(player, why)
+            }
+        }, "sy-netprobe").apply { isDaemon = true }.start()
     }
 
     /**
@@ -719,6 +833,7 @@ class PlaybackService : Service() {
         val wanted = wantPlay
         mp = null
         prepared = false
+        prepNetWait = false
         wantPlay = false
         abandonFocus()
         /*
@@ -736,6 +851,43 @@ class PlaybackService : Service() {
         }
         push()
         updateNotif()
+    }
+
+    /**
+     * 应用回到前台（MainActivity.onResume 调）。
+     *
+     * Doze / 厂商省电把后台网络掐掉之后，用户把应用拉起来的那一刻网络通常已经恢复。
+     * 如果当前曲目正卡在「等网」上（看门狗因 [prepNetWait] 在等，或 ExoPlayer
+     * 退避用完进了 [netStall]），别等下一轮退避/探活，**立刻重开当前曲目**——
+     * 用户的原话是「把应用打开，立马又能加载出来」，那就得是立刻。
+     */
+    fun onAppForeground() {
+        if (destroyed || !wantPlay || prepared || mp == null) return
+        if (!netStall && !prepNetWait) return
+        netStall = false
+        prepNetWait = false
+        try {
+            netKick("foreground")
+        } catch (t: Throwable) {
+            LockScreen.trace("net kick(foreground) 失败 ${t.javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * 网络恢复后立刻重开当前音源（从当前进度），不等 ExoPlayer 的退避。
+     *
+     * 走 [open] 同一条路：新播放器、同样的 trackUrl/trackPath、同样的进度与时长提示，
+     * `loadSeq` 随之递增，之前排的 `err-skip` 定时器自动作废。
+     */
+    private fun netKick(why: String) {
+        if (destroyed || !wantPlay) return
+        if (trackUrl == null && trackPath == null) return
+        val at = try {
+            val cur = (mp?.currentPosition ?: 0) / 1000.0
+            if (cur > 1.0) cur else pendingSeekSec
+        } catch (_: Throwable) { pendingSeekSec }
+        LockScreen.trace("net kick($why) idx=$index at=${"%.1f".format(at)}")
+        open(at, true, expectDur, "net-kick:$why")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -956,6 +1108,7 @@ class PlaybackService : Service() {
         errorText = null
         expectDur = durationHint
         netStall = false
+        prepNetWait = false
         endedFlag = false
         pendingSeekSec = startAt
         /* 队列清空那次 stopPlayback 会把会话置为失活（为了让 MIUI 不再画空白媒体卡），
@@ -997,6 +1150,7 @@ class PlaybackService : Service() {
             if (mp !== player) return@prep
             prepWatch += 1
             prepared = true
+            prepNetWait = false
             applyPreferredOut(player)
             val dur = player.duration / 1000.0
             /*
@@ -1815,6 +1969,8 @@ class PlaybackService : Service() {
                 try { checkSleep() } catch (_: Exception) {}
                 /* 被别的播放器永久抢走焦点之后，等它播完再自己接回来（见 probeFocusRecovery） */
                 try { probeFocusRecovery() } catch (_: Exception) {}
+                /* 断网期间停了的那一首：网回来没有（见 retryNetStall，自带节流） */
+                try { retryNetStall() } catch (_: Exception) {}
                 main.postDelayed(this, tickInterval())
             }
         }

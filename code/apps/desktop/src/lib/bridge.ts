@@ -294,6 +294,19 @@ export const bridge = {
   },
 
   /**
+   * 订阅「应用回到前台」（安卓 `MainActivity.onResume` 推的 `app://resume`）。
+   *
+   * 为什么不用 `visibilitychange` 一条路：安卓后台被系统掐网（Doze / 省电冻结）后
+   * 用户把应用拉起来，部分 ROM 上 WebView 的 `visibilitychange` 不会发（页面被冻过、
+   * 一直算 hidden），而这一条是原生 onResume 同步推的，一定收得到。
+   * 播放器靠它把「断网期间没取到链的那一首」立刻重试（见 PlayerProvider 的 netBack）。
+   */
+  onAppResume(cb: () => void): () => void {
+    if (!isAndroid) return () => {}
+    return onNative('app://resume', () => cb())
+  },
+
+  /**
    * 取走原生攒下的「后台播放」历史记录（读完即删）。
    *
    * iOS 把 WebView 冻住之后前端那条 `recordHistory` 根本不会跑，原生在

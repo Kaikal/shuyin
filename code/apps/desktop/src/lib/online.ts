@@ -1587,6 +1587,27 @@ export class StaleResolve extends Error {
 const NETISH = /超时|timeout|resolve host|无法连接|连接被|网络|断开|EAI_AGAIN|ENOTFOUND/i
 
 /**
+ * 这次取链失败，是不是「网没了」而不是「歌没了」。
+ *
+ * 2026-12-27 华为日志：应用在后台被系统（Doze / 省电冻结）掐了网之后，所有平台都是
+ * 0~4ms 瞬间 DNS 失败——「酷狗Unable to resolve host…；酷我Unable to resolve host…」，
+ * 或者清一色「酷狗搜索超时；酷我搜索超时」。这种失败**换源、跳歌都没用**：网一回来
+ * 同一首立刻能放（日志里「演员」一回到前台命中缓存就出声了）。
+ *
+ * 为什么不能只看 `humanizeResolveFail` 那句结论：它只有「所有原因都是网的问题」时
+ * 才会写成「网络不稳…」，而真实失败里常混着一条平台自己的结论（「这首歌需要会员
+ * 才能听」「暂时取不到播放地址，稍后再试」），于是被当成「这首废了」直接跳歌。
+ * 这里直接看原文里的网络特征，不依赖那句结论。
+ */
+export function isNetworkFailure(msg: string): boolean {
+  if (!msg) return false
+  if (/网络不稳|恢复后会自动重试/.test(msg)) return true
+  if (/Unable to resolve host|No address associated|Failed to connect|EAI_AGAIN|ENOTFOUND|ENETUNREACH|UnknownHost/i.test(msg)) return true
+  /* 多家平台同时超时 = 网断了 / 被挂起，而不是某一家抽风 */
+  return (msg.match(/超时|timeout|timed out/gi) || []).length >= 2
+}
+
+/**
  * 把泳道失败凑成**一句人话**。
  *
  * 原文是「各平台都没有可用音源（酷狗搜索超时；酷我搜索超时；网易云没有同名版本）」——

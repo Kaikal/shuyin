@@ -707,13 +707,18 @@ class Bridge(private val web: WebView) {
                      * 也足够区分「3 秒才回」和「回了 404」。
                      */
                     val ms = System.currentTimeMillis() - t0
+                    /* 拿到响应 = 网络是通的：把「被系统挂起」的记账清掉（见 NetHealth） */
+                    NetHealth.noteOk()
                     val st = r.optInt("status", 200)
                     if (ms > 2_500 || st >= 400) {
                         LockScreen.trace("net ${ms}ms st=$st ${hostOf(url)}")
                     }
                 }
             } catch (e: Throwable) {
-                LockScreen.trace("net fail ${System.currentTimeMillis() - t0}ms ${hostOf(url)} ${e.message}")
+                val ms = System.currentTimeMillis() - t0
+                LockScreen.trace("net fail ${ms}ms ${hostOf(url)} ${e.message}")
+                /* 瞬间失败连成片 = 网被系统挂起了，不是歌坏了（见 NetHealth） */
+                NetHealth.noteFail(ms, e.message)
                 throw e
             }
         }

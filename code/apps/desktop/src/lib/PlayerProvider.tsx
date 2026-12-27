@@ -20,7 +20,7 @@ import { NoPlayableSourceError, type PlatformSource } from '@shuyin/lx-provider'
 import { favRecOf, useFavs } from './favTracks'
 import { mergeNativePending, recordHistory } from './history'
 import {
-  builtinSource, coverForTrack, effectiveSong, ensureRegistry, forgetResolved, forgetSubstitute, getPreferredQuality, isCacheCopyTrack, isOnlineTrack, nativeChainItem,
+  builtinSource, coverForTrack, effectiveSong, ensureRegistry, forgetResolved, forgetSubstitute, getPreferredQuality, isCacheCopyTrack, isNetworkFailure, isOnlineTrack, nativeChainItem,
   nativeCookies, nativeScripts, NoSourceError, noteQualityWorks, onlineLyric, pinSongs,
   qualityDropMatters, resolvePlayUrl, songOf, sourceManager, trackOfId,
   usableQualities,
@@ -1457,6 +1457,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           }
           const name = track.title.length > 18 ? track.title.slice(0, 18) + '…' : track.title
           /*
+           * **网被系统挂起 ≠ 这首歌废了**（2026-12-27 华为日志）。
+           *
+           * 后台放久了系统（Doze / 厂商省电冻结）会把整个进程的网掐掉：所有平台
+           * 0~4ms 瞬间 DNS 失败，或者清一色搜索超时。这时换源、跳歌全都没用——每首
+           * 都会一样失败，网一回来同一首立刻能放（日志里「演员」回前台命中缓存就响了）。
+           * 所以这一轮**不标死、不自动切歌**，只记下这首等网回来重试
+           * （`failRetry` + `netBack`，见看门狗与前后台对账）。
+           */
+          const netDown = isNetworkFailure(detail)
+          /*
            * 音源 + 平台全试完还是没链 → 3 秒后自动切下一首（用户 2026-11-01 要求）。
            *
            * 两道上限，避免「整队列都没资源」时把歌单刷到底：
@@ -1465,7 +1475,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
            *     停下来留错误提示，比继续跳 500 首更好。
            * 失败计数的清零条件：取链成功 / 缓存命中 / 真的出声（见上面的 pullFail）。
            */
-          pullFail.current += 1
+          if (!netDown) pullFail.current += 1
           /* 这一轮取链失败：前端这一侧的待播目标作废，别让原生后台继续拿旧目标空试 */
           void bridge.clearPendingTarget(false)
           /*
@@ -1496,7 +1506,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
            * 立着，这里就不能排（真要让它在加载完之后播，用户再点一下就行）。
            */
           const qLen = Math.max(queueLenRef.current, 1)
-          const canSkip = !opts?.restore && !autoCancel.current
+          const canSkip = !netDown && !opts?.restore && !autoCancel.current
             && qLen > 1 && pullFail.current <= Math.min(qLen, 12) && skipToNext.current != null
           /*
            * 「跳多少首才认命」按**队列长度**算，不再写死 5 首。
@@ -1506,10 +1516,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
            * 或 12 首（先到哪个算哪个）：12 是给「断网 / 音源全挂」留的止损线，
            * 免得 500 首每首等 3 秒一路刷到底。
            */
-          deadKeys.current.add(key)
+          if (!netDown) deadKeys.current.add(key)
           /* 取链失败也要留痕：不然「点了下一首就没声音」只能靠猜是网络还是音源 */
           void bridge.trace(
             `loadfail ep=${ep} idx=${index} why=${why} pull=${pullFail.current} skip=${canSkip ? 1 : 0}`
+            + ` net=${netDown ? 1 : 0}`
             + ` name="${name}" msg=${detail.slice(0, 70)}`,
           )
           /*
@@ -1519,7 +1530,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
            * 自动切歌的节奏（3 秒 / 连续失败 800ms）一个字没动，只是不再把秒数
            * 写在界面上——连着挂几首时实际是 800ms，写 3 秒反而是假话。
            */
-          setTrackError(canSkip ? '加载失败 · 即将切到下一首' : '加载失败')
+          setTrackError(netDown ? '网络暂不可用，恢复后自动重试' : canSkip ? '加载失败 · 即将切到下一首' : '加载失败')
           /*
            * 留一个「网回来就自己重来」的记号。
            *
@@ -1528,6 +1539,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
            * 「好多歌都播放不了，得一首首自己重点」（2026-11-16）。
            */
           failRetry.current = { track, index, at: Date.now(), n: 0 }
+          if (netDown) {
+            /* 网的问题不是歌的问题：salvage 的重试额度还回去，网回来是全新的一轮 */
+            rescue.current = { key: '', n: 0 }
+            noteNetworkWeak()
+          }
           /*
            * 这一首废了：挡箭牌撤掉（见 `pendingIndex`）。
            *
@@ -2393,7 +2409,17 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
              */
             if (seen.key !== k || seen.text !== text || now - seen.at > 4000) {
               errSeen.current = { key: k, text, at: now }
-              if (netish && rolling) {
+              /*
+               * 安卓原生说「网络中断，恢复后自动继续播放」：播放器还挂着 wantPlay 在等网，
+               * 网回来自己会续播（netWatch / 重试探活 / 回前台立刻重开）。这里只贴提示，
+               * **不换源、不跳歌、不记 failRetry**——跳走会和原生续播抢方向盘，
+               * 正是「后台放久了歌自己跳没」的来源。
+               */
+              const netWait = /网络中断，恢复后自动继续播放/.test(text)
+              if (netWait) {
+                noteNetworkWeak()
+                void bridge.trace(`err net-wait idx=${here.index} 等网络恢复`)
+              } else if (netish && rolling) {
                 /* 还在响：让原生自己扛过这一波 */
                 void bridge.trace(`err net-rolling idx=${here.index}`)
               } else if (netish) {
@@ -2570,6 +2596,19 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       void bridge.trace('netback 额度重置，准备重试 idx=' + f.index)
     }
     window.addEventListener('online', netBack)
+    /*
+     * 「回到前台」也算网络回来。
+     *
+     * 安卓上系统掐后台网络（Doze / 省电冻结）时，WebView 的 `navigator.onLine`
+     * 一直还是 true，`online` 事件**根本不会发**——用户把应用打开、网络解冻了，
+     * 上面那条 `netBack` 却收不到任何信号，那一首就永远停在「网络暂不可用」。
+     * 两条来路都挂：原生 `MainActivity.onResume` 推的 `app://resume`，以及
+     * 页面自己的 `visibilitychange`（iOS / 桌面 / 个别不发事件 ROM 的兜底）。
+     */
+    const offAppResume = bridge.onAppResume(() => {
+      void bridge.trace('app resume → netback')
+      netBack()
+    })
 
     /*
      * 前后台对账：Rust 那条 250ms 的 `player://state` 广播线程靠这个标志决定推不推。
@@ -2577,7 +2616,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      * （放一晚上音乐就是十万条），所以后台一律停推，回前台立刻恢复。
      */
     const onVis = () => {
-      void bridge.setUiVisible(document.visibilityState !== 'hidden').catch(() => {})
+      const visible = document.visibilityState !== 'hidden'
+      void bridge.setUiVisible(visible).catch(() => {})
+      /* 回到前台：把断网期间没取到链的那一首立刻重试（见 netBack 的注释） */
+      if (visible) netBack()
     }
     document.addEventListener('visibilitychange', onVis)
     onVis()
@@ -2595,6 +2637,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
        */
       const f = failRetry.current
       if (f && !loadingRef.current && !playWant.current && !autoCancel.current && Date.now() - f.at > 6000) {
+        /*
+         * 已经响起来了就别再「重试」：原生等网成功后会把这一首自己接上
+         * （netWatch / 探活 / 回前台重开），这时再 startLoad 一遍等于把刚出声的
+         * 歌从头重放。
+         */
+        if (snapRef.current.playing && queueRef.current.index === f.index) {
+          failRetry.current = null
+        } else {
         const k = trackKey(f.track)
         if (retryTries.current.key !== k) retryTries.current = { key: k, n: 0 }
         if (retryTries.current.n < 2) {
@@ -2611,6 +2661,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
          * 这时网才回来。删掉记录等于彻底放弃那一首，用户还是得自己再点一遍。
          * 留着它，等 `online` 事件 / `navigator.onLine` 翻转时把额度还回去再试。
          */
+        }
       }
       void bridge.playerState().then(st => {
         const cur = snapRef.current
@@ -2762,6 +2813,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       window.clearInterval(dog)
       document.removeEventListener('visibilitychange', onVis)
       window.removeEventListener('online', netBack)
+      offAppResume()
       unsubs.forEach(u => u())
     }
   }, [])

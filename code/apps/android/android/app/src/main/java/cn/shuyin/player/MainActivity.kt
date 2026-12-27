@@ -1106,6 +1106,12 @@ class MainActivity : Activity() {
          * 离开前的样子（用户说的「桌面歌词的开关显示不准确」）。
          */
         bridge?.emit("app://resume", "{}")
+        /*
+         * 回到前台也是「网可能刚解冻」：Doze / 省电冻结期间卡在等网上的那一首
+         * （prepare 看门狗在等 / ExoPlayer 退避用完）立刻重开，不等下一轮退避。
+         * 用户的原话是「把应用打开，立马又能加载出来」。
+         */
+        try { PlaybackService.instance?.onAppForeground() } catch (_: Throwable) { /* 服务没起来时无妨 */ }
     }
 
     override fun onPause() {
