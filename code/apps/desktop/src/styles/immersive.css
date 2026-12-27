@@ -34,6 +34,25 @@
 .imm:focus { outline: none; }
 
 /*
+ * 收起：整页往下滑出（2026-12-27 用户反馈「收起播放页的时候突然跳转，有点突兀」）。
+ *
+ * `data-out` 只在「打开 → 关闭」那一下由 ImmersivePlayer 挂上（首次挂载时
+ * 本来就是关的，没有这个标记，不会先闪一帧再滑走）。用 animation 而不是改
+ * 关闭态的 transform：关闭态那个 12px / 64px 是给「进场」用的（手机上停在
+ * 64px 是为了保住光栅缓存，见 handoff.css），收起的位移要更大才看得出在往下落。
+ * 纯 transform + opacity：合成层上跑，不会每帧重烤整页模糊。
+ */
+.imm[data-out='true'] {
+  animation: imm-out 340ms var(--sy-ease-panel) both;
+  pointer-events: none;
+}
+@keyframes imm-out {
+  from { transform: translateY(0); opacity: 1; }
+  to { transform: translateY(100%); opacity: 0; }
+}
+html[data-reduced-motion='true'] .imm[data-out='true'] { animation-duration: 140ms; }
+
+/*
  * 开合动画那 300~460ms 的窗口（`data-anim` 由 ImmersivePlayer 写在根节点上）。
  *
  * 一、页内毛玻璃先关掉。

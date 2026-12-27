@@ -375,17 +375,18 @@ export function PlayBar({ onOpenQueue, queueOpen, onOpenNow, onOpenDetail, onOpe
       <div className="pb-mid">
         <div className="pb-ctl">
           <button className="icon-btn" aria-label="循环模式" onClick={p.cycleMode}
-            title={repeat === 'sequence' ? '顺序播放' : repeat === 'one' ? '单曲循环' : '随机播放'}>
+            data-tip={repeat === 'sequence' ? '顺序播放' : repeat === 'one' ? '单曲循环' : '随机播放'}
+            data-tip-pos="up">
             <RepeatIcon width={16} height={16} style={{ color: repeat !== 'sequence' ? 'var(--sy-accent-soft)' : undefined }} />
           </button>
-          <button className="icon-btn" aria-label="上一首" onClick={p.prev} disabled={!t}><IconPrev /></button>
+          <button className="icon-btn" aria-label="上一首" data-tip="上一首" data-tip-pos="up" onClick={p.prev} disabled={!t}><IconPrev /></button>
           <button className="play-primary" aria-label={p.loading ? '正在加载' : p.snapshot.playing ? '暂停' : '播放'}
-            aria-busy={p.loading} onClick={p.togglePlay} disabled={!t}>
+            aria-busy={p.loading} data-tip={p.loading ? '正在加载' : p.snapshot.playing ? '暂停' : '播放'} data-tip-pos="up" onClick={p.togglePlay} disabled={!t}>
             {p.loading
               ? <span className="spin-ring" aria-hidden="true" />
               : p.snapshot.playing ? <IconPause /> : <IconPlay />}
           </button>
-          <button className="icon-btn" aria-label="下一首" onClick={p.next} disabled={!t}><IconNext /></button>
+          <button className="icon-btn" aria-label="下一首" data-tip="下一首" data-tip-pos="up" onClick={p.next} disabled={!t}><IconNext /></button>
           <VolumeControl />
         </div>
         <ProgressControl />
@@ -396,12 +397,12 @@ export function PlayBar({ onOpenQueue, queueOpen, onOpenNow, onOpenDetail, onOpe
           桌面布局由 mobile.css 隐藏，只在 phone 形态出现 */}
       <div className="pb-mini-acts">
         <button className="play-primary" aria-label={p.loading ? '正在加载' : p.snapshot.playing ? '暂停' : '播放'}
-          aria-busy={p.loading} onClick={p.togglePlay} disabled={!t}>
+          aria-busy={p.loading} data-tip={p.loading ? '正在加载' : p.snapshot.playing ? '暂停' : '播放'} data-tip-pos="up" onClick={p.togglePlay} disabled={!t}>
           {p.loading
             ? <span className="spin-ring" aria-hidden="true" />
             : p.snapshot.playing ? <IconPause /> : <IconPlay />}
         </button>
-        <button className="icon-btn" aria-label="下一首" onClick={p.next} disabled={!t}><IconNext /></button>
+        <button className="icon-btn" aria-label="下一首" data-tip="下一首" data-tip-pos="up" onClick={p.next} disabled={!t}><IconNext /></button>
         <button className="icon-btn" data-panel-toggle aria-label="播放列表" title="播放列表"
           aria-expanded={queueOpen} onClick={onOpenQueue}>
           <IconQueue />
@@ -447,14 +448,14 @@ export function PlayBar({ onOpenQueue, queueOpen, onOpenNow, onOpenDetail, onOpe
             {p.onlineBusy ? '取链中' : '换源'}
           </button>
         )}
-        <button className="icon-btn" data-panel-toggle aria-label="桌面歌词" title="桌面歌词"
+        <button className="icon-btn" data-panel-toggle aria-label="桌面歌词" data-tip="桌面歌词" data-tip-pos="up"
           aria-pressed={lyricsOn} onClick={onOpenLyrics} disabled={!t}>
           <IconDesktopLyric width={16} height={16} style={{ color: lyricsOn ? 'var(--sy-accent-soft)' : undefined }} />
         </button>
-        <button className="icon-btn" data-panel-toggle aria-label="歌曲详情" title="歌曲详情" onClick={onOpenDetail} disabled={!t}>
+        <button className="icon-btn" data-panel-toggle aria-label="歌曲详情" data-tip="歌曲详情" data-tip-pos="up" onClick={onOpenDetail} disabled={!t}>
           <IconInfo />
         </button>
-        <button className="icon-btn" data-panel-toggle aria-label="播放列表" title="播放列表 (Q)"
+        <button className="icon-btn" data-panel-toggle aria-label="播放列表" data-tip="播放列表 (Q)" data-tip-pos="up"
           aria-expanded={queueOpen} onClick={onOpenQueue}>
           <IconQueue />
         </button>
@@ -498,11 +499,13 @@ function VolumeControl() {
     return () => el.removeEventListener('wheel', onWheel)
   }, [])
   return (
-    <span className="vol-wrap" ref={wrapRef} title="音量：悬停拖动，也可以直接用滚轮">
+    <span className="vol-wrap" ref={wrapRef}>
       <button
         className="icon-btn"
         aria-label={p.muted ? '取消静音' : '静音'}
         aria-pressed={p.muted}
+        data-tip={p.muted ? '取消静音' : '音量：拖动或滚轮调节'}
+        data-tip-pos="up"
         onClick={p.toggleMute}
       >
         {vol === 0 ? <IconVolumeMute width={16} height={16} />
@@ -685,7 +688,8 @@ export function Sidebar({ page, onNavigate, trackCount, onOpenNow, onOpenLibrary
     <aside className={'sidebar themed' + (collapsed ? ' collapsed' : '') + (car ? ' car-rail' : '')}>
       <div className="sb-head">
         <div className="sb-logo">疏音</div>
-        <button className="icon-btn" aria-label="折叠侧栏" onClick={() => setCollapsed(c => !c)}>
+        <button className="icon-btn" aria-label={collapsed ? '展开侧栏' : '折叠侧栏'}
+          data-tip={collapsed ? '展开侧栏' : '折叠侧栏'} onClick={() => setCollapsed(c => !c)}>
           <IconPanel />
         </button>
       </div>
@@ -726,7 +730,7 @@ export function Sidebar({ page, onNavigate, trackCount, onOpenNow, onOpenLibrary
             className={'sb-item ' + (page === it.id ? 'active' : '')}
             aria-current={page === it.id ? 'page' : undefined}
             onClick={() => onNavigate(it.id)}
-            title={it.label}
+            data-tip={it.label}
           >
             {it.icon}
             <span className="sb-label">{it.label}</span>
@@ -1363,7 +1367,8 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
             </button>
           </span>
         ) : (
-          <button className="q-rm" aria-label={'移除 ' + t.title} onClick={e => { e.stopPropagation(); removeAt(t.id) }}>
+          <button className="q-rm" aria-label={'移除 ' + t.title} data-tip="从播放列表移除"
+            onClick={e => { e.stopPropagation(); removeAt(t.id) }}>
             <IconClose width={12} height={12} />
           </button>
         )}
@@ -1464,7 +1469,7 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
               <button className="link-btn q-sort" aria-pressed={sorting} onClick={() => setSorting(v => !v)}>
                 {sorting ? '完成' : '排序'}
               </button>
-              <button className="icon-btn" aria-label="关闭播放列表" onClick={onClose}><IconClose /></button>
+              <button className="icon-btn" aria-label="关闭播放列表" data-tip="关闭" onClick={onClose}><IconClose /></button>
             </div>
           </>
         )}
@@ -1579,7 +1584,7 @@ export function TabletDock({ onOpenNow, onOpenQueue }: { onOpenNow(): void; onOp
     <aside className="tab-dock themed" aria-label="正在播放">
       <div className="td-head">
         <span>正在播放</span>
-        <button className="icon-btn" aria-label="展开播放页" onClick={onOpenNow}>
+        <button className="icon-btn" aria-label="展开播放页" data-tip="展开播放页" data-tip-pos="up" onClick={onOpenNow}>
           <IconPanel />
         </button>
       </div>

@@ -385,6 +385,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
    *   300ms        动画窗口结束 → 内容 140ms 淡入；
    *   520ms        内容画完再补背景模糊，别让这两件重活撞在同一帧。
    */
+  const wasOpen = useRef(false)
   useEffect(() => {
     const el = rootRef.current
     if (!el) return
@@ -392,9 +393,23 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
       el.dataset.settled = 'false'
       /* 退场也算动画窗口（关页时整页在往下滑，同样别让毛玻璃抢帧） */
       el.dataset.anim = 'out'
-      const id = window.setTimeout(() => { el.dataset.anim = 'false' }, mobile ? 340 : 300)
+      /*
+       * 收起动画（2026-12-27 用户反馈「收起播放页的时候突然跳转，有点突兀」）。
+       * `data-out` 只在「开着 → 关掉」那一下挂：首次挂载时本来就是关的，
+       * 挂上会先闪一帧再滑走。CSS 里按它播 `imm-out`（整页往下滑出）。
+       */
+      if (wasOpen.current) {
+        wasOpen.current = false
+        el.dataset.out = 'true'
+      }
+      const id = window.setTimeout(() => {
+        el.dataset.anim = 'false'
+        delete el.dataset.out
+      }, 380)
       return () => window.clearTimeout(id)
     }
+    wasOpen.current = true
+    delete el.dataset.out
     el.dataset.anim = 'in'
     const clearAnim = window.setTimeout(() => { el.dataset.anim = 'false' }, mobile ? 300 : 380)
     if (!mobile) {
@@ -1355,13 +1370,14 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
         aria-haspopup="menu"
         aria-expanded={dlOpen}
         disabled={!p.online}
-        title={
+        data-tip={
           !p.online
-            ? '本地歌曲已经在磁盘上，不需要下载'
+            ? '本地歌曲，不需要下载'
             : dlDoneQs.size
-              ? `已下载 ${dlDoneQs.size} 个音质 · 点开可以再下一个或看进度`
+              ? `已下载 ${dlDoneQs.size} 个音质`
               : '下载歌曲（可选音质）'
         }
+        data-tip-pos="up"
         onClick={() => setDlOpen(o => !o)}
       >
         {dlBusy ? <span className="spin-ring sm" aria-hidden="true" />
@@ -1622,13 +1638,16 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
               <button
                 className="icon-btn imm-icobtn"
                 aria-label="分享"
-                title="分享这首歌"
+                data-tip="分享"
                 onClick={shareCurrent}
               >
                 <IconShare width={15} height={15} />
               </button>
             )}
-            <TopSettings title="音质 · 音效 · 频谱 · 位置 · 视图">{menus}</TopSettings>
+            <TopSettings
+              title="音质 · 音效 · 频谱 · 位置 · 视图"
+              tip="调节 · 音质 / 音效 / 频谱 / 位置 / 视图"
+            >{menus}</TopSettings>
             {/* 音乐桌面 / 全屏：两个都是桌面窗口层面的事。
                 安卓上 musicDesk 是空实现、全屏按钮只是把系统栏再藏一次（=没有全屏），
                 留着的就是「点了没反应」——直接不渲染。
@@ -1642,7 +1661,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                   className="icon-btn imm-icobtn"
                   aria-label={deskOn ? '收起音乐桌面' : '打开音乐桌面'}
                   aria-pressed={deskOn}
-                  title={deskOn ? '收起音乐桌面' : '音乐桌面（铺满屏幕，可置底当壁纸）'}
+                  data-tip={deskOn ? '收起音乐桌面' : '音乐桌面（可置底当壁纸）'}
                   onClick={onToggleDesk}
                 >
                   <IconMonitor width={15} height={15} />
@@ -1651,7 +1670,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                   className="icon-btn imm-icobtn"
                   aria-label={full ? '退出全屏' : '全屏'}
                   aria-pressed={full}
-                  title={full ? '退出全屏 (F11)' : '全屏 (F11)'}
+                  data-tip={full ? '退出全屏 (F11)' : '全屏 (F11)'}
                   onClick={() => void toggleFull()}
                 >
                   {full
@@ -1660,7 +1679,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                 </button>
               </>
             )}
-            <button className="icon-btn imm-close" aria-label="收起播放页" title="收起 (Esc)" onClick={onClose}>
+            <button className="icon-btn imm-close" aria-label="收起播放页" data-tip="收起 (Esc)" data-tip-align="end" onClick={onClose}>
               <IconChevronDown width={18} height={18} />
             </button>
           </div>
@@ -1724,16 +1743,16 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
               </div>
               <ProgressControl />
               <div className="imm-solo-ctl">
-                <button className="icon-btn" aria-label="上一首" onClick={goPrev}>
+                <button className="icon-btn" aria-label="上一首" data-tip="上一首" data-tip-pos="up" onClick={goPrev}>
                   <IconPrev width={20} height={20} />
                 </button>
                 <button className="play-primary imm-play" aria-label={p.loading ? '正在加载' : p.snapshot.playing ? '暂停' : '播放'}
-                  aria-busy={p.loading} onClick={p.togglePlay}>
+                  aria-busy={p.loading} data-tip={p.loading ? '正在加载' : p.snapshot.playing ? '暂停' : '播放'} data-tip-pos="up" onClick={p.togglePlay}>
                   {p.loading
                     ? <span className="spin-ring" aria-hidden="true" />
                     : p.snapshot.playing ? <IconPause width={22} height={22} /> : <IconPlay width={22} height={22} />}
                 </button>
-                <button className="icon-btn" aria-label="下一首" onClick={goNext}>
+                <button className="icon-btn" aria-label="下一首" data-tip="下一首" data-tip-pos="up" onClick={goNext}>
                   <IconNext width={20} height={20} />
                 </button>
               </div>
@@ -2114,22 +2133,23 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
               <div className="imm-mf-ctl">
                 <div className="imm-mf-l">
                   <button className="icon-btn" aria-label="循环模式" onClick={p.cycleMode}
-                    title={repeat === 'sequence' ? '顺序播放' : repeat === 'one' ? '单曲循环' : '随机播放'}>
+                    data-tip={repeat === 'sequence' ? '顺序播放' : repeat === 'one' ? '单曲循环' : '随机播放'}
+                    data-tip-pos="up">
                     <RepeatIcon width={18} height={18}
                       style={{ color: repeat !== 'sequence' ? 'var(--sy-accent-soft)' : undefined }} />
                   </button>
-                  <button className="icon-btn imm-step" aria-label="上一首" onClick={goPrev}>
+                  <button className="icon-btn imm-step" aria-label="上一首" data-tip="上一首" data-tip-pos="up" onClick={goPrev}>
                     <IconPrev width={22} height={22} />
                   </button>
                 </div>
                 <button className="play-primary imm-play" aria-label={p.loading ? '正在加载' : p.snapshot.playing ? '暂停' : '播放'}
-                  aria-busy={p.loading} onClick={p.togglePlay}>
+                  aria-busy={p.loading} data-tip={p.loading ? '正在加载' : p.snapshot.playing ? '暂停' : '播放'} data-tip-pos="up" onClick={p.togglePlay}>
                   {p.loading
                     ? <span className="spin-ring" aria-hidden="true" />
                     : p.snapshot.playing ? <IconPause width={22} height={22} /> : <IconPlay width={22} height={22} />}
                 </button>
                 <div className="imm-mf-r">
-                  <button className="icon-btn imm-step" aria-label="下一首" onClick={goNext}>
+                  <button className="icon-btn imm-step" aria-label="下一首" data-tip="下一首" data-tip-pos="up" onClick={goNext}>
                     <IconNext width={22} height={22} />
                   </button>
                   <button className="icon-btn imm-queue-btn" aria-label="播放队列" onClick={onOpenQueue}>
@@ -2418,22 +2438,23 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
               <div className="imm-ctl">
                 <div className="imm-ctl-l">
                   <button className="icon-btn" aria-label="循环模式" onClick={p.cycleMode}
-                    title={repeat === 'sequence' ? '顺序播放' : repeat === 'one' ? '单曲循环' : '随机播放'}>
+                    data-tip={repeat === 'sequence' ? '顺序播放' : repeat === 'one' ? '单曲循环' : '随机播放'}
+                    data-tip-pos="up">
                     <RepeatIcon width={18} height={18}
                       style={{ color: repeat !== 'sequence' ? 'var(--sy-accent-soft)' : undefined }} />
                   </button>
-                  <button className="icon-btn imm-step" aria-label="上一首" onClick={goPrev}>
+                  <button className="icon-btn imm-step" aria-label="上一首" data-tip="上一首" data-tip-pos="up" onClick={goPrev}>
                     <IconPrev width={22} height={22} />
                   </button>
                 </div>
                 <button className="play-primary imm-play" aria-label={p.loading ? '正在加载' : p.snapshot.playing ? '暂停' : '播放'}
-                  aria-busy={p.loading} onClick={p.togglePlay}>
+                  aria-busy={p.loading} data-tip={p.loading ? '正在加载' : p.snapshot.playing ? '暂停' : '播放'} data-tip-pos="up" onClick={p.togglePlay}>
                   {p.loading
                     ? <span className="spin-ring" aria-hidden="true" />
                     : p.snapshot.playing ? <IconPause width={22} height={22} /> : <IconPlay width={22} height={22} />}
                 </button>
                 <div className="imm-ctl-r">
-                  <button className="icon-btn imm-step" aria-label="下一首" onClick={goNext}>
+                  <button className="icon-btn imm-step" aria-label="下一首" data-tip="下一首" data-tip-pos="up" onClick={goNext}>
                     <IconNext width={22} height={22} />
                   </button>
                   {/* 设计稿控制行右侧是「队列」（桌面版的队列在工具带里，手机没有那一条） */}
@@ -2449,6 +2470,8 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                       className="icon-btn"
                       aria-label={p.muted ? '取消静音' : '静音'}
                       aria-pressed={p.muted}
+                      data-tip={p.muted ? '取消静音' : '静音'}
+                      data-tip-pos="up"
                       onClick={p.toggleMute}
                     >
                       {vol === 0 ? <IconVolumeMute width={17} height={17} /> : <IconVolume width={17} height={17} />}

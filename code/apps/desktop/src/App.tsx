@@ -980,6 +980,7 @@ export function App() {
       seen.set(raw, now)
       const link = parseDeeplink(raw)
       if (!link) return
+      void bridge.trace(`deeplink handle "${link.title}" p=${link.platform ?? '-'} id=${link.id ?? '-'}`)
       try {
         const song = await resolveDeeplink(link)
         if (!alive) return
@@ -988,7 +989,20 @@ export function App() {
           nav('search')
           return
         }
-        p.playOne(toLocalTrack(song))
+        void bridge.trace(`deeplink play "${song.name}" ${song.source}:${song.songmid || song.id}`)
+        /*
+         * 冷启动时播放器还在恢复上次的队列 / 曲目（`PlayerProvider` 的 hydrate）。
+         * 不等它跑完就 `playOne`，恢复那一轮后脚会把队列换回旧歌、把刚点的这首冲掉
+         * ——用户看到的还是「链接打开了，放的仍是原来那首」。等它就绪再点歌，
+         * 顺序永远是「恢复完 → 把分享的这首插到下一首并播放」。
+         * 已经开着（热启动）时 `ready` 早就是 true，这里一次都不等。
+         */
+        for (let i = 0; i < 60 && alive && !pRef.current.ready; i++) {
+          await new Promise(r => window.setTimeout(r, 50))
+        }
+        if (!alive) return
+        /* 用 ref 取最新的播放器：下面 effect 的依赖里**不能放 `p`**（见下） */
+        pRef.current.playOne(toLocalTrack(song))
       } catch (e) {
         if (alive) toast(e instanceof Error ? e.message : '打不开这个链接', { bad: true })
       }
@@ -1008,7 +1022,17 @@ export function App() {
       document.removeEventListener('visibilitychange', onVisible)
       window.removeEventListener('focus', onFocus)
     }
-  }, [nav, p])
+    /*
+     * **依赖只有 `nav`**（2026-12-27 用户反馈「点分享链接只打开应用，还在放原来那首」）。
+     *
+     * 以前这里是 `[nav, p]`：`p` 是播放器上下文，播放中快照每 250ms 换一次身份
+     * → 这个 effect 每 250ms 卸载重建一次。后果两条：
+     *   1. 上一轮的 `alive` 立刻变 false，`resolveDeeplink`（要联网搜一次，几百毫秒）
+     *      还没回来就被丢弃 —— 链接取走了、歌却没播，界面还停在原来的歌上；
+     *   2. `onDeeplink` 每次都要动态 import + listen 重新挂，中间有空窗，事件可能丢。
+     * 播放器改走 `pRef`，effect 只在挂载时建一次。
+     */
+  }, [nav])
 
   // 设置还没读出来：先铺一张同色的静态底（绝不留白屏），最多 1.2s
   if (firstLaunch === null) {

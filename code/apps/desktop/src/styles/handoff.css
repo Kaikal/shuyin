@@ -554,6 +554,15 @@ html[data-shell='phone'] .imm[data-open='true'] {
     transform 280ms var(--sy-ease-panel);
 }
 /*
+ * 收起动画期间必须留在最上层。
+ *
+ * 关闭态的 `z-index: 1` 是**立刻生效**的（压在首页下面，合成器能整层剔除），
+ * 不抬回来的话整页会在 data-open=false 的那一帧被首页瞬间盖住——用户看到的
+ * 就是「啪」一下跳转，根本看不到往下滑（2026-12-27 反馈）。
+ * `data-out` 由 ImmersivePlayer 挂 380ms，动画本身见 immersive.css 的 imm-out。
+ */
+html[data-shell='phone'] .imm[data-out='true'] { z-index: 60; }
+/*
  * 底部压深**做在整页背景上**，不做在控制区那一块。
  *
  * 以前是给 `.imm-mp-foot` 铺一层 90% 黑，而那块只有内容宽（348），
@@ -1214,6 +1223,27 @@ html[data-shell='phone'] .imm-progress .progress .track {
   height: 4px;
   border-radius: 999px;
   background: var(--hd-line-strong);
+  /* 热区伪元素要压在时间行之上（见下） */
+  z-index: 2;
+}
+/*
+ * 进度条热区（2026-12-27 用户反馈「手机上直接点进度条经常不跳转，得拖动才有效，
+ * 还容易点到上面那排按钮」）。
+ *
+ * 轨道只有 4px 高——手指根本点不中，偏几个像素就落到上面「收藏/下载/评论/分享/更多」
+ * 那一行上。这里用伪元素把可点范围上下各撑出去一圈（视觉不变、不改布局）：
+ *   上 6px：只吃到操作行按钮自己的下内边距（按钮 38 高、下 padding 4px），
+ *          不会抢走上面那排按钮的点击；
+ *   下 16px：连时间那一行一起算进热区（时间不是按钮，点它跳转符合直觉）。
+ * 轨道本身有 `touch-action: none`（shell.css），按下就归进度条，不会被滚动抢走。
+ */
+html[data-shell='phone'] .imm-progress .progress .track::before {
+  content: '';
+  position: absolute;
+  left: -10px;
+  right: -10px;
+  top: -6px;
+  bottom: -16px;
 }
 html[data-shell='phone'] .imm-progress .progress .track.hover { transform: none; }
 html[data-shell='phone'] .imm-progress .progress .fill { border-radius: 999px; }

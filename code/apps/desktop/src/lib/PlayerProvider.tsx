@@ -111,6 +111,14 @@ interface PlayerCtx {
   library: LocalTrack[]
   libraryVersion: number
   lastScanAt: number | null
+  /**
+   * 启动恢复（队列 / 上次在听哪首 / 原生是否还挂着音源）跑完了没有。
+   *
+   * 分享深链（`shuyin://song`）冷启动时要等它：不等就 `playOne`，恢复那一轮
+   * 后脚会把队列换回旧歌，把刚点的那首冲掉（用户 2026-12-27 反馈
+   * 「点链接打开还在放原来那首」）。
+   */
+  ready: boolean
   /** 最近一次扫描覆盖的根目录 */
   lastRoots: string[]
   /** 上次扫描跳过的无效文件数（非音频 / 过短 / 录音） */
@@ -886,6 +894,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, [])
   /** 恢复完成前不要回写队列：否则首帧的空队列会把上次的曲单覆盖掉 */
   const hydrated = useRef(false)
+  /** 对外可见的 hydration 标记：深链要等它再点歌（见 PlayerCtx.ready） */
+  const [ready, setReady] = useState(false)
   /** 本次启动是否从存档里恢复了曲目/进度 */
   const restored = useRef(false)
   /**
@@ -2054,6 +2064,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         setSnapshot(s => ({ ...s, playing: st.playing, position: st.position, duration: st.duration }))
       }
       hydrated.current = true
+      setReady(true)
 
       unsubs.push(bridge.onPlayerEvent(({ payload }) => {
         const p = payload as PlayerSnapshot & {
@@ -5350,6 +5361,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     retryCurrent,
     changeQuality,
     library, libraryVersion, lastScanAt, lastRoots, lastSkipped, lastTruncated, scanScope,
+    ready,
     playList, playOne, next, prev, togglePlay, play, seek, setVolume, cycleMode,
     muted, toggleMute, nudgeVolume,
     setScrubbing: (b: boolean) => { scrubRef.current = b },
@@ -5358,7 +5370,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     trackError,
     sleep, setSleep, audioGuard, setAudioGuard,
   }), [queueState, snapshot, scanning, scanProgress, library, libraryVersion, lastScanAt, lastRoots,
-    lastSkipped, lastTruncated, scanScope, loading,
+    lastSkipped, lastTruncated, scanScope, ready, loading,
     onlineBusy, onlineSource, onlineQuality, onlineVia, onlineActual, onlineNotice,
     switchSource, changeQuality, retryCurrent,
     playList, playOne, next, prev, togglePlay, play, seek, setVolume, cycleMode,

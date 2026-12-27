@@ -16,7 +16,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { IconSettings } from './icons'
 
-export function TopSettings({ title, children }: { title?: string; children: ReactNode }) {
+export function TopSettings({ title, tip, children }: { title?: string; tip?: string; children: ReactNode }) {
   const [open, setOpen] = useState(false)
   /* 退场留白：同 ChipMenu——直接 `open && …` 是瞬间消失，和进场动画不对称 */
   const [shown, setShown] = useState(false)
@@ -54,7 +54,9 @@ export function TopSettings({ title, children }: { title?: string; children: Rea
         aria-haspopup="true"
         aria-expanded={open}
         aria-label={title ?? '调节'}
-        title={title ?? '调节'}
+        /* 悬停提示走 data-tip（自定义气泡，桌面壳层才显示，见 global.css）：
+           原生 title 要悬停一秒才出来，手机上点一下还会挂在那儿 */
+        data-tip={tip ?? title ?? '调节'}
         onClick={() => setOpen(o => !o)}
       >
         <IconSettings width={15} height={15} />
