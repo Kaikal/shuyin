@@ -1397,8 +1397,8 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
   )
 
   /** 播放按钮下面那一排：点一下即生效的开关（Folia / 全屏歌词 / 桌面歌词 / 列表）。
-   *  文字包在 `.it-lbl` 里：窄窗（列宽只有 264）时 CSS 会把它藏起来只留图标，
-   *  否则 4 颗芯片必然换行，第二行孤零零一颗特别难看。 */
+   *  每颗都带文字（`.it-lbl`）：2026-12-27 用户反馈「这几个按钮也加上文字说明」，
+   *  以前窄窗 CSS 会把文字藏掉只留图标，现在窄窗只收紧 padding/gap，文字始终在。 */
   const quick = (
     <div className="imm-tools" role="toolbar" aria-label="播放控制">
       <button className="imm-tool" onClick={toggleFolia} aria-pressed={foliaFx}

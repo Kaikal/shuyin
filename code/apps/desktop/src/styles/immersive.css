@@ -489,13 +489,15 @@ html[data-reduced-motion='true'] .imm[data-out='true'] { animation-duration: 140
 .imm-tools .imm-chip,
 .imm-tools .imm-tool { white-space: nowrap; }
 /*
- * 窄窗（封面列只有 264）：4 颗芯片带文字肯定放不下，会换行。
- * 这里只留图标——图标本身有 title，悬停能看到含义，一行排得干干净净。
+ * 窄窗（封面列只有 300）：4 颗芯片带文字得收紧一点才放得下一行。
+ * 2026-12-27 用户反馈「这几个按钮也加上文字说明」——以前这里直接
+ * `display: none` 把文字藏了，只留图标（图标含义全靠猜）。现在改成
+ * 收 padding / gap，实测 300 列宽下总宽 ~281px，一行排得下；
+ * 真挤不下也是整颗换行，不会把字拧成竖排（上面已 white-space: nowrap）。
  */
 @media (max-width: 1180px) {
-  .imm-tools > .imm-tool { padding: 0 9px; gap: 0; }
-  .imm-tools .it-lbl { display: none; }
-  .imm-tools { gap: 5px; }
+  .imm-tools > .imm-tool { padding: 0 6px; gap: 4px; }
+  .imm-tools { gap: 3px; }
 }
 /*
  * 芯片文字不换行 + 挤不下就省略。
@@ -978,6 +980,18 @@ html[data-reduced-motion='true'] .imm[data-out='true'] { animation-duration: 140
    * 「专辑模式太靠上，离下面的按钮太远」——和唱片模式拉到同一起点就对齐了。
    */
   padding-top: 28px;
+}
+/*
+ * 专辑（方形封面）模式：顶部再往下放一截。
+ * 2026-12-27 用户反馈「专辑模式时这个布局整体往下移动一点，现在太靠上了」：
+ * 封面 + 歌名/歌手/专辑这一块比唱片矮得多，28px 的呼吸位配上整列高度，
+ * 视觉重心明显偏上，下面到进度条之间空出一大段。
+ * 只动左列顶部的这一块——进度条/控制行由 `margin-top: auto` 贴着底，
+ * 所以加 padding 只是把「上方空白」和「下方空白」拉匀，控制条不会跟着下沉。
+ * 用 vh 跟着窗口高度走：高窗多让一点、矮窗自动收回 28，不会把底部挤出去。
+ */
+html[data-shell='desk'] .imm-grid[data-view='cover'] .imm-art {
+  padding-top: clamp(28px, 7vh, 64px);
 }
 /* 这两块必须撑满列宽：`align-items: center` 会让 flex 子项按内容收缩，
    进度条会缩成一小段、工具带会挤成一坨 */
