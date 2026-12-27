@@ -293,6 +293,18 @@ function hasNativeSource(live: LiveProbe | null): boolean {
 }
 
 /**
+ * 这一帧里原生报的「当前音源」（在线是 url，本地是 path；两套命名都认）。
+ *
+ * 原生状态帧只有 `index`、没有曲目 id：队列被换掉 / 列表里点了同一位置上的
+ * 另一首歌时下标可能没变（0 → 0），光比 index 会把上一首的音源当成当前这首。
+ * 帧里的 `track_url` / `track_path` 才说明原生手里真正装着哪条源。
+ */
+function nativeSrcOf(live: LiveProbe | null): string {
+  if (!live) return ''
+  return live.trackUrl || live.trackPath || live.track_url || live.track_path || ''
+}
+
+/**
  * 歌词统一入口。
  * 本地曲目：同名 .lrc / 内嵌 → lrclib 兜底；
  * 在线曲目：直接问平台（网易云/QQ/酷我/酷狗的歌词接口都通了），
@@ -842,6 +854,36 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const retryTries = useRef<{ key: string; n: number }>({ key: '', n: 0 })
   /** Rust 侧当前已加载的曲目路径（用于「恢复上次曲目后点播放」时判断是否需要先加载） */
   const loadedRef = useRef<string | null>(null)
+  /**
+   * 前端最后一次**真正下发给原生**的音源：曲目 key + 当时给的 url / path。
+   *
+   * 原生状态帧只报 `index`、不报曲目 id。队列换了而当前下标没变（0 → 0）时，
+   * 原生手里还挂着上一首的音源，只比 index 会把它当成「这首已经加载好了」：
+   *   · 点播放直接 `resume()` 出**上一首**的声音（2026-12-27 华为日志：
+   *     界面显示 Edge of the Knife，耳机里是风陵渡）；
+   *   · 加载判定被上一首的时长骗过去（两首时长接近时），转圈提前收掉，
+   *     用户点播放又落进「取消加载」分支，歌一直起不来。
+   * 记下下发过的这条源，和帧里的 `track_url` / `track_path` 对一眼就能分清。
+   * 只在 `playFile` / `playUrl` 真正发出时写；原生帧里没有源（被 stop / 还没 open）
+   * 时清空。
+   */
+  const nativeSrc = useRef<{ key: string; src: string } | null>(null)
+  /**
+   * 原生手里装着的是不是**这首歌**（而不只是「同一个下标」）。
+   *
+   * 没下发过记录（页面重挂 / 会话接管，前端没参与那次加载）时退回只看下标，
+   * 不挡原有行为；有记录时必须曲目 key 和帧里的音源都对得上。
+   */
+  const nativeHolds = useCallback((
+    t: LocalTrack | null | undefined,
+    live: LiveProbe | null,
+    idx: number,
+  ): boolean => {
+    if (!t || !live || live.index !== idx || !hasNativeSource(live)) return false
+    const held = nativeSrc.current
+    if (!held) return true
+    return held.key === trackKey(t) && (!held.src || held.src === nativeSrcOf(live))
+  }, [])
   /** 恢复完成前不要回写队列：否则首帧的空队列会把上次的曲单覆盖掉 */
   const hydrated = useRef(false)
   /** 本次启动是否从存档里恢复了曲目/进度 */
@@ -1050,6 +1092,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     if (!online) {
       /* 本地曲目交给原生直接读文件，这一下就算「已加载」 */
       loadedRef.current = key
+      nativeSrc.current = { key, src: track.path }
       void bridge.playFile(track.path, index, { ...opts, startAt: startAtNow(), autoplay: (opts?.autoplay ?? true) && !autoCancel.current, epoch: ep })
         .catch(e => {
           /*
@@ -1062,6 +1105,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           if (seq !== onlineSeq.current) return
           void bridge.trace(`playfile throw idx=${index} ${String(e).slice(0, 60)}`)
           loadedRef.current = null
+          if (nativeSrc.current?.key === key) nativeSrc.current = null
           salvageRef.current?.(`playfile:${String(e).slice(0, 40)}`)
         })
       return
@@ -1205,11 +1249,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           })
           .catch(() => {})
         loadedRef.current = trackKey(track)
+        nativeSrc.current = { key, src: hit }
         void bridge.playFile(hit, index, { ...opts, startAt: startAtNow(), autoplay: (opts?.autoplay ?? true) && !autoCancel.current, epoch: ep })
           .catch(e => {
             if (seq !== onlineSeq.current) return
             void bridge.trace(`playfile(cache) throw idx=${index} ${String(e).slice(0, 60)}`)
             loadedRef.current = null
+            if (nativeSrc.current?.key === key) nativeSrc.current = null
             salvageRef.current?.(`playfile-cache:${String(e).slice(0, 40)}`)
           })
         return
@@ -1307,6 +1353,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           }
           if (bits.length) setOnlineNotice(bits.join(' · '))
           loadedRef.current = trackKey(track)
+          nativeSrc.current = { key, src: r.url }
           void bridge.playUrl(r.url, index, {
             // 换平台后时长可能和搜索结果的元数据不同，进度条要用真实那条的时长
             durationHint: r.duration || track.duration,
@@ -1320,6 +1367,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             if (seq !== onlineSeq.current) return
             void bridge.trace(`playurl throw idx=${index} ${String(e).slice(0, 60)}`)
             loadedRef.current = null
+            if (nativeSrc.current?.key === key) nativeSrc.current = null
             salvageRef.current?.(`playurl:${String(e).slice(0, 40)}`)
           })
           /*
@@ -1881,6 +1929,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
               restored.current = true
               resumePos.current = 0
               loadedRef.current = trackKey(lt)
+              {
+                const heldSrc = nativeSrcOf(live as LiveProbe)
+                nativeSrc.current = heldSrc ? { key: trackKey(lt), src: heldSrc } : null
+              }
               loadExpect.current = lt.duration || live.duration || 0
               curLoad.current = { track: lt, index: liveIdx }
               lastPlayedIndex.current = liveIdx
@@ -2039,6 +2091,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
          * 不能只看 `duration > 0`：`Cmd::Play` 在换歌时并不清零时长，
          * 上一首的 3:12 会立刻把转圈关掉。
          */
+        const frameSrc = nativeSrcOf(p as unknown as LiveProbe)
+        /*
+         * 原生这一帧没挂任何音源（被 stop / 还没 open）：前端记的那条下发源作废。
+         * 否则之后 `nativeHolds` 会一直拿一条已经不存在的源去比对。
+         */
+        if (!frameSrc) nativeSrc.current = null
         if (loadingRef.current) {
           const expect = loadExpect.current
           /*
@@ -2046,11 +2104,26 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
            * 「是」处理——宁可退回旧行为，也不能让转圈永远停不下来。
            */
           const idx = (p as { index?: number }).index
-          const sameTrack = loadIndex.current == null || typeof idx !== 'number' || idx === loadIndex.current
+          /*
+           * **帧里的音源也得是这一轮要加载的那条**（2026-12-27 华为日志）。
+           *
+           * 队列换了 / 列表里点了同一位置上的另一首时，旧歌那一帧的 `index`
+           * 和新歌一样（0 → 0），时长也可能刚好接近（196 vs 195）——只比 index
+           * 和时长会把上一首的帧当成「新歌已经准备好了」，转圈提前收掉，用户再点
+           * 播放就落进「取消加载」分支，歌一直起不来。
+           * 这一轮下发的源还没到原生手里（取链还在飞）时，`nativeSrc` 记的还是
+           * 上一首的 key：这时帧里的源一定对不上，按「不是这一首」处理。
+           */
+          const held = nativeSrc.current
+          const here = curLoad.current
+          const srcOk = !held || !frameSrc
+            ? true
+            : held.key === (here ? trackKey(here.track) : '') && frameSrc === held.src
+          const sameTrack = (loadIndex.current == null || typeof idx !== 'number' || idx === loadIndex.current) && srcOk
           const durOk = sameTrack && p.duration > 0 && (expect <= 1 || Math.abs(p.duration - expect) < 2)
           if ((p.playing && sameTrack) || durOk || p.error) {
             stopLoading()
-          } else if (p.playing && typeof idx === 'number' && performance.now() - loadAt.current > 2000) {
+          } else if (p.playing && srcOk && typeof idx === 'number' && performance.now() - loadAt.current > 2000) {
             /*
              * 「确实在响，但报的下标和我在等的不是同一个」——不能再转下去了。
              *
@@ -3312,6 +3385,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     stopLoading()
     curLoad.current = { track: t, index: auto }
     loadedRef.current = trackKey(t)
+    {
+      const stSrc = nativeSrcOf(st as unknown as LiveProbe)
+      if (stSrc) nativeSrc.current = { key: trackKey(t), src: stSrc }
+    }
     loadExpect.current = t.duration || 0
     curOnlineRef.current = isOnlineTrack(t)
     lastPlayedIndex.current = auto
@@ -4208,6 +4285,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      * 而 resume 落到一个没有音源的播放器上什么都不会发生 —— 又一次「点了没反应」。
      */
     loadedRef.current = null
+    nativeSrc.current = null
     pendingIndex.current = null
     stopLoading()
     snapRef.current = { ...snapRef.current, playing: false }
@@ -4638,8 +4716,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      * `hasNativeSource` 同时认 camelCase（Tauri）和 snake_case（安卓）。
      * 只认后者的话 iOS 上恒为假——这条分支从来没走到过，
      * 于是每次「暂停 → 播放」都掉进重新加载。
+     *
+     * 还必须确认原生手里装的是**这首**（见 `nativeHolds`）：只看 `index` 的话，
+     * 队列换了 / 列表里点了同一位置上的另一首歌（0 → 0）时，原生还挂着上一首的
+     * 音源，这一下 `resume()` 放出来的就是上一首（2026-12-27 华为日志：
+     * 界面是 Edge of the Knife，耳机里是风陵渡）。
      */
-    const onNative = !!t0 && !!live && live.index === queueState.index && hasNativeSource(live)
+    const onNative = nativeHolds(t0, live, queueState.index)
 
     /*
      * 留痕：这一下点下去到底走进了哪条分支。
@@ -4670,7 +4753,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      * 现在统一翻成取消：`autoCancel` 让这一轮取链落地时不出声，`pause()` 把
      * 原生那边的待播意图撤掉。真想让它在加载完之后播，再点一下就行（走 ②）。
      */
-    if (!nowPlaying && (loadingRef.current || (live?.want === true && live?.playing !== true))) {
+    if (!nowPlaying && (loadingRef.current || (onNative && live?.want === true && live?.playing !== true))) {
       playWant.current = { want: false, until: performance.now() + 800 }
       autoCancel.current = true
       /* 这一下也是「停」：把失败分支排的自动跳歌 / 自动重试一并撤掉，
@@ -4808,7 +4891,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       failRetry.current = null
       void bridge.pause(ep, 'toggle:pause')
     }
-  }, [snapshot.duration, queueState, bumpEpoch, resumeIntent, stopLoading])
+  }, [snapshot.duration, queueState, bumpEpoch, resumeIntent, stopLoading, nativeHolds])
 
   /**
    * 明确「我要听」——媒体键 play / 锁屏卡 play 走这里，与 togglePlay 分开。
@@ -4831,7 +4914,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const t = currentTrack(queueState)
     if (!t) return
     const live = lastKnownPlayerState() as LiveProbe | null
-    const onNative = !!live && live.index === queueState.index && hasNativeSource(live)
+    const onNative = nativeHolds(t, live, queueState.index)
 
     if (loadingRef.current) {
       /* 取链在飞：不 pause、不重新加载（那会顶掉正在回来的链），解开锁即可 */
@@ -4860,7 +4943,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       autoplay: true,
       why: 'play:reload',
     })
-  }, [queueState, bumpEpoch, resumeIntent, startLoad, armResumeGuard])
+  }, [queueState, bumpEpoch, resumeIntent, startLoad, armResumeGuard, nativeHolds])
 
   /**
    * `alreadyApplied`：原生**已经**跳过这一次了，这里只把界面跟上（见下面

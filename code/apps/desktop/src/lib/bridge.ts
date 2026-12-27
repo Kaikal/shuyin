@@ -944,6 +944,29 @@ export const bridge = {
   },
 
   /**
+   * 订阅「原生收到一条新的分享深链」（桌面端）。
+   *
+   * 应用已经开着、窗口本来就是可见的时候，`visibilitychange` 不会触发，
+   * 光靠 `takeDeeplink` 的「回到前台再取一次」拿不到链接。原生落盘后
+   * 会推一条 `app://deeplink` 事件，这里接住后再去取。
+   */
+  onDeeplink(cb: (raw: string) => void): () => void {
+    if (!isTauri) return () => {}
+    let unlisten: (() => void) | null = null
+    let disposed = false
+    import('@tauri-apps/api/event').then(({ listen }) => {
+      if (disposed) return
+      listen<string>('app://deeplink', e => {
+        const raw = typeof e.payload === 'string' ? e.payload : ''
+        if (raw) cb(raw)
+      }).then(u => {
+        if (disposed) u(); else unlisten = u
+      })
+    })
+    return () => { disposed = true; unlisten?.() }
+  },
+
+  /**
    * 选一个歌单文件。
    *
    * `name` 由原生算好回传 —— iOS 的 `file://` URL 里中文是百分号编码的，

@@ -19,7 +19,6 @@
 //! 命令行收到后交给 `stage_deeplink` 落盘，前端取走搜索播放。
 
 use std::env;
-use std::fs;
 use std::path::PathBuf;
 
 use winreg::enums::HKEY_CURRENT_USER;
@@ -61,7 +60,27 @@ pub fn register() -> Result<(), String> {
 }
 
 /// 取当前进程 exe 的绝对路径。
+///
+/// **不能直接用 `fs::canonicalize` 的结果**：Windows 上它返回的是
+/// `\\?\D:\...\shuyin.exe` 这种 verbatim 前缀路径，写进注册表后系统
+/// （ShellExecute）解析 `"\\?\..."` 会失败，点链接根本没反应
+/// （2026-12-27 实查：注册表里正是 `"\\?\D:\Shuyin\shuyin-desktop.exe" --deeplink "%1"`）。
+/// `env::current_exe()` 本身已经是绝对路径，只需要把可能带上的 `\\?\`
+/// 前缀剥掉（`\\?\UNC\server\share` 还原成 `\\server\share`）。
 fn self_exe() -> Result<PathBuf, String> {
     let exe = env::current_exe().map_err(|e| format!("取进程 exe 路径失败: {e}"))?;
-    fs::canonicalize(&exe).map_err(|e| format!("解析进程 exe 路径失败: {e}"))
+    Ok(strip_verbatim(exe))
+}
+
+/// 去掉 Windows 扩展长度路径前缀，还原成普通可执行路径。
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    /* 先转成独立 String：`to_string_lossy()` 的 Cow 会借着 `p`，else 分支就移不走 p 了 */
+    let s = p.to_string_lossy().into_owned();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p
+    }
 }

@@ -13,7 +13,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.7.batch51";
+pub const BUILD_TAG: &str = "1.0.7.batch52";
 /// 原生侧跨平台兜底取链（后台 relay / 预取 / 同曲换源共用）
 pub mod altsearch;
 /// 封面小图（原生接歌时给系统卡补封面）
@@ -1004,28 +1004,22 @@ async fn check_update(url: Option<String>) -> Result<UpdateInfo, String> {
     })
 }
 
-/// 用系统默认浏览器打开下载页。只认 http/https——别把任意字符串丢给系统命令。
+/// 用系统默认浏览器打开链接。只认 http/https——别把任意字符串丢给系统命令。
+///
+/// Windows 以前走 `cmd /C start "" <url>`：分享链接带多个 `&` 参数，
+/// `cmd` 会把 `&` 当成命令分隔符，链接被截断成半截（`?p=tx` 之后就没了），
+/// 落地页读不到歌名等于什么都没打开（2026-12-27 实查）。改走 opener 插件，
+/// 参数不经过 shell 解析。
 #[tauri::command]
-fn open_url(url: String) -> Result<(), String> {
+fn open_url(app: AppHandle, url: String) -> Result<(), String> {
     let u = url.trim();
     if !(u.starts_with("https://") || u.starts_with("http://")) {
         return Err("只支持 http/https 链接".into());
     }
-    #[cfg(windows)]
-    {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", u])
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(u)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_url(u.to_string(), None::<&str>)
+        .map_err(|e| format!("打开链接失败：{e}"))
 }
 
 /// macOS 应用内更新：下载 dmg 到临时目录并直接挂载打开。
@@ -2726,6 +2720,13 @@ pub(crate) fn stage_deeplink(app: &AppHandle, url: &tauri::Url) {
     }
     if std::fs::write(&f, raw).is_ok() {
         append_log(app, &format!("deeplink: 收到 {raw}"));
+        /*
+         * 应用已经开着（Windows 单实例回调 / 已在后台）时，窗口可能本来就
+         * 是可见的，`visibilitychange` 不会触发——前端只靠「回到前台再取一次」
+         * 永远拿不到这条链接。这里直接推一条事件让前端立刻取走。
+         * 冷启动时 WebView 还没就绪、事件会丢，由前端挂载后的 take_deeplink 兜住。
+         */
+        let _ = app.emit("app://deeplink", raw);
     }
 }
 
@@ -4345,7 +4346,24 @@ fn do_tray_action(app: &AppHandle, id: &str) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    /*
+     * 单实例插件必须**第一个**注册：Tauri 按注册顺序执行各插件的 setup，
+     * 第二个实例要在其它插件初始化、创建窗口之前就被拦下并退出，
+     * 否则重复启动会先跑一遍 store / fs 等初始化。
+     */
+    #[cfg(desktop)]
     let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            append_log(app, "single.instance 第二次启动，唤起主窗口");
+            /* 分享链接唤起：系统会带 `--deeplink shuyin://song?…`，转交给主进程 */
+            #[cfg(windows)]
+            handle_deeplink_args(app, &argv);
+            show_main_window(app);
+        }));
+    #[cfg(not(desktop))]
+    let builder = tauri::Builder::default();
+
+    let builder = builder
         .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
@@ -4357,17 +4375,6 @@ pub fn run() {
         .manage(TrayGeom::default())
         .manage(TrayShownAt::default())
         .manage(NowMetaState::default());
-
-    /* 单实例是桌面概念：iOS 上重复启动由系统管理，插件也没有移动端实现 */
-    #[cfg(desktop)]
-    let builder = builder
-        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            append_log(app, "single.instance 第二次启动，唤起主窗口");
-            /* 分享链接唤起：系统会带 `--deeplink shuyin://song?…`，转交给主进程 */
-            #[cfg(windows)]
-            handle_deeplink_args(app, &argv);
-            show_main_window(app);
-        }));
 
     /*
      * macOS / iOS：WebContent 进程崩溃或被系统因内存压力回收时，Tauri 默认实现会

@@ -13,14 +13,12 @@ import { useShell } from '../lib/shellMode'
 import { lyricAt, loadLyrics } from '../lib/lyrics'
 import { Cover } from './Cover'
 import { ActionSheet } from './ActionSheet'
+import { openShare } from './ShareSheet'
 import { AddToPlaylistDialog } from './AddToPlaylistDialog'
 import { ContextMenu, type MenuItem } from './ContextMenu'
 import { useDownloads } from '../lib/DownloadsProvider'
 import { consumeLongPress, longPressProps } from '../lib/longPress'
 import { useFavs, favRecOf } from '../lib/favTracks'
-import { renderShareCard, shareLines } from '../lib/shareCard'
-import { toast } from '../lib/toast'
-import { isDesktop, isTauri, bridge } from '../lib/bridge'
 import {
   IconChevronLeft, IconChevronUp, IconClose, IconCog, IconDesktopLyric, IconDownloads, IconGrip, IconHeart, IconHeartFilled, IconInfo, IconLyric, IconMore, IconMusicNote, IconNext,
   IconPause, IconPlay, IconPlaylist, IconPrev, IconQueue, IconRepeat, IconRepeatAll, IconSearch,
@@ -1233,85 +1231,25 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
     showToast(on ? '已收藏' : '已取消收藏')
   }, [favs.toggle, showToast])
 
-  /* ------------------------------------------------------------------ *
-   * 桌面分享（2026-12-26 用户反馈 Windows 端没有分享功能）。
+  /*
+   * 分享（2026-12-27 重做）：队列行右键「分享」不再一步直接复制——
+   * 打开统一分享面板（`ShareSheetHost`），让用户选复制文字 / 存卡片图 /
+   * 打开分享页，每个动作都有明确 toast。
    *
-   * 桌面没有系统分享面板（iOS / 安卓走原生面板，见 ios_share.rs / Bridge.kt）。
-   * 这里两步走：
-   *   1. 把分享内容复制到剪贴板（原生剪贴板，`invoke('share_text')` 在非移动
-   *      端虽然返回 false，但前端已先写入剪贴板，保证点击一定有结果）；
-   *   2. 生成一张卡片图存到下载目录，方便用户手动打开或发送。
-   * 不在桌面端调用 `bridge.shareText`/`shareImage`（它们会返回 false 回退复制，
-   * 但会多等一次 IPC 往返）。直接本地处理更省、更可控。
-   * ------------------------------------------------------------------ */
-  const copyShareText = useCallback(async (text: string) => {
-    try {
-      await navigator.clipboard.writeText(text)
-      showToast('已复制歌曲分享信息', undefined)
-    } catch {
-      showToast('复制失败', undefined)
-    }
-  }, [showToast])
-
-  const doShareText = useCallback(async (t: LocalTrack) => {
-    if (!t) return
-    try {
-      void bridge.trace(`share text start "${t.title}"`)
-      const lines = shareLines(t)
-      if (isDesktop) {
-        /* 桌面直接复制到剪贴板（原生写，Tauri/WebView 都支持） */
-        await copyShareText(lines)
-        void bridge.trace('share text: desktop copy done')
-      } else {
-        /* 移动端走系统分享面板（iOS / 安卓原生），失败再回退复制 */
-        const ok = await bridge.shareText({ text: lines, title: t.title, chooser: '分享歌曲' }).catch(() => false)
-        if (!ok) await copyShareText(lines)
-        void bridge.trace(`share text: mobile panel ${ok ? 'ok' : 'fallback copy'}`)
-      }
-    } catch (e) {
-      void bridge.trace(`share text failed ${e instanceof Error ? e.message : e}`)
-    }
-  }, [copyShareText])
-
-  const doShareCard = useCallback(async (t: LocalTrack) => {
-    if (!t) return
-    try {
-      void bridge.trace(`share card start "${t.title}"`)
-      const song = effectiveSong(t.id)
-      const dataUrl = await renderShareCard({
-        title: t.title,
-        artist: t.artist,
-        album: t.album,
-        cover: t.cover,
-        img: song?.img,
-        song,
-      })
-      const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1)
-      const text = shareLines(t, song)
-      void bridge.trace(`share card rendered "${t.title}" b64=${Math.round(b64.length / 1024)}KB`)
-      if (isDesktop) {
-        /* 桌面：卡片存到下载目录，文字复制到剪贴板；存图失败就退回只复制 */
-        try {
-          const saved = await bridge.saveImage(b64, `shuyin-${t.title}.png`)
-          void bridge.trace(`share card saved ${saved}`)
-          showToast(`卡片已保存：${saved}`)
-        } catch (e) {
-          void bridge.trace(`share card save failed ${e instanceof Error ? e.message : e}, fallback copy`)
-          await copyShareText(text)
-        }
-      } else {
-        const ok = await bridge.shareImage({ b64, text: shareLines(t, song) }).catch(e => {
-          void bridge.trace(`share card native failed ${e instanceof Error ? e.message : e}`)
-          return false
-        })
-        if (!ok) await copyShareText(shareLines(t, song))
-        void bridge.trace(`share card: mobile panel ${ok ? 'ok' : 'fallback copy'}`)
-      }
-    } catch (e) {
-      void bridge.trace(`share card failed ${e instanceof Error ? e.message : e}`)
-      toast(e instanceof Error ? e.message : '卡片生成失败', { bad: true })
-    }
-  }, [copyShareText, showToast])
+   * 链接里要带平台 id / 原平台链接，所以先从取链记录里取回这首歌的
+   * `SearchSong`（`effectiveSong`）；本地曲目没有对应记录时只带歌名歌手。
+   */
+  const openShareFor = useCallback((t: LocalTrack) => {
+    const song = effectiveSong(t.id)
+    openShare({
+      title: t.title,
+      artist: t.artist,
+      album: t.album,
+      cover: t.cover,
+      img: song?.img,
+      song,
+    })
+  }, [])
 
   /** 队列行右键菜单项（2026-12-26 用户反馈：右键应该弹菜单） */
   const queueMenu = useCallback((t: LocalTrack, i: number): MenuItem[] => [
@@ -1324,12 +1262,12 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
     { id: 'dl', label: '下载', icon: <IconDownloads width={14} height={14} />, disabled: !isOnlineTrack(t), onSelect: () => { dl.download(t); showToast('已开始下载') } },
     {
       id: 'share', label: '分享', icon: <IconShare width={14} height={14} />,
-      onSelect: () => { void doShareText(t) },
+      onSelect: () => openShareFor(t),
     },
     { id: 'd2', label: '', divider: true, onSelect: () => {} },
     { id: 'copy', label: '复制歌曲信息', icon: <IconLyric width={14} height={14} />, onSelect: () => { void navigator.clipboard?.writeText(`${t.title} - ${t.artist}`) } },
     { id: 'rm', label: '从队列移除', danger: true, icon: <IconClose width={14} height={14} />, onSelect: () => removeAt(t.id) },
-  ], [p.playList, p.addToQueue, q, favs, favToggleOf, dl, showToast, doShareText, removeAt])
+  ], [p.playList, p.addToQueue, q, favs, favToggleOf, dl, showToast, openShareFor, removeAt])
 
   const total = q.reduce((n, t) => n + t.duration, 0)
   const curId = cur?.id

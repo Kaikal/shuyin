@@ -30,6 +30,7 @@ import { useFavs, favRecOf } from '../lib/favTracks'
 import { cachedAudio } from '../lib/audioCache'
 import { toast } from '../lib/toast'
 import { ChipMenu } from './ChipMenu'
+import { TopSettings } from './TopSettings'
 import { Comments } from './Comments'
 import { ContextMenu, type MenuItem } from './ContextMenu'
 import { SPECTRUM_STYLES, spectrumStyleName, useSpectrumStyle } from '../lib/spectrumStyle'
@@ -1540,6 +1541,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
    */
   const immMenu: MenuItem[] = t ? [
     { id: 'detail', label: '歌曲详情', icon: <IconInfo width={13} height={13} />, onSelect: onOpenDetail },
+    { id: 'share', label: '分享', icon: <IconShare width={13} height={13} />, onSelect: () => setShareOpen(true) },
     { id: 'queue', label: '播放列表', icon: <IconQueue width={13} height={13} />, onSelect: onOpenQueue },
     {
       id: 'lyrics',
@@ -1709,9 +1711,11 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
             )}
           </div>
           <div className="imm-top-r">
-            {/* 下拉设置芯片：音质 / 音效 / 频谱 / 位置（+Folia 的歌词观感）。
-                点一下就生效的开关在下面的播放按钮旁，别把两类混在一起。 */}
-            <div className="imm-top-menus">{menus}</div>
+            {/* 设置收进一颗「调节」按钮 + 弹出面板（音质 / 音效 / 频谱 / 位置 /
+                +Folia 的歌词观感 / 视图）。原来五颗芯片横排页头太占地方，
+                2026-12-27 用户反馈「看着太突兀」后重做。点一下就生效的开关
+                在下面的播放按钮旁，别把两类混在一起。 */}
+            <TopSettings title="音质 · 音效 · 频谱 · 位置 · 视图">{menus}</TopSettings>
             {/* 音乐桌面 / 全屏：两个都是桌面窗口层面的事。
                 安卓上 musicDesk 是空实现、全屏按钮只是把系统栏再藏一次（=没有全屏），
                 留着的就是「点了没反应」——直接不渲染。

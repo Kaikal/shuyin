@@ -54,6 +54,7 @@ import { toggleMainWindow, useGlobalHotkeys } from './lib/hotkeys'
 import { favRecOf, toggleFav } from './lib/favTracks'
 import { toast } from './lib/toast'
 import { ToastHost } from './components/ToastHost'
+import { ShareSheetHost } from './components/ShareSheet'
 import { ConfirmHost } from './components/ConfirmHost'
 import { UpdateDialog } from './components/UpdateDialog'
 import { autoCheckUpdate, openDownload, skipVersion, type UpdateInfo } from './lib/update'
@@ -963,10 +964,18 @@ export function App() {
    */
   useEffect(() => {
     let alive = true
-    const seen = new Set<string>()
+    /*
+     * 同一条链接短时间去重：冷启动 / 事件推送 / 回到前台可能几乎同时到达，
+     * 但用户过一会儿再点同一条链接应该还能再播一次，所以只压 1.5 秒内的重复，
+     * 不用「整个会话只认一次」的 Set。
+     */
+    const seen = new Map<string, number>()
     const handle = async (raw: string | null) => {
-      if (!alive || !raw || seen.has(raw)) return
-      seen.add(raw)
+      if (!alive || !raw) return
+      const now = Date.now()
+      const last = seen.get(raw)
+      if (last != null && now - last < 1500) return
+      seen.set(raw, now)
       const link = parseDeeplink(raw)
       if (!link) return
       try {
@@ -983,13 +992,19 @@ export function App() {
       }
     }
     void bridge.takeDeeplink().then(handle)
+    /* 应用已开着时原生会推事件（Windows 单实例回调 / 后台收到） */
+    const off = bridge.onDeeplink(raw => { void bridge.takeDeeplink().then(u => handle(u ?? raw)) })
     const onVisible = () => {
       if (document.visibilityState === 'visible') void bridge.takeDeeplink().then(handle)
     }
+    const onFocus = () => { void bridge.takeDeeplink().then(handle) }
     document.addEventListener('visibilitychange', onVisible)
+    window.addEventListener('focus', onFocus)
     return () => {
       alive = false
+      off()
       document.removeEventListener('visibilitychange', onVisible)
+      window.removeEventListener('focus', onFocus)
     }
   }, [nav, p])
 
@@ -1201,6 +1216,8 @@ export function App() {
       <QueueDrawer open={queueOpen} onClose={() => setQueueOpen(false)} overPlayer={nowOpen} />
       {/* 全局轻提示：登录报错、导入结果、加入歌单……都走这里，顶部居中不占布局 */}
       <ToastHost low={nowOpen} />
+      {/* 全局分享面板：列表 / 队列右键「分享」都弹它，挂在根部避免菜单卸载时面板跟着消失 */}
+      <ShareSheetHost />
       {/* 全局确认框：替换掉系统原生 confirm（白底英文按钮，和应用风格完全不搭） */}
       <ConfirmHost />
       {/* 发现新版本：启动时查一次，弹应用内弹窗（不是系统白框） */}

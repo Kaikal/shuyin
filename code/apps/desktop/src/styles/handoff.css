@@ -3069,11 +3069,12 @@ html[data-shell='tablet'] .imm-play svg { width: 26px; height: 26px; }
 html[data-shell='tablet'] .imm-ctl .icon-btn { width: 44px; height: 44px; }
 html[data-shell='tablet'] .imm-ctl .icon-btn svg { width: 21px; height: 21px; }
 /*
- * 页头那排下拉芯片（音质/音效/频谱/位置）在平板上会把左边挤成竖排：
- * 平板竖屏只有 800 宽，光这一排就 600+。它们都是「偶尔改一次」的设置，
- * 设置页里有同一份，这里不渲染——留着 播放页/歌词 切换和收起就够。
+ * 页头的「调节」入口（音质/音效/频谱/位置的收拢面板，2026-12-27 由
+ * 五颗横排芯片改来）在平板上会把左边挤成竖排：平板竖屏只有 800 宽。
+ * 这些都是「偶尔改一次」的设置，设置页里有同一份，这里不渲染——
+ * 留着 播放页/歌词 切换和收起就够。
  */
-html[data-shell='tablet'] .imm-top-menus { display: none; }
+html[data-shell='tablet'] .imm-setwrap { display: none; }
 /* 左列（封面 → 进度 → 控制）整组居中：平板竖屏有 1280 高，
    原来进度条被 `margin-top: auto` 顶到底，封面和它之间空出一大片 */
 html[data-shell='tablet'] .imm-art { justify-content: center; }

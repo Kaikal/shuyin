@@ -17,10 +17,9 @@ import { rememberCover } from '../lib/mediaCache'
 import { platformName, toLocalTrack } from '../lib/online'
 import { queueToast } from '../lib/queueToast'
 import { toast } from '../lib/toast'
-import { isDesktop, bridge } from '../lib/bridge'
-import { renderShareCard, shareLines } from '../lib/shareCard'
 import type { SearchSong } from '@shuyin/lx-provider'
 import { ContextMenu, type MenuItem } from './ContextMenu'
+import { openShare } from './ShareSheet'
 import { IconDownload, IconHeart, IconHeartFilled, IconNext, IconPlay, IconPlus, IconShare } from './icons'
 
 interface Props {
@@ -62,41 +61,19 @@ export function OnlineSongMenu({ x, y, song, onClose }: Props) {
   /*
    * 分享（2026-12-26 用户反馈：搜索列表 / 歌单列表也要有分享）。
    *
-   * 桌面没有系统分享面板，两步走：卡片存下载目录 + 文字复制到剪贴板，
-   * 点一下一定有结果。移动端走原生系统面板，失败退回复制文字。
-   * 一次点击只有一条 toast：存图失败就只提示复制成功，不叠两条。
+   * 以前桌面端这里是一步直接复制、不弹面板（2026-12-27 用户反馈「没有任何提示
+   * 也没有弹窗」）。现在统一弹出分享面板（`ShareSheetHost`），由用户选
+   * 复制文字 / 存卡片图 / 打开分享页，每个动作都有 toast 结果。
    */
-  const doShare = async () => {
-    try {
-      void bridge.trace(`share start "${song.name}"`)
-      const lines = shareLines(track, song)
-      if (isDesktop) {
-        await navigator.clipboard.writeText(lines)
-        toast('分享信息已复制', { ok: true })
-        try {
-          const dataUrl = await renderShareCard({
-            title: track.title,
-            artist: track.artist,
-            album: track.album,
-            cover: track.cover,
-            img: song.img,
-            song,
-          })
-          const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1)
-          const saved = await bridge.saveImage(b64, `shuyin-${track.title}.png`)
-          void bridge.trace(`share card saved ${saved}`)
-          toast(`卡片已保存：${saved}`, { ok: true })
-        } catch (e) {
-          void bridge.trace(`share card failed ${e instanceof Error ? e.message : e}`)
-        }
-      } else {
-        const ok = await bridge.shareText({ text: lines, title: song.name, chooser: '分享歌曲' }).catch(() => false)
-        if (!ok) await navigator.clipboard.writeText(lines)
-      }
-    } catch (e) {
-      void bridge.trace(`share failed ${e instanceof Error ? e.message : e}`)
-      toast(e instanceof Error ? e.message : '分享失败', { bad: true })
-    }
+  const doShare = () => {
+    openShare({
+      title: track.title,
+      artist: track.artist,
+      album: track.album,
+      cover: track.cover,
+      img: song.img,
+      song,
+    })
   }
 
   const items: MenuItem[] = [
@@ -134,7 +111,7 @@ export function OnlineSongMenu({ x, y, song, onClose }: Props) {
       id: 'share',
       label: '分享',
       icon: <IconShare width={13} height={13} />,
-      onSelect: () => { void doShare() },
+      onSelect: doShare,
     },
     { id: 'copy', label: '复制「歌名 - 歌手」', onSelect: copy },
     {
