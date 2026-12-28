@@ -136,7 +136,7 @@ jobs:
           print('docTypes =', [x['CFBundleTypeName'] for x in d['CFBundleDocumentTypes']])
           EOF
           plutil -lint "$APP/Contents/Info.plist"
-          lipo -verify_arch x86_64 arm64 "$APP/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")"
+          lipo "$APP/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")" -verify_arch x86_64 arm64
           echo "APP=$APP" >> "$GITHUB_ENV"
 
       - name: Import Developer ID certificate
