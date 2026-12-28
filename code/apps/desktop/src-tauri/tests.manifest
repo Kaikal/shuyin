@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <!--
+    cargo test 生成的测试 exe 默认不带应用清单，Windows 会加载 comctl32 5.82，
+    而 rfd（tauri-plugin-dialog 启用了 common-controls-v6）链接了 v6 才有的
+    TaskDialogIndirect —— 启动时报 0xc0000139 STATUS_ENTRYPOINT_NOT_FOUND。
+    这里声明 Common-Controls 6.0 依赖，由 windows-build.yml 的测试步骤通过
+    /MANIFESTINPUT 传给链接器；正式应用 exe 的清单由 tauri-build 自己嵌入。
+  -->
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32"
+                        name="Microsoft.Windows.Common-Controls"
+                        version="6.0.0.0"
+                        processorArchitecture="*"
+                        publicKeyToken="6595b64144ccf1df"
+                        language="*" />
+    </dependentAssembly>
+  </dependency>
+</assembly>

@@ -49,6 +49,11 @@ jobs:
         shell: bash
         run: |
           set -e
+          # 测试 exe 没有应用清单，Windows 会加载 comctl32 5.82，而 rfd（dialog 插件开了
+          # common-controls-v6）链接了 v6 才有的 TaskDialogIndirect，启动即报 0xc0000139
+          # STATUS_ENTRYPOINT_NOT_FOUND。这里给测试链接器塞一份声明 Common-Controls 6.0
+          # 的清单（正式应用 exe 的清单由 tauri-build 自己嵌入，不受影响）。
+          export RUSTFLAGS="-C link-arg=/MANIFEST:EMBED -C link-arg=/MANIFESTINPUT:$(cygpath -w "$PWD/tests.manifest")"
           cargo test --locked --lib player::
           cargo check --locked --lib
 
