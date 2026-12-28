@@ -711,6 +711,7 @@ export function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || document.querySelector('.modal-scrim:not([data-closing])')) return
       const tag = (e.target as HTMLElement)?.tagName?.toLowerCase()
       const inInput = tag === 'input' || tag === 'textarea'
       if (inInput) {
@@ -718,18 +719,22 @@ export function App() {
         return
       }
       const pl = pRef.current
-      if (e.key === ' ') { e.preventDefault(); pl.togglePlay() }
+      if (e.key === ' ' && tag !== 'button') { e.preventDefault(); pl.togglePlay() }
       if (e.key === 'ArrowRight' && !e.altKey) pl.seek(Math.min(pl.snapshot.duration, pl.snapshot.position + 5))
       if (e.key === 'ArrowLeft' && !e.altKey) pl.seek(Math.max(0, pl.snapshot.position - 5))
       if (e.key === '/') {
         e.preventDefault()
         setNowOpen(false)
+        setQueueOpen(false)
+        setDetail(null)
         setLocalPl(null)
+        setHomeFav(false)
+        setHomeHist(false)
         setOnlinePl(v => (v && v.from === 'home' ? null : v))
         nav('home')
         // 搜索框在曲库页里：先把曲库作为「我的」的子页打开，再聚焦
         setHomeLib('all')
-        window.setTimeout(() => document.querySelector<HTMLInputElement>('.search-box input')?.focus(), 160)
+        window.setTimeout(() => document.querySelector<HTMLInputElement>('.page-slot[data-active] .library-page .search-box input')?.select(), 160)
       }
       if (e.key === 'q' || e.key === 'Q') setQueueOpen(o => !o)
       // F11 全屏：任何页面都能用（播放页右上角那颗按钮走同一个状态）
@@ -811,7 +816,7 @@ export function App() {
     const onDown = (e: PointerEvent) => {
       const el = e.target as HTMLElement | null
       if (!el) return
-      if (el.closest('.queue-drawer, .detail-panel, [data-panel-toggle]')) return
+      if (el.closest('.queue-drawer, .detail-panel, .modal-scrim, [data-panel-toggle]')) return
       if (queueOpen) setQueueOpen(false)
       if (detail) setDetail(null)
     }
@@ -826,6 +831,11 @@ export function App() {
    */
   const backRef = useRef<() => boolean>(() => false)
   backRef.current = () => {
+    const modal = document.querySelector('.modal-scrim:not([data-closing])')
+    if (modal) {
+      modal.querySelector<HTMLButtonElement>('.modal-x')?.click()
+      return true
+    }
     if (detail) { setDetail(null); return true }
     if (queueOpen) { setQueueOpen(false); return true }
     if (nowOpen) { flashPlayer(false); setNowOpen(false); return true }
@@ -856,6 +866,7 @@ export function App() {
    */
   const canBackRef = useRef<() => boolean>(() => false)
   canBackRef.current = () => !!(
+    document.querySelector('.modal-scrim:not([data-closing])') ||
     detail || queueOpen || nowOpen || plImport || onlinePl || localPl ||
     homeFav || homeHist || homeLib || page !== 'home'
   )
@@ -936,8 +947,11 @@ export function App() {
       }
     }
 
-    const off = onNative('app://open-file', payload => { void ask(payload as IncomingFile) })
-    void bridge.takeOpenFile().then(f => { if (f) void ask(f) })
+    const take = () => { void bridge.takeOpenFile().then(ask) }
+    const off = bridge.isMac
+      ? bridge.onMacOpenFile(take)
+      : onNative('app://open-file', payload => { void ask(payload as IncomingFile) })
+    take()
 
     /*
      * iOS 没有事件推送：文件是在 App 已经在后台时送进来的话，
@@ -945,7 +959,7 @@ export function App() {
      */
     const onVisible = () => {
       if (document.visibilityState !== 'visible') return
-      void bridge.takeOpenFile().then(f => { if (f) void ask(f) })
+      take()
     }
     document.addEventListener('visibilitychange', onVisible)
     return () => {
@@ -980,7 +994,7 @@ export function App() {
       seen.set(raw, now)
       const link = parseDeeplink(raw)
       if (!link) return
-      void bridge.trace(`deeplink handle "${link.title}" p=${link.platform ?? '-'} id=${link.id ?? '-'}`)
+      void bridge.trace('deeplink handle')
       try {
         const song = await resolveDeeplink(link)
         if (!alive) return
@@ -989,7 +1003,7 @@ export function App() {
           nav('search')
           return
         }
-        void bridge.trace(`deeplink play "${song.name}" ${song.source}:${song.songmid || song.id}`)
+        void bridge.trace('deeplink play')
         /*
          * 冷启动时播放器还在恢复上次的队列 / 曲目（`PlayerProvider` 的 hydrate）。
          * 不等它跑完就 `playOne`，恢复那一轮后脚会把队列换回旧歌、把刚点的这首冲掉
@@ -1261,7 +1275,10 @@ export function App() {
          * 以前点「立即更新」就把弹窗收掉，用户从浏览器回来照样能用旧版本，
          * 强制更新等于没做（2026-12-06 实报）。
          */
-        onGo={() => { if (upd) void openDownload(upd.url); if (!upd?.force) setUpd(null) }}
+        onGo={async () => {
+          if (upd) await openDownload(upd.url)
+          if (!upd?.force) setUpd(null)
+        }}
       />
       <TrackDetail
         track={detail}

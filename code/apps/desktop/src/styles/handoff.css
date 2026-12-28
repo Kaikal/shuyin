@@ -1557,10 +1557,7 @@ html[data-shell='phone'] .home-plat-btn.quiet {
  * 手机上一律走 handoff 令牌，材质/圆角/边距对齐平台卡。
  */
 html[data-shell='phone'] .home-band {
-  /* 一行放齐：封面 / 文字 / 播放键。
-     mobile.css 里原本是 `flex-wrap: wrap`，390dp 上「按你的口味 · 四个平台名 · 32 首」
-     这一行撑不下，整块文字被挤到封面下面、按钮再被挤到第三行——
-     一张卡长到 190px，读起来像三块拼在一起。这里改成 nowrap，长文案自己省略。 */
+  /* 封面、文字与播放键保持一行，长文案省略。 */
   flex-wrap: nowrap;
   align-items: center;
   gap: 12px;
@@ -2593,8 +2590,7 @@ html[data-shell='phone'] .queue-drawer.sorting .q-row .grip:active { color: var(
   font-weight: 500;
 }
 
-/* 主题模式：手机上只留三段控件本身（「浅色 / 深色 / 跟随系统」那行字是重复说明），
-   三段平分整卡宽度 */
+/* 主题模式在手机上只显示三段控件，平分整卡宽度。 */
 html[data-shell='phone'] .settings-page [data-sec='appearance'] .set-row { display: block; padding: 2px 0 8px; }
 html[data-shell='phone'] .settings-page [data-sec='appearance'] .set-label { display: none; }
 html[data-shell='phone'] .settings-page [data-sec='appearance'] .segmented {
@@ -3436,7 +3432,6 @@ html[data-shell='phone'] .imm-play { width: 60px; height: 60px; }
  * 那才是这一页真正要说的东西。
  */
 html[data-shell='phone'] .home-page .lib-head h1,
-html[data-shell='phone'] .search-page .lib-head h1,
 html[data-shell='phone'] .sq-page .lib-head h1,
 html[data-shell='phone'] .downloads-page .lib-head h1,
 html[data-shell='phone'] .settings-page > h1 { display: none; }
@@ -3462,13 +3457,6 @@ html[data-shell='phone'] .sq-page .lib-head .lib-actions {
   width: auto;
   justify-content: flex-end;
 }
-/* 副标题在手机上只留后半句「排行榜与热门歌单」：前半句那串平台名在下面
-   平台胶囊里已经有了一份（还是能点的），留在这儿只会把宽度挤到折行。
-   见 PlaylistSquarePage.tsx 里 `.sub-sq-head` / `.sub-sq-tail` 那段注释。 */
-html[data-shell='phone'] .sq-page .lib-head .sub-sq-head { display: none; }
-html[data-shell='phone'] .sq-page .lib-head .sub-sq-de { display: none; }
-html[data-shell='phone'] .sq-page .lib-head .sub-sq-tail { display: block; margin-left: 0; }
-
 /* 页头上边距：14 → 8。状态栏已经让出 39，这 14 是「第二层」留白 */
 html[data-shell='phone'] .page {
   inset: calc(8px + var(--safe-top)) 0 calc(var(--phone-tab) + var(--phone-dock) + 22px + var(--safe-bottom)) 0;
@@ -5363,7 +5351,7 @@ html[data-shell='phone'] .app-toast.low {
   html[data-shell='phone'] .sr-platforms { flex: 1; min-width: 0; flex-wrap: nowrap; }
   html[data-shell='phone'] .sr-plat { height: 32px; padding: 0 12px; font-size: 12px; }
   /* 最近搜索：一行 32，别单独占掉 48 */
-  html[data-shell='phone'] .sr-history { height: 32px; gap: 8px; padding: 0; }
+  html[data-shell='phone'] .sr-history-head { margin: 0; }
   html[data-shell='phone'] .sr-ghost { height: 28px; padding: 0 10px; font-size: 12px; }
 
   /* ==================================================================

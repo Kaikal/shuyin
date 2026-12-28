@@ -1,6 +1,6 @@
 # macOS 安装包（.dmg）云打包：在 GitHub 的 macOS 机器上出包，本机无需 Mac。
 # 触发：手动（Actions 页面 Run workflow）或修改本文件推送时。
-# 产物：未签名 dmg（用户首次打开需「右键 → 打开」绕过 Gatekeeper），挂在本次 run 的 Artifacts 里。
+# 默认只构建测试镜像。正式签名和公证需从 main 手动选择。
 name: macOS build
 
 on:
@@ -10,6 +10,15 @@ on:
       - '.github/workflows/macos-build.yml'
       - 'code/apps/desktop/src-tauri/**'
   workflow_dispatch:
+    inputs:
+      notarize:
+        description: '使用 Developer ID 签名并公证应用与镜像'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
   build-macos:
@@ -18,6 +27,11 @@ jobs:
       run:
         working-directory: code
     steps:
+      - name: Check signing branch
+        if: inputs.notarize && github.ref != 'refs/heads/main'
+        run: exit 1
+        working-directory: .
+
       - uses: actions/checkout@v4
 
       - uses: pnpm/action-setup@v4
@@ -41,6 +55,13 @@ jobs:
         with:
           workspaces: 'code/apps/desktop/src-tauri'
 
+      - name: Test playback, scanning and update validation
+        working-directory: code/apps/desktop/src-tauri
+        run: |
+          cargo test --locked --lib player::
+          cargo test --locked --lib db::tests
+          cargo test --locked --lib mac_update::tests
+
       - name: Build app bundle (universal)
         run: pnpm -F shuyin-desktop tauri build --bundles app --target universal-apple-darwin
 
@@ -53,6 +74,8 @@ jobs:
           import plistlib, sys
           p = sys.argv[1]
           d = plistlib.load(open(p, 'rb'))
+          assert any("shuyin" in entry.get("CFBundleURLSchemes", [])
+                     for entry in d.get("CFBundleURLTypes", [])), "缺少 shuyin 分享协议"
           # 洛雪的 .lxmc / 音源脚本 .js 都没有系统内置类型：不自己声明 UTI，
           # 访达的「打开方式」里根本不会出现疏音（用户实测反馈）
           imported = d.get('UTImportedTypeDeclarations') or []
@@ -102,17 +125,71 @@ jobs:
           plistlib.dump(d, open(p, 'wb'))
           print('docTypes =', [x['CFBundleTypeName'] for x in d['CFBundleDocumentTypes']])
           EOF
+          plutil -lint "$APP/Contents/Info.plist"
+          lipo -verify_arch x86_64 arm64 "$APP/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")"
+          echo "APP=$APP" >> "$GITHUB_ENV"
+
+      - name: Import Developer ID certificate
+        if: inputs.notarize
+        uses: apple-actions/import-codesign-certs@v3
+        with:
+          p12-file-base64: ${{ secrets.MAC_CERTIFICATE_P12_BASE64 }}
+          p12-password: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+
+      - name: Sign final app and staple its notarization ticket
+        if: inputs.notarize
+        env:
+          SIGN_ID: ${{ secrets.MAC_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${SIGN_ID:?missing signing identity}" "${APPLE_ID:?missing Apple ID}" "${TEAM_ID:?missing team}" "${APP_PASSWORD:?missing app password}"
+          codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$APP"
+          codesign --verify --deep --strict "$APP"
+          xcrun notarytool store-credentials shuyin-ci --apple-id "$APPLE_ID" --team-id "$TEAM_ID" --password "$APP_PASSWORD"
+          ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/Shuyin.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/Shuyin.zip" --keychain-profile shuyin-ci --wait
+          xcrun stapler staple "$APP"
+          xcrun stapler validate "$APP"
+          spctl --assess --type execute "$APP"
+
+      - name: Refresh ad hoc signature after editing test bundle
+        if: ${{ !inputs.notarize }}
+        run: |
+          codesign --force --sign - "$APP"
+          codesign --verify --deep --strict "$APP"
 
       - name: Package dmg
         run: |
-          APP=$(find apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle/macos -maxdepth 1 -name "*.app" | head -1)
           NAME=$(basename "$APP" .app)
-          rm -rf stage "$NAME.dmg"
-          mkdir -p stage
-          cp -R "$APP" stage/
-          ln -s /Applications stage/Applications
-          hdiutil create -volname "$NAME" -srcfolder stage -ov -format UDZO "$NAME.dmg"
-          ls -la "$NAME.dmg"
+          STAGE=$(mktemp -d)
+          ditto "$APP" "$STAGE/$NAME.app"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "$NAME" -srcfolder "$STAGE" -ov -format UDZO "$NAME.dmg"
+          echo "DMG=$NAME.dmg" >> "$GITHUB_ENV"
+
+      - name: Sign and notarize disk image
+        if: inputs.notarize
+        env:
+          SIGN_ID: ${{ secrets.MAC_SIGNING_IDENTITY }}
+        run: |
+          codesign --force --timestamp --sign "$SIGN_ID" "$DMG"
+          xcrun notarytool submit "$DMG" --keychain-profile shuyin-ci --wait
+          xcrun stapler staple "$DMG"
+          xcrun stapler validate "$DMG"
+          spctl --assess --type open --context context:primary-signature "$DMG"
+
+      - name: Verify mounted image and bundled associations
+        run: |
+          set -euo pipefail
+          MOUNT=$(mktemp -d)
+          hdiutil attach -readonly -verify -nobrowse -mountpoint "$MOUNT" "$DMG"
+          trap 'hdiutil detach "$MOUNT"' EXIT
+          COPY="$MOUNT/$(basename "$APP")"
+          codesign --verify --deep --strict "$COPY"
+          cmp "$APP/Contents/Info.plist" "$COPY/Contents/Info.plist"
 
       - uses: actions/upload-artifact@v4
         with:

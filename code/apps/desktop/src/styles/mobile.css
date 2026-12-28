@@ -378,12 +378,13 @@ html[data-shell='phone'] .imm-top-r .imm-chip { display: none; }
  */
 html[data-shell='phone'] .set-row { flex-wrap: wrap; gap: 10px; }
 html[data-shell='phone'] .set-label { flex: 1 1 auto; min-width: 0; }
-/* 四个导入按钮那一行：说明文字独占一行，按钮在下面按宽度自动折行 */
+/* 三个导入入口平分剩余空间。放大字体后仍允许换行。 */
 html[data-shell='phone'] .set-row-stack { align-items: flex-start; }
 html[data-shell='phone'] .set-row-stack .set-label { flex: 1 1 100%; }
-html[data-shell='phone'] .src-dir-actions { flex-wrap: wrap; gap: 8px; width: 100%; }
+html[data-shell='phone'] .src-dir-actions { gap: 6px; width: 100%; }
 html[data-shell='phone'] .src-dir-actions .primary-btn,
-html[data-shell='phone'] .src-dir-actions .ghost-btn { flex: 0 1 auto; }
+html[data-shell='phone'] .src-dir-actions .ghost-btn { flex: 1 0 auto; padding-inline: 8px; }
+html[data-shell='phone'] .src-dir-actions svg { margin-right: 0; }
 /*
  * 右侧控件（分段选择 / 胶囊组）在 396dp 下会顶出页面右边——`inline-flex` 不折行也不缩，
  * 一行 4~5 个中文档位就是 380px 起步。手机上让它自己横向滑（不折成两层胶囊），
@@ -403,7 +404,7 @@ html[data-shell='phone'] .segmented button { flex: none; }
  * 桌面上「单曲/歌单」和四个平台胶囊同在一行，手机上挤成一条 6 个控件，
  * 手指容易点错。这里让平台胶囊自己占一行、横向可滑（Lumen M2 的做法）。
  */
-html[data-shell='phone'] .sr-note { display: none; }
+html[data-shell='phone'] .search-page .lib-head-left { display: none; }
 html[data-shell='phone'] .sr-bar { flex-wrap: wrap; gap: 10px; padding-bottom: 10px; }
 html[data-shell='phone'] .sr-platforms {
   flex-wrap: nowrap;
@@ -1259,12 +1260,13 @@ html[data-shell='phone'] .sr-hot-word {
   font-size: 12px;
 }
 
-/* 最近搜索在手机上只留两条。
-   空态里它排在热搜上面，一条长历史（「Hong Kong (feat. 王菲季候风)」这种）
-   自己就能占掉一整行，四家热搜因此被挤到屏幕外——那正是「看不到酷狗」的
-   另一半原因。两条够点，多了往下滚也还在。 */
-html[data-shell='phone'] .sr-history { padding-top: 10px; }
-html[data-shell='phone'] .sr-history .sr-ghost:nth-of-type(n + 3) { display: none; }
+/* 默认横滑浏览，管理时展开全部记录。 */
+html[data-shell='phone'] .sr-history-items:not(.editing) {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
 
 /* 手机上每家只看前 4 个。
    8 个词里只要掺进一两个长歌名（「연애의 조건 (LOVE OPTIONS) (恋爱的条件)」

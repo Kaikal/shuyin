@@ -13,6 +13,7 @@ import {
   type LocalTrack, type LyricsDoc, type QueueState, type RepeatMode,
 } from '@shuyin/core'
 import { bridge, isAndroid, type PlayerStateSnapshot, type ScanProgressPayload, type ScanScope } from './bridge'
+import { toast } from './toast'
 import { lastKnownPlayerState } from './native/android'
 import { forceOnlineLyrics, loadLyrics, lyricAt } from './lyrics'
 import { KEYS, SCAN_VERSION, settings } from './settings'
@@ -31,7 +32,13 @@ import { cachedCoverPath, cachedLyric, rememberCover, rememberLyric, mediaCacheV
 import { isIOS } from './shellMode'
 import { installIdleTracking, userActive, waitIdle } from './idle'
 import { diag } from './diag'
+import { canAdvance, canAutoSkipLoadFailure, earlyEnd, publishPrefetch } from './playbackPolicy'
 import { parseLrc, plainLyricLines } from '@shuyin/core'
+
+async function savedScanDirs(scope: ScanScope): Promise<string[]> {
+  if (scope !== 'custom' && !(bridge.isMac && scope === 'full')) return []
+  return (await settings.get<string[]>(KEYS.scanDirs)) ?? []
+}
 
 export interface PlayerSnapshot {
   playing: boolean
@@ -691,17 +698,6 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const trialRetry = useRef<{ key: string; n: number }>({ key: '', n: 0 })
   /** 本轮连续失败次数（成功出声/取链成功即清零）：跳满一整圈还不行就停，别无限跳 */
   const pullFail = useRef(0)
-  /**
-   * **自动跳歌的连跳护栏**（2026-12-17 10:59 实锤之后加的）。
-   *
-   * 引擎死掉时「sending on a closed channel」每首 1 秒一次，salvage 一首
-   * 重试一次就 skip，一秒一首连环吃了 26 首，整片歌从没播过——每首都有自己的
-   * `rescue`/`pullFail` 计数，谁也管不到「整体在连环跳」这个形状。
-   * 这里数的是「还没出声就又跳了一首」：连跳 6 首就熔断停手 + 明说。
-   * 只有真的出声（见 playing effect）、用户停止或重新点名才解锁，
-   * 时间窗过了不自动恢复——系统性故障不会自己好，自动恢复只会再来一轮。
-   */
-  const skipBurst = useRef({ n: 0, halted: false })
   /** 系统性故障（引擎没起来 / 通道关闭）：
    * 不是「这首没货」，skip 只会把整张歌单吃空。识别到就停手明说。 */
   const isFatalReason = (reason: string) =>
@@ -814,8 +810,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const resumeIntent = useCallback(() => {
     autoCancel.current = false
     bumpEpoch()
-    /* 用户重新点名 = 新的开始：连跳护栏解锁（熔断不是给「人主动操作」用的） */
-    skipBurst.current = { n: 0, halted: false }
+    /* 用户重新点名 = 新的开始：允许重试本轮自动跳过的曲目 */
     /*
      * 用户重新点名播放：把之前标死的曲目放出来重试。
      *
@@ -1506,16 +1501,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
            * 立着，这里就不能排（真要让它在加载完之后播，用户再点一下就行）。
            */
           const qLen = Math.max(queueLenRef.current, 1)
-          const canSkip = !netDown && !opts?.restore && !autoCancel.current
-            && qLen > 1 && pullFail.current <= Math.min(qLen, 12) && skipToNext.current != null
-          /*
-           * 「跳多少首才认命」按**队列长度**算，不再写死 5 首。
-           *
-           * 原来固定 5：一个 100 首的歌单里前 5 首恰好都是没资源的冷门歌，播放器
-           * 就永远停在第 5 首上——后面 95 首能放的歌一首也听不到。现在给到「整圈」
-           * 或 12 首（先到哪个算哪个）：12 是给「断网 / 音源全挂」留的止损线，
-           * 免得 500 首每首等 3 秒一路刷到底。
-           */
+          const canSkip = canAutoSkipLoadFailure({
+            network: netDown,
+            restoring: !!opts?.restore,
+            cancelled: autoCancel.current,
+            queueLength: qLen,
+            hasNext: skipToNext.current != null,
+          })
+          /* `deadKeys` 记录本轮已经确认失败的曲目，`skipToPlayable` 会在整圈
+             都失败后停下。不要再用固定的连续失败上限，否则一张歌单前几首
+             恰好失效时会在找到可播放歌曲之前停住。 */
           if (!netDown) deadKeys.current.add(key)
           /* 取链失败也要留痕：不然「点了下一首就没声音」只能靠猜是网络还是音源 */
           void bridge.trace(
@@ -1538,7 +1533,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
            * 立刻能取到。以前前端弹完提示就撒手，用户清完缓存后遇到的就是
            * 「好多歌都播放不了，得一首首自己重点」（2026-11-16）。
            */
-          failRetry.current = { track, index, at: Date.now(), n: 0 }
+          /* 非网络失败要继续找下一首。只有明确的网络故障才交给看门狗
+             在网络恢复后重试，避免坏歌被重复装载并把自动切歌锁住。 */
+          failRetry.current = netDown ? { track, index, at: Date.now(), n: 0 } : null
           if (netDown) {
             /* 网的问题不是歌的问题：salvage 的重试额度还回去，网回来是全新的一轮 */
             rescue.current = { key: '', n: 0 }
@@ -1600,7 +1597,6 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     setOnlineBusy(false)
     pendingIndex.current = null
     frozenLoad.current = null
-    skipBurst.current = { n: 0, halted: false }
     /* 作废旧一轮 JS 取链：它迟到的 then/catch 看到 seq 变了都会安静退出 */
     onlineSeq.current += 1
     const q = queueRef.current
@@ -1792,7 +1788,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         setLibrary(existing)
         setLibraryVersion(v => v + 1)
         // 扫描规则升级过：跑一次全量，把旧规则收进来的录音/假音频清掉
-        void bridge.scanMusic(scope ?? 'fast', [], !needFullRescan).then(async () => {
+        void savedScanDirs(scope ?? 'fast').then(dirs =>
+          bridge.scanMusic(scope ?? 'fast', dirs, !needFullRescan)
+        ).then(async () => {
           const tracks = cleanLibrary(await bridge.getTracks())
           setLibrary(tracks)
           setLibraryVersion(v => v + 1)
@@ -2085,6 +2083,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       unsubs.push(bridge.onPlayerEvent(({ payload }) => {
         const p = payload as PlayerSnapshot & {
           ended?: boolean; error?: string | null; seeking?: boolean
+          want?: boolean; endReason?: 'natural' | 'sleep'
           sleep?: number; sleep_track?: boolean
           /** 原生手里「下一首预告表」还剩几首（见 PlaybackService.push） */
           pf?: number
@@ -2445,7 +2444,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             }
           }
         }
-        if (p.ended) {
+        if (p.endReason === 'sleep' && p.index === queueRef.current.index) {
+          silentEnd.current = { key: '', at: 0, seen: false }
+          failRetry.current = null
+          return
+        }
+        if (p.ended && canAdvance(p, autoCancel.current)) {
+          silentEnd.current = { key: '', at: 0, seen: false }
           /*
            * **先确认这一帧的 ended 说的是「当前这首」。**
            *
@@ -2485,7 +2490,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           const dur = p.duration || 0
           const posS = p.position || 0
           let shortHandled = false
-          if (up == null && dur > 45 && posS > 3 && posS < dur - 15) {
+          if (up == null && (at == null || at < 0 || at === cur) && earlyEnd(posS, dur)) {
             const t0 = queueRef.current.queue[queueRef.current.index]
             const k = t0 ? trackKey(t0) : ''
             const g = shortEnd.current
@@ -2693,7 +2698,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         {
           const s = stall.current
           const k = curLoad.current ? trackKey(curLoad.current.track) : ''
-          const active = st.playing && !loadingRef.current && !autoCancel.current && k !== ''
+          const active = st.playing && !st.rebuilding && !st.seeking && st.want !== false &&
+            !loadingRef.current && !autoCancel.current && k !== ''
           if (!active) {
             if (s.key !== '' || s.pos >= 0) stall.current = { key: '', pos: -1, at: 0, n: 0 }
           } else if (s.key !== k || s.pos < 0) {
@@ -2742,7 +2748,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             st.playing === false &&
             atEnd &&
             !loadingRef.current &&
-            !autoCancel.current &&
+            canAdvance(st, autoCancel.current) &&
             !playWant.current
           if (!idle) {
             if (s.at !== 0) silentEnd.current = { key: s.key, at: 0, seen: s.seen }
@@ -2810,6 +2816,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }, 2000)
 
     return () => {
+      prefetchSeq.current++
+      pfBusy.current = false
       window.clearInterval(dog)
       document.removeEventListener('visibilitychange', onVis)
       window.removeEventListener('online', netBack)
@@ -2960,14 +2968,6 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    * （余量 ≤1 才补）两道闸兜着，缓存命中的歌（见缓存优先）完全不花配额。
    */
   const PREFETCH_N = 6
-  /**
-   * 取链并发度。
-   *
-   * 4 路在真机上被量出来是会拖慢「点歌那一下」的（2026-11-15 A/B：同一批歌
-   * 3.7s vs 2.1s）——每条 `resolvePlayUrl` 内部本来就有三条泳道在跑。
-   * 现在整表只有 2 首，直接串行：**任何时刻都不和用户点的那首歌抢请求**。
-   */
-  const PREFETCH_CONC = 1
   /** 每次重算都换号：旧轮次在下一个 await 边界自己退出（同 resolvePlayUrl 的 cancel） */
   const prefetchSeq = useRef(0)
   const prefetchTimer = useRef(0)
@@ -3000,10 +3000,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    * 常规入口，不在这里堵。
    */
   const pfBusy = useRef(false)
-  /** 正在跑的那一轮是「从哪首算起」：用来区分「纯重算」和「真换歌」 */
-  const pfRunningIdx = useRef(-1)
-  /** 跑的过程中来的重算请求（只留最新的一个） */
-  const pfPending = useRef<QueueState | null>(null)
+  const pfRunningKey = useRef('')
   /**
    * 两次补表之间至少隔多久。
    *
@@ -3026,7 +3023,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const pfSentSig = useRef('')
   const pfSentAt = useRef(0)
   /**
-   * 上一次「算预告表」时队列里都有哪些歌（只比 id，不含下标）。
+   * 上次的曲目、播放顺序和循环模式，不含当前下标。
    *
    * 队列内容真变了（换歌单 / 重排 / 删歌）就把原生那张表清掉——见下面那条 effect。
    * `null` = 还没比过（首帧），别拿空串去和真队列比。
@@ -3085,106 +3082,71 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    *   · 走到队列末尾 → `advance` 返回 null，表就短一截
    */
   const buildPrefetch = useCallback(async (base: QueueState, opts?: { force?: boolean }) => {
-    /*
-     * 桌面（Windows）没有 `next_prefetch` 这条命令，表递过去也没人接，挡在门外。
-     *
-     * **iOS 必须放进来。** 以前这里只放安卓（`if (!isAndroid) return`），于是
-     * iPhone 上这张表从来没递过——原生 `pf` 恒为 0，曲终只能现场取链（relay）。
-     * 2026-11-24 用户日志里一条 `pf recv` 都没有、`end … pf=0 chain=292`，
-     * 就是这条守卫造成的：整张歌单递到了，直链表却是空的。
-     */
+    // 仅移动端依赖原生在 WebView 挂起期间接续播放。
     if (!isAndroid && !isIOS) return
-    /*
-     * 同一个「起点」的重算没有任何意义 —— 挡在门外。
-     *
-     * 2026-11-17 真机日志里出现过 `pf abort 被新一轮顶掉` 连着来：状态帧那条路
-     * 已经被 `pfBusy` 挡住了，但**定时器（队列一变就 1.2s）和 `visibilitychange`
-     * 这两条路没挡**。它们在同一首歌上反复重算，每次都把上一轮还在 `await
-     * resolvePlayUrl` 里的那次作废，结果又是「一轮都没递出去，pf 一直是 0」。
-     *
-     * 注意不能简单 return：换歌时必须让旧表作废（否则原生会拿上一首算出来的
-     * 「下一首」去放别的歌）。判据就是起点下标：同一下标＝纯重算，记一笔排队；
-     * 下标变了＝真的换歌，放行并打断旧的。
-     */
-    if (pfBusy.current) {
-      if (base.index === pfRunningIdx.current) {
-        pfPending.current = base
+    const key = queueFingerprint(base)
+    if (key !== queueFingerprint(queueRef.current) || (pfBusy.current && key === pfRunningKey.current)) return
+    const seq = ++prefetchSeq.current
+    const current = () => seq === prefetchSeq.current && queueFingerprint(queueRef.current) === key
+    pfBusy.current = true
+    pfRunningKey.current = key
+    try {
+      const plan: { index: number; track: LocalTrack }[] = []
+      let walk = base
+      for (let k = 0; k < PREFETCH_N; k++) {
+        const n = advance(walk)
+        if (!n) break
+        walk = n
+        const t = walk.queue[walk.index]
+        if (!t) break
+        /* 单曲循环就是要同一首反复放；其他模式下撞到重复下标说明绕回环了 */
+        if (walk.repeat !== 'one' && plan.some(x => x.index === walk.index)) break
+        plan.push({ index: walk.index, track: t })
+      }
+      /*
+       * 歌词单独走一份**更长**的计划。
+       *
+       * 直链要现在就取（每一首都是一次平台取链，`PREFETCH_N` 才 6），
+       * 歌词不一样：`lyricsFor` 命中的是平台歌词接口，代价小得多，而且
+       * `exact` 那一路会**落盘**——原生后台换歌时按曲目 id 直接读（见
+       * `ios_media::bind_lyrics`）。多预取一首 = 后台多一首「断网也有词」。
+       *
+       * 2026-12-09 的日志里 183 次心跳有 86 次卡上没有词：直接原因是
+       * 「预推只覆盖 6 首，之后 JS 冻着没人补」。
+       */
+      const lyricPlan: { index: number; track: LocalTrack }[] = []
+      {
+        let w = base
+        for (let k = 0; k < LYRIC_PREFETCH_N; k++) {
+          const n = advance(w)
+          if (!n) break
+          w = n
+          const t = w.queue[w.index]
+          if (!t) break
+          if (lyricPlan.some(x => x.index === w.index)) break
+          lyricPlan.push({ index: w.index, track: t })
+        }
+      }
+      /*
+       * **同一份计划刚递交过就别再取链。**
+       *
+       * 定时器（队列一变就 1.2s 重排）和 `visibilitychange` 会在同一首歌上反复
+       * 触发重算，算出来的还是同样两首。2026-11-17 真机日志里，一首 4 分钟的歌
+       * 出现 5 次 `pf plan base=0/4 -> [1,2] send=2` —— 也就是同两首歌被取链
+       * 5 遍，白烧平台配额（限流本身就是失败率的一大来源）。
+       *
+       * `force` 那条路（原生状态帧里 pf=0，表真的空了）不受限制：宁可多取一次，
+       * 也不能让播放器手里没货。
+       */
+      /* 计划里带 track id：队列被重排/换歌但下标恰好相同时，不能当成同一份计划 */
+      const sig = `${base.index}|${base.repeat}|${base.order}|` +
+        plan.map(x => `${x.index}:${x.track.id}`).join(',')
+      if (!opts?.force && sig === pfSentSig.current && Date.now() - pfSentAt.current < 120_000) {
+        void bridge.trace(`pf skip 同一计划 [${plan.map(x => x.index).join(',')}] base=${base.index}`)
         return
       }
-      void bridge.trace(`pf 换歌打断 base=${base.index} 旧=${pfRunningIdx.current}`)
-    }
-    const seq = ++prefetchSeq.current
-    pfBusy.current = true
-    pfRunningIdx.current = base.index
-    try {
-    const plan: { index: number; track: LocalTrack }[] = []
-    let walk = base
-    for (let k = 0; k < PREFETCH_N; k++) {
-      const n = advance(walk)
-      if (!n) break
-      walk = n
-      const t = walk.queue[walk.index]
-      if (!t) break
-      /* 单曲循环就是要同一首反复放；其他模式下撞到重复下标说明绕回环了 */
-      if (walk.repeat !== 'one' && plan.some(x => x.index === walk.index)) break
-      plan.push({ index: walk.index, track: t })
-    }
-    /*
-     * 歌词单独走一份**更长**的计划。
-     *
-     * 直链要现在就取（每一首都是一次平台取链，`PREFETCH_N` 才 6），
-     * 歌词不一样：`lyricsFor` 命中的是平台歌词接口，代价小得多，而且
-     * `exact` 那一路会**落盘**——原生后台换歌时按曲目 id 直接读（见
-     * `ios_media::bind_lyrics`）。多预取一首 = 后台多一首「断网也有词」。
-     *
-     * 2026-12-09 的日志里 183 次心跳有 86 次卡上没有词：直接原因是
-     * 「预推只覆盖 6 首，之后 JS 冻着没人补」。
-     */
-    const lyricPlan: { index: number; track: LocalTrack }[] = []
-    {
-      let w = base
-      for (let k = 0; k < LYRIC_PREFETCH_N; k++) {
-        const n = advance(w)
-        if (!n) break
-        w = n
-        const t = w.queue[w.index]
-        if (!t) break
-        if (lyricPlan.some(x => x.index === w.index)) break
-        lyricPlan.push({ index: w.index, track: t })
-      }
-    }
-    /*
-     * **同一份计划刚递交过就别再取链。**
-     *
-     * 定时器（队列一变就 1.2s 重排）和 `visibilitychange` 会在同一首歌上反复
-     * 触发重算，算出来的还是同样两首。2026-11-17 真机日志里，一首 4 分钟的歌
-     * 出现 5 次 `pf plan base=0/4 -> [1,2] send=2` —— 也就是同两首歌被取链
-     * 5 遍，白烧平台配额（限流本身就是失败率的一大来源）。
-     *
-     * `force` 那条路（原生状态帧里 pf=0，表真的空了）不受限制：宁可多取一次，
-     * 也不能让播放器手里没货。
-     */
-    /* 计划里带 track id：队列被重排/换歌但下标恰好相同时，不能当成同一份计划 */
-    const sig = `${base.index}|${base.repeat}|${base.order}|` +
-      plan.map(x => `${x.index}:${x.track.id}`).join(',')
-    if (!opts?.force && sig === pfSentSig.current && Date.now() - pfSentAt.current < 120_000) {
-      void bridge.trace(`pf skip 同一计划 [${plan.map(x => x.index).join(',')}] base=${base.index}`)
-      return
-    }
-    /*
-     * 并发取链，不再一首一首 await。
-     *
-     * 串行的代价在「秒」这个量级上：每首 1~3 秒，10 首就是十几秒，而页面一进
-     * 锁屏就被冻住——冻住那一刻拿到几首算几首。用户点开播放随手熄屏时，串行
-     * 版往往一首都还没递出去，于是「只播一首就停」。
-     */
-    const slots: (Record<string, unknown> | null)[] = new Array(plan.length).fill(null)
-    let cursor = 0
-    const worker = async () => {
-      for (;;) {
-        const i = cursor++
-        if (i >= plan.length || seq !== prefetchSeq.current) return
-        const t = plan[i].track
+      // 串行取链，每就绪一首即交付连续前缀，不让慢请求阻塞第一首。
+      const sent = await publishPrefetch(plan, current, async ({ index, track: t }) => {
         /*
          * 封面要么给**本地已落盘的绝对路径**，要么给网址，但绝不给空串。
          *
@@ -3204,7 +3166,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         const coverPath = cachedCoverPath(imgUrl)
         if (imgUrl && !coverPath) rememberCover(imgUrl, 0)
         const head = {
-          index: plan[i].index,
+          index,
           /*
            * 曲目 id 一并递过去：原生后台接歌推系统卡时，要拿它去缓存目录读
            * 前端落盘的歌词（`lrc_<hash(id)>.lrc`）。没有 id 就只能退回
@@ -3218,7 +3180,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           fav: favs.has(t.id),
           duration: t.duration || 0,
         }
-        if (!isOnlineTrack(t)) { slots[i] = { ...head, path: t.path }; continue }
+        if (!isOnlineTrack(t)) return { ...head, path: t.path }
         try {
           /*
            * **等用户的手停下来再取链。**
@@ -3229,7 +3191,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
            * 让它排在手指后面完全没损失。
            */
           await waitIdle(700)
-          if (seq !== prefetchSeq.current) return
+          if (!current()) return null
           /*
            * **缓存优先**：已经整曲落盘的歌直接按本地文件进表。
            *
@@ -3243,83 +3205,41 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             effectiveSong(t.id)?.interval || t.duration || 0,
             effectiveSong(t.id)?.name || t.title || '',
           ).catch(() => null)
-          if (seq !== prefetchSeq.current) return
-          if (hit) { slots[i] = { ...head, path: hit }; continue }
-          const r = await resolvePlayUrl(t, { cancel: () => seq !== prefetchSeq.current })
-          slots[i] = { ...head, url: r.url, duration: r.duration || head.duration }
-        } catch (e) {
-          /*
-           * 单条取不到就少撑一首：不写进表，原生放到那儿会走老路（交还前端）。
-           *
-           * 但**必须留下原因**：`send=0` 这种「计划有两首、一首都没取到」是
-           * 「后台只循环两首」的直接原因（表一直是空的），以前这里是静默 catch，
-           * 真机上只能看到 `send=0` 却不知道是限流、断网还是没源。
-           */
-          void bridge.trace(`pf 取链失败 idx=${plan[i].index} "${t.title}" ${(e as Error)?.message ?? String(e)}`)
+          if (!current()) return null
+          if (hit) return { ...head, path: hit }
+          const r = await resolvePlayUrl(t, { cancel: () => !current() })
+          return { ...head, url: r.url, duration: r.duration || head.duration }
+        } catch {
+          if (current()) void bridge.trace(`pf 取链失败 idx=${index}`)
+          return null
         }
+      }, (items, previous) => bridge.invoke('next_prefetch', { items, base: base.index, previous }))
+      if (!current()) return
+      void bridge.trace(`pf plan base=${base.index} n=${plan.length} send=${sent}`)
+      pfGap.current = sent > 0 ? 12_000 : 60_000
+      if (sent === plan.length && sent > 0) {
+        pfSentSig.current = sig
+        pfSentAt.current = Date.now()
       }
-    }
-    await Promise.all(Array.from({ length: Math.min(PREFETCH_CONC, plan.length) }, worker))
-    if (seq !== prefetchSeq.current) { void bridge.trace('pf abort 被新一轮顶掉'); return }
-    /* 取链失败的项留空，压掉——原生按 FIFO 播，缺一首就是少撑一首 */
-    const items = slots.filter(Boolean) as Record<string, unknown>[]
-    /*
-     * 一行日志要能回答三个问题：从哪首算起、算出来是哪几首、真递过去了几首。
-     * 「只剩两首循环」这类症状，靠这一行就能看出是「计划本来就只有两首」还是
-     * 「计划有 4 首但取链只成功 2 首」。
-     */
-    void bridge.trace(
-      `pf plan base=${base.index}/${base.queue.length} -> [${plan.map(x => x.index).join(',')}] send=${items.length}`,
-    )
-    /* 一首都没取到 → 退到 60 秒再试（见 pfGap 的注释） */
-    pfGap.current = items.length > 0 ? 12_000 : 60_000
-    /* 记住这份表：同样的计划 2 分钟内不再重取（见上面 sig 的注释） */
-    if (items.length > 0) {
-      pfSentSig.current = sig
-      pfSentAt.current = Date.now()
-    }
-    /*
-     * `base` 必须一起递：预告表是 FIFO，原生曲终只认队头。用户连点几下「下一首」
-     * 之后队列早就跑到第 8 首了，这张表还停在从第 5 首算的 `[6,7,8,9]`——
-     * 队头一取，唱的就是**前面**那首（2026-11-24 反馈「自动切换切到前面的歌」）。
-     * 原生拿 `base` 和「此刻真正在放的第几首」对一下，对不上就整表作废走 relay。
-     */
-    void bridge.invoke('next_prefetch', { items, base: base.index }).catch(() => { /* 桌面端没有这条命令 */ })
-    /*
-     * **顺便把「接下来几首」的歌词也递过去。**
-     *
-     * 后台自动接歌时前端 JS 冻着，推不了「当前那首」的词表；原生手里没有词，
-     * 锁屏卡第一行就只能退回「歌名 - 歌手」（用户 2026-12-05 实报：「后台自动
-     * 切歌时，灵动岛的歌词推送不过去，就只会显示歌名和歌手」）。
-     *
-     * 所以在**前台**（表是在前台算的）顺手把这几首的词也拉下来递给原生：
-     *   · 词是「带时间轴」的才递——纯文本歌词（lrclib 的 plainLyrics）没有
-     *     时间戳，喂给锁屏卡只会按秒数乱取句；
-     *   · **不 await**：取链那条命脉不能等歌词（`next_prefetch` 已经递出去了），
-     *     歌词晚一步到不影响出声，晚很多步才影响卡上有没有词；
-     *   · 拉不到就跳过（原生那边还有自己找 lrclib 的一条兜底）。
-     */
-    void pushLyricsForPlan(lyricPlan, () => seq === prefetchSeq.current)
-    } finally {
-      pfBusy.current = false
-      pfRunningIdx.current = -1
       /*
-       * 跑的过程中有人要重算（队列/循环模式/喜欢状态变了）：等这一轮收工再算。
-       * 现在就重算等于把刚取到的几首扔掉——真机上「只剩两首循环」那阵子，
-       * 一半的时间花在重复取同一批歌上。
-       */
-      const pend = pfPending.current
-      pfPending.current = null
-      /*
-       * 只有**内容真的变了**才重算。
+       * **顺便把「接下来几首」的歌词也递过去。**
        *
-       * 之前写的是 `pend.queue !== base.queue`（引用比较）—— `commitQueue` 每次都
-       * 造新对象，于是「同一队列的重算请求」也会被当成换队列，收尾时立刻再算一轮，
-       * 新一轮又把下一轮顶掉…… 真机表现就是 `pf abort 被新一轮顶掉` 每几秒一次、
-       * `send=` 一次都没有。比内容（`queueFingerprint`）才断得干净。
+       * 后台自动接歌时前端 JS 冻着，推不了「当前那首」的词表；原生手里没有词，
+       * 锁屏卡第一行就只能退回「歌名 - 歌手」（用户 2026-12-05 实报：「后台自动
+       * 切歌时，灵动岛的歌词推送不过去，就只会显示歌名和歌手」）。
+       *
+       * 所以在**前台**（表是在前台算的）顺手把这几首的词也拉下来递给原生：
+       *   · 词是「带时间轴」的才递——纯文本歌词（lrclib 的 plainLyrics）没有
+       *     时间戳，喂给锁屏卡只会按秒数乱取句；
+       *   · **不 await**：取链那条命脉不能等歌词（`next_prefetch` 已经递出去了），
+       *     歌词晚一步到不影响出声，晚很多步才影响卡上有没有词；
+       *   · 拉不到就跳过（原生那边还有自己找 lrclib 的一条兜底）。
        */
-      if (pend && queueFingerprint(pend) !== queueFingerprint(base)) {
-        void buildPrefetchRef.current(pend)
+      void pushLyricsForPlan(lyricPlan, current)
+    } finally {
+      if (seq === prefetchSeq.current) {
+        pfBusy.current = false
+        pfRunningKey.current = ''
       }
     }
   }, [favs])
@@ -3502,8 +3422,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      * 指纹**不含 index**：切一首歌不会换队列，表还能用；只有歌单/顺序/删除真的变了
      * 才清，免得每换一首就白扔一批已经取到的直链。
      */
-    const fp = queueRef.current.queue.map(t => t.id).join(',')
+    // 下标或队列一变就使上一轮失效，不等待 1.2 秒的重算定时器。
+    if (pfBusy.current && pfRunningKey.current !== queueFingerprint(queueRef.current)) {
+      prefetchSeq.current++
+      pfBusy.current = false
+      pfRunningKey.current = ''
+    }
+    const fp = queueFingerprint({ ...queueRef.current, index: -1 })
     if (pfQueueFp.current !== null && pfQueueFp.current !== fp) {
+      pfSentSig.current = ''
       void bridge.trace(`pf 清表 换队列 旧=${pfQueueFp.current.length}字 新=${fp.length}字`)
       void bridge.invoke('next_prefetch', { items: [], base: null }).catch(() => { /* 桌面端没有这条命令 */ })
     }
@@ -4285,8 +4212,6 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     if (snapshot.playing) {
       pullFail.current = 0
       rescue.current = { key: '', n: 0 }
-      /* 连跳护栏也解锁：这首出声说明机器是活的，之前的跳都是正常的死歌跳 */
-      skipBurst.current = { n: 0, halted: false }
       /* 出声了就说明这首能放：歌词位上那句「加载失败」必须当场撤掉 */
       setTrackError(null)
       /*
@@ -4339,7 +4264,6 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     /* 用户主动停止：兜底这套「标死 / 自救」记录全部作废，下一次点歌是全新的开始 */
     deadKeys.current.clear()
     rescue.current = { key: '', n: 0 }
-    skipBurst.current = { n: 0, halted: false }
     stall.current = { key: '', pos: -1, at: 0, n: 0 }
     errSeen.current = { key: '', text: '', at: 0 }
     /*
@@ -4383,7 +4307,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      * 「音频和歌曲信息对不上」）。原生侧也已加 `base > cur` 整表作废兜底。
      */
     void bridge.invoke('next_prefetch', { items: [], base: null }).catch(() => { /* 桌面端没有这条命令 */ })
-    pfQueueFp.current = rest.queue.map(x => x.id).join(',')
+    prefetchSeq.current++
+    pfBusy.current = false
+    pfSentSig.current = ''
+    pfQueueFp.current = queueFingerprint({ ...rest, index: -1 })
     /* 取链原料同理：旧的原料是上一张歌单的歌，下标会和新队列撞上（见 clearChain） */
     clearChain()
     startLoad(t, rest.index, { why: 'list' })
@@ -4550,28 +4477,6 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       const t = rest.queue[rest.index]
       if (!t) { cur = rest; continue }
       if (deadKeys.current.has(trackKey(t))) { jumped += 1; cur = rest; continue }
-      /*
-       * **连跳护栏**：这一首「确认放不了」要跳去下一首时先记一笔。
-       * 15 秒窗口内连跳 6 首 = 不是歌的问题，是我们自己的系统性故障
-       * （引擎死了 / 全部取链通道断掉），照这个节奏会把整张歌单吃空。
-       * 一旦熔断就不随窗口自愈，只有真的出声（playing effect 清零）或
-       * 用户停止/重新点名才解锁——见 `skipBurst` 注释。
-       */
-      {
-        const b = skipBurst.current
-        if (!b.halted) {
-          b.n += 1
-          if (b.n >= 6) {
-            b.halted = true
-            void bridge.trace(`skip 连跳熔断 n=${b.n} reason=${reason}`)
-            setLastError('连续多首都没放出来，已停止自动切歌；恢复后点播放重试')
-            return
-          }
-        } else {
-          void bridge.trace(`skip 熔断生效 reason=${reason}`)
-          return
-        }
-      }
       lastPlayedIndex.current = rest.index
       loadedRef.current = trackKey(t)
       resumePos.current = 0
@@ -5320,11 +5225,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     setLibraryVersion(v => v + 1)
   }, [])
 
-  const scan = useCallback(async (scope: ScanScope, dirs: string[] = []) => {
+  const scan = useCallback(async (scope: ScanScope, selected?: string[]) => {
     setScanning(true)
     setScanProgress({ found: 0, parsed: 0 })
     try {
+      const dirs = selected ?? await savedScanDirs(scope)
       const res = await bridge.scanMusic(scope, dirs, false)
+      if (res.inaccessible && bridge.isMac) {
+        toast('部分目录无法读取，请检查访问权限或外接盘连接', { bad: true })
+      }
       await refreshLibrary()
       const now = Date.now()
       setLastScanAt(now)
@@ -5340,18 +5249,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         void settings.set(KEYS.scanDirs, dirs)
       }
     } catch (e) {
-      console.error('扫描失败', e)
+      toast(typeof e === 'string' ? e : '扫描失败，请检查目录和访问权限', { bad: true })
     } finally {
       setScanning(false)
       setScanProgress(null)
     }
   }, [refreshLibrary])
 
-  const rescan = useCallback(async () => {
-    const scope = scanScope === 'custom' ? 'custom' : scanScope
-    const dirs = scope === 'custom' ? (await settings.get<string[]>(KEYS.scanDirs)) ?? [] : []
-    await scan(scope as ScanScope, dirs)
-  }, [scan, scanScope])
+  const rescan = useCallback(() => scan(scanScope), [scan, scanScope])
 
   const removeTrack = useCallback(async (id: string) => {
     await bridge.removeTrack(id)

@@ -398,12 +398,12 @@ export function HomePage({ onOpenLocalPlaylist, onOpenOnlinePlaylist, onOpenLibr
   const favTracks = useMemo(() => favTracksOf(favs.list, p.library), [favs.list, p.library])
   const favMosaic = useMemo(() => mosaicOf(favTracks, 4), [favTracks])
   const favMeta = useMemo(() => {
-    if (!favTracks.length) return '还没有收藏的歌'
+    if (!favTracks.length) return '暂无收藏'
     const total = favTracks.reduce((n, t) => n + (t.duration || 0), 0)
     return `${favTracks.length} 首 · ${fmtTime(total)}`
   }, [favTracks])
   const libMeta = useMemo(() => {
-    const scope = p.scanScope === 'full' ? '全盘扫描' : p.scanScope === 'custom' ? '指定文件夹' : '音乐文件夹'
+    const scope = p.scanScope === 'full' ? (bridge.isMac ? '所有已选目录' : '全盘扫描') : p.scanScope === 'custom' ? '指定文件夹' : '音乐文件夹'
     const parts = [`${p.library.length} 首`, scope]
     if (p.lastScanAt) parts.push('上次扫描 ' + relTime(p.lastScanAt))
     return parts.join(' · ')
@@ -414,7 +414,7 @@ export function HomePage({ onOpenLocalPlaylist, onOpenOnlinePlaylist, onOpenLibr
   const histTracks = useMemo(() => historyTracksOf(hist.list, p.library), [hist.list, p.library])
   const histMosaic = useMemo(() => mosaicOf(histTracks, 4), [histTracks])
   const histMeta = useMemo(() => {
-    if (!histTracks.length) return '放过的歌都会收进这里'
+    if (!histTracks.length) return '暂无播放记录'
     return `${histTracks.length} 首 · 最近：${histTracks[0].title}`
   }, [histTracks])
 
@@ -942,13 +942,12 @@ export function HomePage({ onOpenLocalPlaylist, onOpenOnlinePlaylist, onOpenLibr
             </span>
             <span className="home-band-main">
               <span className="home-band-name">为你推荐</span>
-              {/* 平台名罗列在桌面是信息，在 390dp 上会挤成一串省略号：
-                  手机只留「口味 + 首数」，平台数量交给右侧的小字 */}
+                {/* 手机上只保留首数，为播放和推荐设置留出空间。 */}
               <span className="home-band-meta">
                 <span className="hm-long">
-                  按你的口味 · {mix.name.replace(/^为你推荐 · /, '')} · {mix.songCount} 首
+                  {mix.name.replace(/^为你推荐 · /, '')} · {mix.songs.length} 首
                 </span>
-                <span className="hm-short">按你的口味 · {mix.songCount} 首</span>
+                <span className="hm-short">{mix.songs.length} 首</span>
               </span>
             </span>
             <span className="home-band-acts">
@@ -1032,8 +1031,8 @@ export function HomePage({ onOpenLocalPlaylist, onOpenOnlinePlaylist, onOpenLibr
               {tidy ? (
                 <>
                   <span className="home-edit-hint">
-                    {view === 'grid' ? '按住封面拖动 · 点 × 移除' : '拖右端手柄排序 · 点 × 移除'}
-                    {platKeys.length > 1 && <span className="he-desk"> · 拖平台名右边的六点换组序</span>}
+                    {view === 'grid' ? '拖动封面排序 · 点 × 移除' : '拖动右侧手柄排序 · 点 × 移除'}
+                    {platKeys.length > 1 && <span className="he-desk"> · 拖动平台名旁的手柄调整分组</span>}
                   </span>
                   <button className="ghost-btn home-edit-done" onClick={() => setTidy(false)}>
                     完成
@@ -1056,7 +1055,7 @@ export function HomePage({ onOpenLocalPlaylist, onOpenOnlinePlaylist, onOpenLibr
             {prefs.hidden.size > 0 && !tidy && (
               <button className="home-hidden-bar" onClick={() => setHiddenOpen(true)}>
                 已移除 {prefs.hidden.size} 个平台歌单
-                <span>点这里找回</span>
+                <span>找回歌单</span>
               </button>
             )}
             {/*
@@ -1103,13 +1102,7 @@ export function HomePage({ onOpenLocalPlaylist, onOpenOnlinePlaylist, onOpenLibr
              */}
             {pl.lists.length === 0 && platShown.length === 0 && (
               <div className="home-empty">
-                <div className="t">还没有歌单</div>
-                {/*
-                 * 这里**不再放按钮**（2026-11-23 iPhone 反馈「按钮占很大空间」）：
-                 * 顶上那排就是「新建歌单 / 导入歌单」，屏幕里隔着 300px 再放一遍
-                 * 一模一样的两颗，纯属把空态撑得更高。指向上面那一排即可。
-                 */}
-                <div className="s">点上面的「新建歌单」，把喜欢的歌归到一起</div>
+                <div className="t">暂无歌单</div>
               </div>
             )}
             <>
@@ -1473,7 +1466,7 @@ export function HomePage({ onOpenLocalPlaylist, onOpenOnlinePlaylist, onOpenLibr
               {/* 空成这样时网格里没有卡可拖，提示要放在网格**外面**：
                   SortableGrid 是按 children 下标算几何和 reorder 的，塞个 <p> 进去会让下标全错位 */}
               {favShown.length === 0 && (
-                <p className="home-empty-note">收藏的歌单都空了，点上面「整理」可以取消收藏。</p>
+                <p className="home-empty-note">收藏的歌单暂无歌曲，可在「整理」中取消收藏。</p>
               )}
               <SortableGrid
                 className={gridCls}
@@ -1627,7 +1620,7 @@ export function HomePage({ onOpenLocalPlaylist, onOpenOnlinePlaylist, onOpenLibr
       <Modal
         open={hiddenOpen}
         title="已移除的平台歌单"
-        hint="只是不在「我的」里显示，平台上的歌单没动过"
+        hint="仅从「我的」移除，原平台的歌单仍保留。"
         onClose={() => setHiddenOpen(false)}
         width={420}
         footer={<><span className="modal-sp" /><button className="ghost-btn" onClick={() => setHiddenOpen(false)}>关闭</button></>}
@@ -1656,8 +1649,7 @@ export function HomePage({ onOpenLocalPlaylist, onOpenOnlinePlaylist, onOpenLibr
            */}
           {!platList.some(i => prefs.hidden.has(platKey(i.source, i.id))) && (
             <p className="hidden-pl-empty">
-              这会儿没取到被移除的歌单：可能是平台那边已经删了，或者这次没拉到。
-              点右上角「刷新」重新取一次。
+              未加载到已移除的歌单。请刷新，或确认原平台是否已删除歌单。
             </p>
           )}
         </div>
@@ -1674,11 +1666,11 @@ export function HomePage({ onOpenLocalPlaylist, onOpenOnlinePlaylist, onOpenLibr
       <Modal
         open={recoOpen}
         title="推荐来源"
-        hint="拖动分割线，分配每家出几首。总数固定，左多右就少。"
+        hint={recoPlatforms.length > 1 ? '拖动分隔线，调整各平台的推荐数量。' : undefined}
         onClose={() => setRecoOpen(false)}
         width={430}
         footer={<>
-          <span className="reco-w-total">这一批 {mix?.songCount ?? 0} 首</span>
+          <span className="reco-w-total">本批 {mix?.songs.length ?? 0} 首</span>
           <span className="modal-sp" />
           <button className="ghost-btn" onClick={() => nextMixSeed()}>
             <IconRefresh width={12} height={12} /> 换一批
@@ -1693,17 +1685,12 @@ export function HomePage({ onOpenLocalPlaylist, onOpenOnlinePlaylist, onOpenLibr
             value={recoW}
             onChange={setWeights}
           />
-          <p className="reco-w-hint">
-            出得多的平台排在前面，前面几首也会更偏向它。
-            某家今天推的歌不够时会少几首，这一批就凑不满 {recoTotal} 首。
-            {recoPlatforms.length < PLATFORMS.length && (
-              <>
-                <br />
-                只算已登录的平台（共 {recoPlatforms.length} 家）；
-                没登录的那几家不参与，登录后会自动多分一块。
-              </>
-            )}
-          </p>
+          {mix && mix.songs.length < recoTotal && (
+            <p className="reco-w-hint">部分平台推荐不足，本批少于 {recoTotal} 首。</p>
+          )}
+          {recoPlatforms.length < PLATFORMS.length && (
+            <p className="reco-w-hint">登录更多平台可增加推荐来源。</p>
+          )}
         </div>
       </Modal>
 

@@ -30,8 +30,8 @@ export function UpdateDialog({
   info: UpdateInfo | null
   /** 以后再说 / 关掉 */
   onSkip(): void
-  /** 桌面：交给外部打开浏览器（安卓自己处理） */
-  onGo(): void
+  /** 桌面和 iOS：交给系统或内置浏览器打开（安卓自己处理） */
+  onGo(): void | Promise<void>
 }) {
   const [stage, setStage] = useState<Stage>('idle')
   const [pct, setPct] = useState(-1)
@@ -57,7 +57,15 @@ export function UpdateDialog({
 
   const start = useCallback(async () => {
     if (!info) return
-    if (!bridge.isAndroid && !bridge.isMac) { onGo(); return }
+    if (!bridge.isAndroid && !(bridge.isMac && info.macos_urls?.length)) {
+      try {
+        await onGo()
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : String(e))
+        setStage('error')
+      }
+      return
+    }
     setStage('downloading')
     setPct(-1)
     setErr('')
@@ -65,7 +73,7 @@ export function UpdateDialog({
       const r = await downloadAndInstall(info)
       pathRef.current = r.path || ''
       setStage(r.status === 'need_perm' ? 'need_perm' : 'idle')
-      setMacDone(bridge.isMac && r.status === 'installed')
+      setMacDone(r.status === 'mounted')
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
       setStage('error')
@@ -89,7 +97,7 @@ export function UpdateDialog({
 
   const busy = stage === 'downloading'
   const primary: Record<Stage, string> = {
-    idle: macDone ? '完成' : '立即更新',
+    idle: macDone ? '完成' : bridge.isMac && !info.macos_urls?.length ? '前往下载页' : '立即更新',
     downloading: pct >= 0 ? `下载中 ${pct}%` : '下载中…',
     need_perm: '我已允许，继续安装',
     error: '重试',
@@ -106,18 +114,22 @@ export function UpdateDialog({
       width={470}
       footer={<>
         {!info.force && !busy && (
-          <button className="ghost-btn" onClick={onSkip}>以后再说</button>
+          <button type="button" className="ghost-btn" onClick={onSkip}>以后再说</button>
         )}
         <span className="modal-sp" />
+        {stage === 'error' && bridge.isMac && (
+          <button type="button" className="ghost-btn" onClick={onGo}>前往下载页</button>
+        )}
         <button
+          type="button"
           className="primary-btn"
-          disabled={busy}
+          disabled={busy || (macDone && info.force)}
           onClick={() => {
             if (macDone) { onSkip(); return }
             if (stage === 'need_perm' || stage === 'error') void retry(); else void start()
           }}
         >
-          {primary[stage]}
+          {macDone && info.force ? '请替换应用后重启' : primary[stage]}
         </button>
       </>}
     >
@@ -142,7 +154,7 @@ export function UpdateDialog({
       )}
       {macDone && (
         <p className="upd-tip">
-          镜像已经挂载好了：在弹出的窗口里把「疏音.app」拖进「应用程序」，替换旧版本即可完成更新。
+          镜像已挂载。请在访达中将 Shuyin.app 拖入“应用程序”，替换旧版本。
         </p>
       )}
       {stage === 'error' && (

@@ -36,7 +36,8 @@ export function parseDeeplink(raw: string): DeepLink | null {
   if (u.protocol !== 'shuyin:') return null
   /* `shuyin://song?…` 的 host 是 song；也认 `shuyin:///song?…` 这种写法 */
   const host = (u.hostname || u.pathname.replace(/^\/+/, '')).toLowerCase()
-  if (host && host !== 'song') return null
+  if (host !== 'song' || u.username || u.password || u.port) return null
+  if (u.hostname && u.pathname && u.pathname !== '/') return null
   const q = u.searchParams
   const title = (q.get('t') || '').trim()
   const artist = (q.get('a') || '').trim()

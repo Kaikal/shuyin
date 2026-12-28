@@ -46,6 +46,8 @@ pub struct ScanResult {
     pub skipped: i64,
     /// 是否因保护上限提前结束（此时不做缺失清理）
     pub truncated: bool,
+    /// 离线卷或没有读取权限的目录未纳入本次清理。
+    pub inaccessible: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -161,6 +163,7 @@ fn is_skipped(dir_name: &str) -> bool {
 }
 
 /// 快速扫描：用户音乐/下载/桌面 + 公共音乐 + 各盘符根下的常见音乐目录
+#[cfg(not(target_os = "macos"))]
 fn fast_roots() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     if let Ok(home) = std::env::var("USERPROFILE") {
@@ -194,6 +197,7 @@ fn fast_roots() -> Vec<PathBuf> {
 }
 
 /// 全盘扫描：所有存在盘符的根
+#[cfg(not(target_os = "macos"))]
 fn full_roots() -> Vec<PathBuf> {
     (b'C'..=b'Z')
         .map(|d| PathBuf::from(format!("{}:\\", d as char)))
@@ -201,18 +205,41 @@ fn full_roots() -> Vec<PathBuf> {
         .collect()
 }
 
-pub fn resolve_roots(scope: &str, custom: &[String]) -> Vec<PathBuf> {
-    if !custom.is_empty() {
-        return custom
-            .iter()
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
-            .collect();
+#[cfg(not(target_os = "macos"))]
+fn resolve_roots(scope: &str, custom: &[String]) -> Vec<PathBuf> {
+    if scope == "custom" || !custom.is_empty() {
+        return custom.iter().map(PathBuf::from).collect();
     }
     match scope {
         "full" => full_roots(),
         _ => fast_roots(),
     }
+}
+
+/// macOS 不遍历整个 / 或 /Volumes。扩展扫描只加上用户主动选择过的目录。
+#[cfg(any(target_os = "macos", test))]
+fn mac_roots(scope: &str, music: Option<PathBuf>, custom: &[String]) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if scope != "custom" {
+        roots.extend(music);
+    }
+    if matches!(scope, "custom" | "full") {
+        roots.extend(custom.iter().map(PathBuf::from));
+    }
+    roots
+}
+
+fn readable_roots(candidates: Vec<PathBuf>) -> (Vec<PathBuf>, bool) {
+    let mut roots = Vec::new();
+    let mut inaccessible = false;
+    for path in candidates {
+        if !path.is_absolute() || path.read_dir().is_err() {
+            inaccessible = true;
+        } else if !roots.contains(&path) {
+            roots.push(path);
+        }
+    }
+    (roots, inaccessible)
 }
 
 /* ------------------------------------------------------------------ */
@@ -228,14 +255,19 @@ pub fn scan(
     progress: &(dyn Fn(u64, u64, String) + Send + Sync),
 ) -> Result<ScanResult, String> {
     let start = std::time::Instant::now();
-    let roots = resolve_roots(scope, custom_dirs);
+    #[cfg(target_os = "macos")]
+    let candidates = mac_roots(scope, app.path().audio_dir().ok(), custom_dirs);
+    #[cfg(not(target_os = "macos"))]
+    let candidates = resolve_roots(scope, custom_dirs);
+    let (roots, mut inaccessible) = readable_roots(candidates);
     let root_strs: Vec<String> = roots.iter().map(|p| p.to_string_lossy().to_string()).collect();
     if roots.is_empty() {
-        return Err("没有可扫描的目录".into());
+        return Err("没有可读取的音乐目录，请检查访问权限或添加文件夹".into());
     }
 
     // 1. 收集文件（遍历阶段即上报进度）
     let mut files: Vec<(PathBuf, i64, i64)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     // 扫描是否被保护上限截断（截断时不能做「文件缺失」清理，否则会误删没扫到的歌）
     let mut truncated = false;
     for root in &roots {
@@ -256,7 +288,11 @@ pub fn scan(
                 true
             });
 
-        for entry in walker.filter_map(|e| e.ok()) {
+        for entry in walker {
+            let Ok(entry) = entry else {
+                inaccessible = true;
+                continue;
+            };
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -268,7 +304,7 @@ pub fn scan(
                     .as_deref(),
                 Some("mp3" | "aac" | "m4a" | "flac" | "wav" | "ogg" | "opus")
             );
-            if !ok {
+            if !ok || (roots.len() > 1 && !seen.insert(path.to_path_buf())) {
                 continue;
             }
             if let Ok(md) = entry.metadata() {
@@ -279,6 +315,9 @@ pub fn scan(
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
                 files.push((path.to_path_buf(), mtime, md.len() as i64));
+            } else {
+                inaccessible = true;
+                continue;
             }
             if files.len() % 200 == 0 && !files.is_empty() {
                 progress(
@@ -408,7 +447,7 @@ pub fn scan(
     //    关键：只删「文件真的不在了」的记录，而不是「本次没扫到」的记录。
     //    否则快速扫描（只覆盖音乐目录）会把之前全盘扫描的其他盘曲目全部误删；
     //    增量扫描（只解析变更文件）更会把整个曲库清空。
-    let removed = if truncated { 0 } else { prune_missing(db)? };
+    let removed = if truncated { 0 } else { prune_missing(db, &roots)? };
 
     let total = db.count()?;
 
@@ -422,6 +461,7 @@ pub fn scan(
         roots: root_strs,
         skipped,
         truncated,
+        inaccessible,
     })
 }
 
@@ -647,9 +687,9 @@ pub fn remove_track(db: &Db, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 删除「磁盘上已不存在」的记录。只依据文件存在性，绝不依据本次扫描是否覆盖，
-/// 避免小范围/增量扫描误删曲库。返回删除条数。
-pub fn prune_missing(db: &Db) -> Result<i64, String> {
+/// 只清理本次能访问的根目录下确实不存在的文件。权限错误和离线卷保留记录。
+fn prune_missing(db: &Db, roots: &[PathBuf]) -> Result<i64, String> {
+    let available: Vec<_> = roots.iter().filter(|r| r.read_dir().is_ok()).collect();
     let conn = db.0.lock().unwrap_or_else(|e| e.into_inner());
     let all: Vec<String> = {
         let mut stmt = conn.prepare("SELECT path FROM tracks").map_err(|e| e.to_string())?;
@@ -662,7 +702,10 @@ pub fn prune_missing(db: &Db) -> Result<i64, String> {
         }
         v
     };
-    let gone: Vec<String> = all.into_iter().filter(|p| !Path::new(p).is_file()).collect();
+    let gone: Vec<String> = all.into_iter().filter(|p| {
+        let path = Path::new(p);
+        available.iter().any(|r| path.starts_with(r)) && matches!(path.try_exists(), Ok(false))
+    }).collect();
     for p in &gone {
         conn.execute("DELETE FROM tracks WHERE path = ?1", params![p])
             .map_err(|e| e.to_string())?;
@@ -799,6 +842,7 @@ mod tests {
         assert!(!is_skipped("我的音乐"));
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn roots_resolve() {
         let tmp = std::env::temp_dir();
@@ -807,7 +851,27 @@ mod tests {
         assert!(!resolve_roots("full", &[]).is_empty());
     }
 
-    /// 回归：清理只依据文件是否存在，绝不因为「本次没扫到」而删库
+    #[test]
+    fn mac_scan_scopes_preserve_selected_volumes() {
+        let dir = std::env::temp_dir().join("shuyin-scan-roots");
+        let music = dir.join("Music");
+        let usb = dir.join("USB");
+        let offline = dir.join("offline");
+        std::fs::create_dir_all(&music).unwrap();
+        std::fs::create_dir_all(&usb).unwrap();
+        let custom = [usb.clone(), offline.clone(), usb.clone()].map(|p| p.to_string_lossy().into_owned());
+        let resolve = |scope| readable_roots(mac_roots(scope, Some(music.clone()), &custom));
+        assert_eq!(resolve("fast"), (vec![music.clone()], false));
+        assert_eq!(resolve("full"), (vec![music.clone(), usb.clone()], true));
+        assert_eq!(resolve("custom"), (vec![usb], true));
+        assert!(mac_roots("custom", Some(music.clone()), &[]).is_empty());
+        let db = mem_db();
+        insert_row(&db, "offline", &offline.join("song.mp3").to_string_lossy());
+        insert_row(&db, "other", &dir.join("Music2/song.mp3").to_string_lossy());
+        assert_eq!(prune_missing(&db, &[music, offline]).unwrap(), 0);
+        assert_eq!(db.count().unwrap(), 2);
+    }
+
     #[test]
     fn prune_only_removes_missing_files() {
         let dir = std::env::temp_dir().join("shuyin-prune-test");
@@ -822,7 +886,7 @@ mod tests {
         insert_row(&db, "t2", &ghost.to_string_lossy().to_string());
         assert_eq!(db.count().unwrap(), 2);
 
-        let removed = prune_missing(&db).unwrap();
+        let removed = prune_missing(&db, &[dir]).unwrap();
         assert_eq!(removed, 1, "只应删除磁盘上不存在的记录");
         assert_eq!(db.count().unwrap(), 1, "未变更的曲目必须保留");
     }

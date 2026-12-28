@@ -165,8 +165,7 @@
 /*
  * 推荐条右侧的两颗小图标：换一批 / 调权重。
  *
- * 不做成文字按钮：手机上一行已经有「播放」，再来两个标签会把
- * 「按你的口味 · N 首」挤没（那行是这条卡唯一的信息）。
+ * 手机上用图标给歌曲数量和播放按钮留出空间。
  */
 .home-band-icon {
   display: inline-flex;
@@ -675,7 +674,6 @@
   text-align: center;
 }
 .home-empty .t { font-size: 13px; color: var(--sy-text-2); }
-.home-empty .s { margin-top: 5px; font-size: 11px; color: var(--sy-text-3); }
 .home-empty-acts { display: flex; gap: 10px; justify-content: center; margin-top: 14px; flex-wrap: wrap; }
 
 .home-tiprow {

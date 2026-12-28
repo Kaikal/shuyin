@@ -150,6 +150,7 @@ export interface ScanResult {
   skipped?: number
   /** 是否因保护上限提前结束（此时不做缺失清理） */
   truncated?: boolean
+  inaccessible?: boolean
 }
 
 /** 平台注入的本地音乐能力（桌面 = Tauri Rust 命令；移动 = 原生模块桥接） */

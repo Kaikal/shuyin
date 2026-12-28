@@ -1687,8 +1687,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
 
         {!t && (
           <div className="empty-state" style={{ height: '100%' }}>
-            <div className="title">还没有正在播放的歌曲</div>
-            <div className="sub">从本地音乐里选一首开始</div>
+            <div className="title">暂无播放中的歌曲</div>
           </div>
         )}
 
@@ -1950,7 +1949,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                   ) : (
                     <div className="imp-empty">
                       <span className="t">{p.lyricsLoading ? '歌词加载中…' : '暂无歌词'}</span>
-                      {!p.lyricsLoading && <span className="s">点这里看歌词页</span>}
+                      {!p.lyricsLoading && <span className="s">打开歌词页</span>}
                     </div>
                   )}
                 </div>
@@ -2415,7 +2414,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                   ) : (
                     <div className="iml-empty">
                       <span className="iml-empty-t">{p.lyricsLoading ? '歌词加载中…' : '暂无歌词'}</span>
-                      {!p.lyricsLoading && <span className="iml-empty-s">点这里去搜歌词</span>}
+                      {!p.lyricsLoading && <span className="iml-empty-s">打开歌词页</span>}
                     </div>
                   )}
                 </div>

@@ -34,6 +34,7 @@ import { musicDesk } from '../lib/musicDesk'
 import { useFoliaFx, useLyricsSolo, useVinylView } from '../lib/uiPrefs'
 import { KEYS, settings } from '../lib/settings'
 import { fetchUpdate, openDownload, openLink, type UpdateInfo } from '../lib/update'
+import { UpdateDialog } from '../components/UpdateDialog'
 import { QualitySection, SourcesDirSection, SourcesSection } from '../components/SourcesSection'
 
 import { HotkeySection } from '../components/HotkeySection'
@@ -378,6 +379,7 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
   const [updBusy, setUpdBusy] = useState(false)
   const [updMsg, setUpdMsg] = useState('')
   const [updNew, setUpdNew] = useState<UpdateInfo | null>(null)
+  const [showMacUpdate, setShowMacUpdate] = useState(false)
   /**
    * 「关于」里显示的版本号。
    *
@@ -407,6 +409,7 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
       return
     }
     setUpdNew(info)
+    setShowMacUpdate(bridge.isMac && !!info.macos_urls?.length)
     setUpdMsg(`发现新版本 v${info.latest}`)
   }
 
@@ -622,9 +625,9 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
       </div>
 
       <section className="set-group" data-pane="look" data-sec="appearance">
-        <h3>主题模式</h3>
+        <h3>外观</h3>
         <div className="set-row">
-          <span className="set-label">浅色 / 深色 / 跟随系统</span>
+          <span className="set-label">主题模式</span>
           <div className="segmented" role="radiogroup" aria-label="外观模式">
             {([['light', '浅色'], ['dark', '深色'], ['system', '跟随系统']] as Array<[ThemeMode, string]>).map(([id, label]) => (
               <button key={id} role="radio" aria-checked={th.mode === id} onClick={() => th.setMode(id)}>{label}</button>
@@ -951,14 +954,14 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
             type="button" role="radio" aria-checked={fx.preset === 'custom'}
             className={'fx-card fx-card-custom' + (fx.preset === 'custom' ? ' active' : '')}
             onClick={enterCustom}
-            title="把当前选中的预设接过来，再自己拖推子"
+            title="基于当前预设调整均衡器"
           >
             <span className="fx-head">
               <span className="fx-name">自定义</span>
               <span className="fx-badge fx-badge-own">可调</span>
             </span>
             <span className="fx-desc">
-              {fx.preset === 'custom' ? '正在用自己调的这一套' : '接着当前预设自己调'}
+              {fx.preset === 'custom' ? '已启用' : '基于当前预设调整'}
             </span>
           </button>
         </div>
@@ -1083,10 +1086,10 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
             保存目录
             <HelpTip
               text={isIOS
-                ? 'iOS 只允许 App 写自己的沙箱：歌曲和 .lrc 都放在「文件」App → 我的 iPhone → 疏音 里，\n可以在那儿拷贝、隔空投送或分享出去。系统不提供「换目录」的能力（没有 SAF / 文件对话框持久授权）。'
+                ? '歌曲和 .lrc 歌词保存在「文件」→「我的 iPhone」→「疏音」，可在此拷贝或分享。iOS 暂不支持更改下载目录。'
                 : bridge.isAndroid
-                  ? '下载的歌曲和 .lrc 歌词默认存到系统公共的「音乐/疏音」文件夹——文件管理器、其他播放器都能看到、能播。\n点「更改…」可以选任意文件夹（会记住这个授权）。'
-                  : '下载的歌曲和 .lrc 歌词都放这里，选一个空文件夹也行（会自动建好）。\n已经在队列里的任务仍按原目录写入，新任务才用新目录。'}
+                  ? '歌曲和 .lrc 歌词默认保存在公共目录「音乐/疏音」，其他播放器也能访问。更改目录后会保留文件夹授权。'
+                  : '歌曲和 .lrc 歌词保存在此目录。更改目录只影响新任务，队列中的任务仍使用原目录。'}
             />
           </span>
           <span className="set-ctl">
@@ -1119,7 +1122,7 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
           <span className="set-label">
             离线缓存
             <HelpTip
-              text={'听过的在线歌曲会在后台留一份在本机，下次直接按本地文件播放——点下去就出声，不用再等取地址。\n缓存只放应用自己的缓存目录，不会动你下载的歌。'}
+              text="缓存在线歌曲可加快下次播放。清理缓存不会删除已下载的歌曲。"
             />
           </span>
           <span className="set-ctl">
@@ -1252,10 +1255,10 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
               定时关闭
               <span className="set-sub">
                 {p.sleep.track
-                  ? '播完当前这首就暂停'
+                  ? '本首播完后暂停'
                   : p.sleep.on
-                    ? `还有 ${Math.max(1, Math.ceil(p.sleep.remain / 60))} 分钟，到点暂停`
-                    : '到点暂停，不会退出应用；播放页「更多」里也能设'
+                    ? `${Math.max(1, Math.ceil(p.sleep.remain / 60))} 分钟后暂停`
+                    : '到时暂停播放，不退出应用'
                 }
               </span>
             </span>
@@ -1303,7 +1306,7 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
       <section className="set-group" data-pane="look" data-sec="a11y">
         <h3>无障碍</h3>
         <div className="set-row">
-          <span className="set-label">减弱动效<span className="set-sub">所有过渡降为 100ms 淡入淡出</span></span>
+          <span className="set-label">减弱动效</span>
           <button className="toggle" role="switch" aria-checked={th.reducedMotion} onClick={() => th.setReducedMotion(!th.reducedMotion)}>
             <span className="sr-only">减弱动效</span>
           </button>
@@ -1343,14 +1346,17 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
         {/* 自动检查是「发现就弹窗」，这里给一个手动入口：不确定有没有新版时点一下 */}
         <div className="set-row">
           <span className="set-label">
-            检查更新
-            <span className="set-sub">{updMsg || '启动时会自动查一次；有新版在这里也能看到'}</span>
+            版本更新
+            <span className="set-sub">{updMsg || '启动时自动检查'}</span>
           </span>
           <span className="set-ctl">
             {updNew
               ? (
-                <button className="primary-btn" onClick={() => void openDownload(updNew.url)}>
-                  前往下载 v{updNew.latest}
+                <button className="primary-btn" onClick={() => {
+                  if (bridge.isMac && updNew.macos_urls?.length) setShowMacUpdate(true)
+                  else void openDownload(updNew.url)
+                }}>
+                  {bridge.isMac && updNew.macos_urls?.length ? '查看更新' : '前往下载'} v{updNew.latest}
                 </button>
               )
               : (
@@ -1362,11 +1368,18 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
         </div>
       </section>
 
+      {showMacUpdate && updNew && (
+        <UpdateDialog info={updNew} onSkip={() => setShowMacUpdate(false)} onGo={async () => {
+          await openDownload(updNew.url)
+          if (!updNew.force) setShowMacUpdate(false)
+        }} />
+      )}
+
       {/* ---------- 均衡器与声道 ---------- */}
       <Modal
         open={eqDlg}
         title="均衡器与声道"
-        hint="拖动即时生效；关掉就记住了，页面只显示形状"
+        hint="调整后立即生效并自动保存"
         onClose={() => setEqDlg(false)}
         width={520}
         footer={<>
@@ -1391,10 +1404,10 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
         {fx.preset !== 'custom' && (
           <div className="eq-lock">
             <span className="eq-lock-text">
-              现在是预设「{FX_PRESETS.find(x => x.id === fx.preset)?.name ?? '原声'}」，推子只读
+              预设「{FX_PRESETS.find(x => x.id === fx.preset)?.name ?? '原声'}」为只读
             </span>
             <button type="button" className="ghost-btn xs" onClick={enterCustom}>
-              接着它自己调
+              转为自定义
             </button>
           </div>
         )}
@@ -1448,7 +1461,7 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
         <div className="eq-line-row">
           <span className="eq-line-name">
             前置增益
-            <span className="eq-line-sub">整体音量；拉高由软限幅兜住，不会削波</span>
+            <span className="eq-line-sub">调整整体音量</span>
           </span>
           <span className="eq-line-val num">
             {fx.values.pre > 0 ? '+' : ''}{fx.values.pre.toFixed(1)} dB
@@ -1464,8 +1477,7 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
       {/* ---------- 桌面歌词尺寸 ---------- */}
       <Modal
         open={dlDlg}
-        title="桌面歌词：字号与宽度"
-        hint="拖动即时生效；窗宽和字号也会被记住"
+        title="桌面歌词样式"
         onClose={() => setDlDlg(false)}
         footer={<button className="primary-btn" onClick={() => setDlDlg(false)}>完成</button>}
       >
@@ -1578,7 +1590,7 @@ function CustomPanel({ onSave }: { onSave(name: string): void }) {
   if (!open) {
     return (
       <div className="set-row">
-        <button className="ghost-btn" onClick={() => setOpen(true)}> Customize · 自定义主题</button>
+        <button className="ghost-btn" onClick={() => setOpen(true)}>自定义主题</button>
       </div>
     )
   }
@@ -1605,7 +1617,7 @@ function CustomPanel({ onSave }: { onSave(name: string): void }) {
   return (
     <div className="custom-panel card">
       <div className="set-row">
-        <span className="set-label">自定义主题<span className="set-sub">实时预览，保存后生效并持久化</span></span>
+        <span className="set-label">自定义主题<span className="set-sub">实时预览，保存后应用</span></span>
         <div className="cp-actions">
           <button className="ghost-btn" onClick={close}>收起</button>
           <button className="primary-btn" onClick={() => { onSave(name); close() }}>保存</button>

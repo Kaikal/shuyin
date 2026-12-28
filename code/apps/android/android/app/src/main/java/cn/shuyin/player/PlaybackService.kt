@@ -83,6 +83,7 @@ class PlaybackService : Service() {
 
         /** 媒体键 → 前端动作（复用桌面的 hotkey://action 事件） */
         private fun action(id: String) {
+            if (id == "next" || id == "prev") instance?.cancelAutomaticResume()
             emit?.invoke("hotkey://action", JSONObject().put("id", id).put("source", "smtc").toString())
         }
 
@@ -267,6 +268,8 @@ class PlaybackService : Service() {
     private var volume: Float = 1f
     private var pendingSeekSec: Double = 0.0
     private var endedFlag = false
+    // 与一次性的 ended 分开，WebView 错过曲终帧后轮询也能识别定时停止。
+    private var endReason: String? = null
     private var seekingFlag = false
     private var errorText: String? = null
     private var wantPlay = false
@@ -327,8 +330,10 @@ class PlaybackService : Service() {
      * 本地缓存的曲目不联网，永远不会进这个状态——这也是为什么「已缓存的
      * 半小时都没事、在线的一段时间就停」。
      */
+    // 回调线程只读取不可变的等待记录，决定是否重试、清理都在主线程。
     @Volatile
-    private var netStall = false
+    private var netWait: NetworkWait<AudioEngine>? = null
+    private val netStall get() = netWait != null
     private var netCb: ConnectivityManager.NetworkCallback? = null
     /**
      * prepare 看门狗因为「网被系统挂起」而选择继续等（见 [armPrepWatch]）。
@@ -558,9 +563,8 @@ class PlaybackService : Service() {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    if (!netStall) return
-                    netStall = false
-                    main.post { resumeAfterNet("callback") }
+                    val wait = netWait ?: return
+                    main.post { resumeAfterNet(wait, "callback") }
                 }
             }
             cm.registerDefaultNetworkCallback(cb)
@@ -578,23 +582,29 @@ class PlaybackService : Service() {
      * 的主动探活。Doze 掐网再恢复时网卡本身没变，**`onAvailable` 经常根本不发**，
      * 所以不能只靠回调。
      */
-    private fun resumeAfterNet(why: String): Boolean {
-        if (destroyed || !wantPlay || mp == null) return false
-        /*
-         * 网回来了不等于可以抢焦点起播：
-         * 用户可能已经暂停 / 焦点被抖音等抢走；以前这里直接 `mp.start()`
-         * 绕过焦点状态机，会盖在别人的声音上。走 requestFocus 检查再起。
-         */
-        if (focusLost || focusPaused || !requestFocus(force = true)) {
-            LockScreen.trace("net back($why): 焦点不在手 / 其他音频占用，不自动起播")
-            return false
+    private fun resumeAfterNet(wait: NetworkWait<AudioEngine>, why: String) {
+        if (destroyed || netWait !== wait) return
+        // 申请焦点失败、start 抛错或同步产生新一轮网络错误，都保留对应的等待。
+        val started = try {
+            wait.tryResume(mp, loadSeq, index, wantPlay,
+                focus = { !focusLost && !focusPaused && requestFocus(force = false) },
+                start = {
+                    it.start()
+                    it.active
+                },
+            )
+        } catch (_: Throwable) {
+            LockScreen.trace("net back($why) start failed, will retry idx=$index")
+            return
         }
-        LockScreen.trace("net back($why) → 续播 idx=$index pos=${NowPlaying.pos}")
-        try { mp?.start() } catch (_: Throwable) {}
+        if (!started || netWait !== wait) return
+        netWait = null
+        prepNetWait = false
+        errorText = null
+        LockScreen.trace("net back($why) → 续播 idx=$index")
         startForegroundSafe()
         push()
         updateNotif()
-        return true
     }
 
     /**
@@ -606,7 +616,8 @@ class PlaybackService : Service() {
      * 在后台线程做一次 DNS 解析，通了就续播；没通什么也不做，不耗电也不打扰。
      */
     private fun retryNetStall() {
-        if (!netStall || !wantPlay || mp == null || destroyed) return
+        val wait = netWait ?: return
+        if (!wantPlay || mp == null || destroyed) return
         val now = SystemClock.elapsedRealtime()
         if (now - netProbeAt < 4_000L || netProbeBusy) return
         netProbeAt = now
@@ -622,12 +633,7 @@ class PlaybackService : Service() {
                 netProbeBusy = false
                 if (!ok) return@post
                 NetHealth.markOk()
-                if (destroyed || !netStall || !wantPlay || mp == null) return@post
-                netStall = false
-                if (!resumeAfterNet("probe")) {
-                    /* 焦点不在手（别的 App 正在出声）：保留 netStall，4 秒后再探一次 */
-                    if (!destroyed && wantPlay && mp != null) netStall = true
-                }
+                resumeAfterNet(wait, "probe")
             }
         }, "sy-netprobe").apply { isDaemon = true }.start()
     }
@@ -862,9 +868,9 @@ class PlaybackService : Service() {
      * 用户的原话是「把应用打开，立马又能加载出来」，那就得是立刻。
      */
     fun onAppForeground() {
-        if (destroyed || !wantPlay || prepared || mp == null) return
-        if (!netStall && !prepNetWait) return
-        netStall = false
+        if (destroyed || !wantPlay || mp == null) return
+        netWait?.let { resumeAfterNet(it, "foreground"); return }
+        if (prepared || !prepNetWait || focusLost || focusPaused || otherAudioActive()) return
         prepNetWait = false
         try {
             netKick("foreground")
@@ -1081,8 +1087,8 @@ class PlaybackService : Service() {
          */
         LockScreen.trace("open[$why] autoplay=$autoplay at=$startAt url=${trackUrl != null} path=${trackPath ?: "-"} index=$index")
         /* 新的一轮装载：作废之前排的「失败自救」定时器 */
+        endReason = null
         loadSeq += 1
-        errSkipSeq += 1
         /* 同时作废上一轮的 prepare 看门狗（见文件头的 PREP_TIMEOUT_MS） */
         prepWatch += 1
         val watch = prepWatch
@@ -1107,7 +1113,7 @@ class PlaybackService : Service() {
         }
         errorText = null
         expectDur = durationHint
-        netStall = false
+        cancelAutomaticResume()
         prepNetWait = false
         endedFlag = false
         pendingSeekSec = startAt
@@ -1187,7 +1193,7 @@ class PlaybackService : Service() {
                 player.seekTo((pendingSeekSec * 1000).toInt())
                 pendingSeekSec = 0.0
             }
-            if (wantPlay) {
+            if (wantPlay && !player.active) {
                 /*
                  * **焦点不在我们手里就不许起播。**
                  *
@@ -1200,7 +1206,11 @@ class PlaybackService : Service() {
                  * requestFocus() 的返回值——自动接下一首在后台撞上抖音时，
                  * 照样先出声再抢焦点，用户听到的就是两边一起响 / 抖音被我们打断。
                  */
-                if (focusLost && !MainActivity.foregroundNow()) {
+                if (why.startsWith("net-kick:")) {
+                    val wait = NetworkWait(player, loadSeq, index)
+                    netWait = wait
+                    resumeAfterNet(wait, "prepared")
+                } else if (focusLost && !MainActivity.foregroundNow()) {
                     LockScreen.trace("onPrepared: 焦点在别处，暂不起播")
                 } else if (requestFocus(force = MainActivity.foregroundNow())) {
                     player.start()
@@ -1216,15 +1226,17 @@ class PlaybackService : Service() {
         }
         player.onCompletion = end@{
             /* 换歌 / 看门狗摘掉之后才到的曲终：旧播放器的回声，丢弃 */
-            if (mp !== player) return@end
+            if (mp !== player || !wantPlay || destroyed) return@end
             /*
              * 「播完当前这首就关」优先于预告表：这一首放完就该睡了，
              * 再自动接一首等于定时器白设。
              */
             if (SleepTimer.endOfTrack) {
                 SleepTimer.clear()
+                cancelAutomaticResume()
+                endReason = "sleep"
                 wantPlay = false
-                endedFlag = true
+                endedFlag = false
                 abandonFocus()
                 toastOut("定时关闭：这一首已播完")
                 LockScreen.trace("sleep end-of-track → stop advance")
@@ -1241,8 +1253,7 @@ class PlaybackService : Service() {
                  *
                  * 分母优先用 [expectDur]（前端递来的平台时长）：提前 EOF 时
                  * `player.duration` 常常就等于已经放到的位置，拿它当分母永远判不出来。
-                 * 门槛和 iOS 一致（>45 秒的歌、过了 3 秒、离结尾还差 15 秒以上），
-                 * 同一首连断两次才认作真曲终——否则就是死循环。
+                 * 与 iOS 一致，已知长曲的开头也可能断流，同曲最多重试两次。
                  */
                 val posS = player.currentPosition / 1000.0
                 val durS = maxOf(expectDur, player.duration / 1000.0)
@@ -1250,7 +1261,7 @@ class PlaybackService : Service() {
                     shortEndIdx = index
                     shortEndN = 0
                 }
-                val short = durS > 45.0 && posS > 3.0 && posS + 15.0 < durS
+                val short = earlyEnd(posS, durS)
                 if (short && shortEndN < 2) {
                     shortEndN += 1
                     LockScreen.trace(
@@ -1258,7 +1269,9 @@ class PlaybackService : Service() {
                             "n=$shortEndN -> 同源断点重开",
                     )
                     /* 同源、断点：`open` 拿的就是当前的 trackPath/trackUrl，不重新取链 */
-                    main.post { open(posS, true, durS, "short-end") }
+                    main.post {
+                        if (!destroyed && mp === player && wantPlay) open(posS, true, durS, "short-end")
+                    }
                     push()
                     updateNotif()
                 } else {
@@ -1276,13 +1289,16 @@ class PlaybackService : Service() {
                     val next = takePrefetch()
                     val left = synchronized(prefetch) { prefetch.size }
                     LockScreen.trace("end idx=$index prefetch=${if (next == null) "空" else next.index} 余=$left")
-                    if (next != null) main.post { playPrefetched(next) }
+                    if (next != null) main.post {
+                        if (!destroyed && mp === player && wantPlay) playPrefetched(next)
+                    }
                     else {
                         /*
                          * 没有预告了，交给前端接下一首：这期间播放器不出声，
                          * 必须把焦点放掉（暂停态攥着 GAIN 会打断其他 App，
                          * 而且下一条焦点丢失回调会把 focusLost 写脏）。
                          */
+                        endReason = "natural"
                         endedFlag = true
                         wantPlay = false
                         abandonFocus()
@@ -1322,13 +1338,15 @@ class PlaybackService : Service() {
                  * 意图也一起熄掉，网回来了也没有任何人再去 prepare ——
                  * 用户看到的就是「停在那不动，得手动点一下」。
                  */
-                netStall = true
+                if (!wantPlay && !focusPaused) return@err
+                netWait = NetworkWait(player, loadSeq, index)
                 errorText = "网络中断，恢复后自动继续播放"
                 push()
                 updateNotif()
             } else {
                 /* 403/404（直链过期、防盗链）、解码失败：重试无意义，交前端换源 */
                 prepWatch += 1
+                cancelAutomaticResume()
                 errorText = "播放失败（$what/$extra）"
                 wantPlay = false
                 /* 这条链失败了，先不占焦点；后台自愈要播下一首时再按规矩申请 */
@@ -1385,11 +1403,23 @@ class PlaybackService : Service() {
      * 整表替换而不是追加：前端每次都在自己最新的队列状态下重算一遍，
      * 拖过排序、删过歌之后，旧表里的下标可能已经指向别的曲目了。
      */
-    fun setPrefetch(items: org.json.JSONArray, base: Int = -1) {
+    fun setPrefetch(items: org.json.JSONArray, base: Int = -1, previous: Int = 0) {
         /* 前端在 binder 线程写，播放结束回调在音频线程读：整表替换要加锁 */
         synchronized(prefetch) {
-            prefetch.clear()
-            for (i in 0 until items.length()) {
+            // 前缀已被消费、替换或清空，就拒绝把旧的队头放回去。
+            if (previous > 0) {
+                if (prefetchBase != base || prefetch.size != previous || items.length() <= previous) return
+                for ((i, old) in prefetch.withIndex()) {
+                    val o = items.optJSONObject(i) ?: return
+                    if (old.index != o.optInt("index", -1) || old.path != o.optString("path").ifBlank { null }
+                        || old.url != o.optString("url").ifBlank { null }) return
+                }
+            } else {
+                prefetch.clear()
+                prefetchBase = if (base >= 0) base else Int.MIN_VALUE
+                autoAdvanced = -1
+            }
+            for (i in previous.coerceAtLeast(0) until items.length()) {
                 val o = items.optJSONObject(i) ?: continue
                 prefetch.addLast(
                     Prefetch(
@@ -1406,13 +1436,6 @@ class PlaybackService : Service() {
                 )
             }
         }
-        /*
-         * 这张表从哪首算起。老版本前端不带 base（-1）时按「当前这首」算——
-         * 它本来就是从当前下标往后算的，这样才不至于整表作废。
-         */
-        prefetchBase = if (base >= 0) base else Int.MIN_VALUE
-        /* 前端既然能发预告，就说明它活着并且已经知道现在放的是哪首了 */
-        autoAdvanced = -1
         /* 一行日志：排查「播完一首就停」时先看这张表到底有没有递过来、递了几首 */
         LockScreen.trace("setPrefetch n=${items.length()} base=$base")
     }
@@ -1483,6 +1506,9 @@ class PlaybackService : Service() {
      * 也不走 `setPlayingInService(false)`（那条会留下用户暂停的账）。
      */
     private fun haltForSwitch(epoch: Long, why: String) {
+        cancelAutomaticResume()
+        endReason = null
+        wantPlay = false
         LockScreen.trace("halt[switch] e=$epoch why=$why idx=$index want=$wantPlay")
         safe { mp?.pause() }
         abandonFocus()
@@ -1574,6 +1600,7 @@ class PlaybackService : Service() {
     }
 
     private fun stopPlayback() {
+        endReason = null
         wantPlay = false
         endedFlag = false
         focusLossSeq += 1
@@ -1581,7 +1608,7 @@ class PlaybackService : Service() {
         prepWatch += 1
         errSkipSeq += 1
         /* 用户把播放停掉了：耳机再回来也不该自己开始放 */
-        resumeOnDeviceBack = false
+        cancelAutomaticResume()
         /* 队列被清空 / 用户停了：预告作废，别再自己接一首出来 */
         synchronized(prefetch) { prefetch.clear() }
         autoAdvanced = -1
@@ -1754,60 +1781,59 @@ class PlaybackService : Service() {
         }
     }
 
-    /**
-     * 「因为耳机断开才停的」——耳机回来就自动接着放。
-     *
-     * 安卓系统自己不做这件事（它只会发 ACTION_AUDIO_BECOMING_NOISY 让你暂停，
-     * 重连时**不发任何东西**）。酷狗 / QQ 音乐那种「蓝牙断一下再连上，歌自己继续」
-     * 是 App 自己记的意图，这里补上。
-     *
-     * 判据必须是「断开那一刻真的在播」：用户自己按了暂停再插拔耳机，
-     * 不能被我们擅自开始放。
-     */
-    @Volatile
-    private var resumeOnDeviceBack = false
+    // NOISY 与移除通知没有固定先后顺序。只有二者对应且设备重新成为输出时才续播。
+    private val reconnect = HeadsetReconnect()
+    private fun cancelAutomaticResume() {
+        reconnect.cancel()
+        netWait = null
+        prepNetWait = false
+        errSkipSeq += 1
+    }
 
-    /** 拔耳机 / 蓝牙断开：按「用户暂停」处理，通知与状态一起收 */
+    private fun outputKey(device: AudioDeviceInfo): HeadsetKey? {
+        if (!device.isSink) return null
+        when (device.type) {
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_HEARING_AID,
+            AudioDeviceInfo.TYPE_BLE_HEADSET -> Unit
+            else -> return null
+        }
+        // 设备标识只在内存中比较。部分有线设备和旧系统没有 address。
+        val address = if (Build.VERSION.SDK_INT >= 28) device.address else ""
+        val identity = address.orEmpty().ifBlank { device.productName?.toString().orEmpty() }
+        if (identity.isBlank()) return null
+        return HeadsetKey(device.type, identity)
+    }
+
     private val noisyRx = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, intent: Intent?) {
             if (intent?.action != AudioManager.ACTION_AUDIO_BECOMING_NOISY) return
-            /*
-             * 先读播放态再暂停：反过来读到的永远是 false，标志就永远记不上，
-             * 用户听到的仍然是「重连了不自己放」（这一行顺序是整段的关键）。
-             */
-            resumeOnDeviceBack = playingNow()
-            LockScreen.trace("BECOMING_NOISY → pause (resume=${resumeOnDeviceBack})")
-            setPlayingInService(false)
+            if (playingNow() && wantPlay) {
+                reconnect.pause(loadSeq, index, SystemClock.elapsedRealtime())
+            }
+            // 保留断开记录，放弃音频焦点，禁止网络回调抢先在外放上恢复。
+            netWait = null
+            prepNetWait = false
+            errSkipSeq += 1
+            setPlayingInService(false, auto = true)
         }
     }
 
-    /**
-     * 耳机 / 蓝牙回来 → 把断连时那一首接着放。
-     *
-     * 只认「输出类」设备（A2DP / SCO / 有线耳机 / USB 声卡）：
-     * 插充电线、连手柄也会走 onAudioDevicesAdded，那些不该让音乐突然响起来。
-     */
     private val deviceCb = object : android.media.AudioDeviceCallback() {
-        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
-            val out = addedDevices.any { d ->
-                when (d.type) {
-                    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-                    AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-                    AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-                    AudioDeviceInfo.TYPE_WIRED_HEADSET,
-                    AudioDeviceInfo.TYPE_USB_HEADSET,
-                    AudioDeviceInfo.TYPE_HEARING_AID,
-                    -> true
-                    else -> false
-                }
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            val removed = removedDevices.mapNotNull(::outputKey)
+                .filter { preferredOutType == null || it.type == preferredOutType }
+            if (removed.isNotEmpty()) {
+                reconnect.removed(removed, loadSeq, index, SystemClock.elapsedRealtime())
             }
-            if (!out || !resumeOnDeviceBack) return
-            resumeOnDeviceBack = false
-            /*
-             * 自动恢复也要先让路给“别家正在放/录像”：用户耳机插回来时可能正在刷抖音，
-             * 这时直接 requestFocus 会把对方打断。auto=true 会先检查 otherAudioActive。
-             */
-            LockScreen.trace("device back → resume")
+        }
+
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            if (destroyed || mp == null || wantPlay) return
+            if (!reconnect.take(addedDevices.mapNotNull(::outputKey), loadSeq, index)) return
+            if (focusLost || focusPaused || otherAudioActive()) return
+            LockScreen.trace("device back → resume idx=$index")
             setPlayingInService(true, auto = true)
         }
     }
@@ -1889,6 +1915,7 @@ class PlaybackService : Service() {
             put("track_url", trackUrl ?: JSONObject.NULL)
             put("index", index)
             put("ended", endedFlag)
+            endReason?.let { put("endReason", it) }
             /* 原生自己接过下一首时要让前端知道它该显示哪一首（见 autoAdvanced） */
             put("auto", if (autoAdvanced >= 0) autoAdvanced else JSONObject.NULL)
             put("seeking", seekingFlag)
@@ -1988,6 +2015,9 @@ class PlaybackService : Service() {
     private fun checkSleep() {
         if (!SleepTimer.due()) return
         SleepTimer.clear()
+        endReason = "sleep"
+        cancelAutomaticResume()
+        wantPlay = false
         val p = mp
         if (p == null || !(try { p.active } catch (_: Exception) { false })) {
             /* 已经停了：定时器过期就完事，别提示，也别去动队列 */
@@ -1995,8 +2025,6 @@ class PlaybackService : Service() {
             push()
             return
         }
-        wantPlay = false
-        resumeOnDeviceBack = false
         p.fadeOutAndPause(1800)
         /* 淡出期间仍在出声，但不再需要焦点；别让定时关闭后的暂停态占着焦点打断别人 */
         abandonFocus()
@@ -2662,6 +2690,12 @@ class PlaybackService : Service() {
      * 播放器还不存在 / 还没 prepared（首包前、正在取链）时仍然交给前端走完整链路。
      */
     private fun setPlayingInService(want: Boolean, fromFocus: Boolean = false, auto: Boolean = false) {
+        endReason = null
+        if (fromFocus && want && netStall) {
+            wantPlay = true
+            netWait?.let { resumeAfterNet(it, "focus") }
+            return
+        }
         val p = mp
         LockScreen.trace(
             "setPlaying want=$want focus=$fromFocus auto=$auto mp=${p != null} prepared=$prepared " +
@@ -2689,12 +2723,11 @@ class PlaybackService : Service() {
                  * 用户自己动手了，就别再替他「等网续播」——他可能是想换歌，也可能就是不想听了。
                  * 焦点回调（fromFocus）不清：那条路上没人在操作手机。
                  */
-                netStall = false
+                cancelAutomaticResume()
                 /* 「用户最后一次说停」的时刻：armErrSkip 到点前要问这一句 */
                 pauseAt = if (want) 0L else SystemClock.elapsedRealtime()
                 if (!want) {
                     wantPlay = false
-                    resumeOnDeviceBack = false
                     focusLossSeq += 1
                     /*
                      * **用户自己按的暂停要放弃焦点。**
@@ -2893,7 +2926,7 @@ class PlaybackService : Service() {
          * 用户自己按了播放/暂停：之前「因为耳机断开才停」的那份意图作废。
          * 不作废的话，「断开 → 手动暂停 → 重连接上」会自己响起来。
          */
-        resumeOnDeviceBack = false
+        cancelAutomaticResume()
         val p = mp
         if (p == null || !prepared) {
             /*
@@ -3074,6 +3107,7 @@ class PlaybackService : Service() {
             val at = outputs.indexOfFirst { it.type == curType }
             outputs[(at + 1).mod(outputs.size)]
         }
+        reconnect.cancel()
         preferredOutType = target.type
         val mp0 = mp
         val ok = if (mp0 != null && prepared) try { mp0.setPreferredDevice(target) } catch (_: Exception) { false } else true
@@ -3120,9 +3154,9 @@ class PlaybackService : Service() {
      * 无法分辨「只有我们在响」还是「别家也在响」。
      */
     private fun otherMediaActive(): Boolean {
-        if (Build.VERSION.SDK_INT < 26) return false
         return try {
             val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (Build.VERSION.SDK_INT < 26) return am.isMusicActive && mp?.isPlaying != true
             val mine = try { mp?.isPlaying == true } catch (_: Exception) { false }
             var n = 0
             for (c in am.activePlaybackConfigurations) {

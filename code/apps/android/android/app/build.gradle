@@ -119,6 +119,9 @@ tasks.named('preBuild') { dependsOn 'checkWebAssets' }
  * 继续走现成的自研实现（PlaybackService 里的 MediaSession 是系统类，不是 media3 的）。
  */
 dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    androidTestCompileOnly files("${android.sdkDirectory}/platforms/android-35/optional/android.test.base.jar",
+                                 "${android.sdkDirectory}/platforms/android-35/optional/android.test.runner.jar")
     implementation 'androidx.media3:media3-exoplayer:1.4.1'
     // 只为 FileProvider：装更新包必须给 content:// （Android 7 起 file:// 直接抛）。
     // media3 会带进来一个 androidx.core，但那是 runtime 依赖，编译期不保证可见。

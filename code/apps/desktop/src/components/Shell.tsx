@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { fmtTime, nextIndex, prevIndex, type LocalTrack } from '@shuyin/core'
 import { usePlayer } from '../lib/PlayerProvider'
+import { confirm } from '../lib/confirm'
 import { isOnlineTrack, qualityChoicesFor, qualityLabel, effectiveSong } from '../lib/online'
 import { ChipMenu } from './ChipMenu'
 import { useTheme } from '../lib/ThemeProvider'
@@ -1315,6 +1316,7 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
         /* 手机非排序态不再走 pointerup 播放（那条路让给滚动），改用 click */
         onClick={phone && !sorting ? e => { if (consumeLongPress()) return; playAt(i) } : undefined}
         onKeyDown={e => {
+          if (e.target !== e.currentTarget) return
           if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); playAt(i) }
           if (e.key === 'Delete') { e.preventDefault(); removeAt(t.id) }
           if (e.key === 'ArrowDown' && e.altKey) { e.preventDefault(); p.reorder(i, Math.min(i + 1, q.length - 1)); applyFlip() }
@@ -1376,6 +1378,30 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
     )
   }), [q, curId, phone, sorting, favIds, playAt, nextAt, favToggleOf, removeAt, applyFlip, p.reorder])
 
+  const clearQueue = async () => {
+    if (!q.length || !await confirm({
+      title: '清空播放队列？',
+      message: `将停止播放并移除队列中的 ${q.length} 首歌。歌单和本地文件会保留。`,
+      confirmText: '清空队列',
+      danger: true,
+    })) return
+    setSorting(false)
+    p.clear()
+    showToast('队列已清空')
+  }
+
+  const locateCurrent = useCallback(() => {
+    const el = listRef.current
+    const row = el?.querySelector<HTMLElement>('.q-row.current')
+    if (!el || !row) return
+    // offsetTop 的参照物可能是整个抽屉，使用相对列表的位置。
+    const y = row.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop
+    const h = row.offsetHeight
+    const top = y - (el.clientHeight - h) / 2
+    // 手机对齐整行，不打断用户后续的惯性滚动。
+    el.scrollTop = phone && h ? Math.round(top / h) * h : top
+  }, [phone])
+
   /*
    * 打开抽屉就定位到当前曲目。
    * 队列经常几百首，打开后停在第 1 首等于每次都让用户自己找「现在放到哪了」。
@@ -1387,30 +1413,10 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
    */
   useEffect(() => {
     if (!open) return
-    const el = listRef.current
-    if (!el) return
-    const jump = () => {
-      const row = el.querySelector<HTMLElement>('.q-row.current')
-      if (!row) return
-      let top = row.offsetTop - el.clientHeight / 2 + row.offsetHeight / 2
-      /*
-       * 手机端把 scrollTop 对齐到整行边界，替代已移除的 scroll-snap。
-       *
-       * 吸附（scroll-snap-type: y proximity）以前负责「最上面那行封面不被切一半」，
-       * 但它在 iOS WKWebView 上会把快速滑动截断——手指一甩只走几首就停
-       * （用户 2026-12-02：滑动不丝滑）。对齐放在这次定位里做，效果相同、
-       * 滚动过程却完全交给系统惯性。行高从 DOM 量，横屏 58 / 竖屏 76 都对。
-       */
-      if (phone) {
-        const h = row.offsetHeight || 76
-        top = Math.round(top / h) * h
-      }
-      el.scrollTop = Math.max(0, top)
-    }
-    jump()
-    const raf = requestAnimationFrame(jump)
+    locateCurrent()
+    const raf = requestAnimationFrame(locateCurrent)
     return () => cancelAnimationFrame(raf)
-  }, [open])
+  }, [open, locateCurrent])
 
   return (
     <>
@@ -1454,7 +1460,7 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
               <IconChevronLeft width={26} height={26} />
             </button>
             <h2>播放队列</h2>
-            <button className="link-btn q-sort" aria-pressed={sorting} onClick={() => setSorting(v => !v)}>
+            <button className="link-btn q-sort" disabled={q.length < 2 && !sorting} aria-pressed={sorting} onClick={() => setSorting(v => !v)}>
               {sorting ? '完成' : '排序'}
             </button>
           </>
@@ -1465,8 +1471,8 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
               <span className="q-count num">{q.length} 首</span>
             </div>
             <div className="acts">
-              <button className="link-btn danger" onClick={() => { p.clear(); showToast('队列已清空') }}>清空</button>
-              <button className="link-btn q-sort" aria-pressed={sorting} onClick={() => setSorting(v => !v)}>
+              <button className="link-btn danger" disabled={!q.length} onClick={clearQueue}>清空</button>
+              <button className="link-btn q-sort" disabled={q.length < 2 && !sorting} aria-pressed={sorting} onClick={() => setSorting(v => !v)}>
                 {sorting ? '完成' : '排序'}
               </button>
               <button className="icon-btn" aria-label="关闭播放列表" data-tip="关闭" onClick={onClose}><IconClose /></button>
@@ -1475,12 +1481,19 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
         )}
       </div>
 
-      <div className="q-label">
-        {sorting ? `长按并拖动右侧手柄调整顺序 · 共 ${q.length} 首` : `播放队列 · ${q.length} 首`}
-      </div>
+      {q.length > 0 && (
+        <div className="q-label">
+          {sorting ? '拖动手柄调整顺序' : cur ? (
+            <>
+              <span className="num">第 {p.queueState.index + 1} / {q.length} 首</span>
+              <button className="link-btn q-locate" onClick={locateCurrent}>定位当前歌曲</button>
+            </>
+          ) : `共 ${q.length} 首`}
+        </div>
+      )}
 
       <div className="q-list" ref={listRef} role="listbox" aria-label="队列" onPointerDown={onPointerDown}>
-        {q.length === 0 && <div className="q-empty">队列空了，去本地音乐里加一首</div>}
+        {q.length === 0 && <div className="q-empty">播放队列为空</div>}
         {rowsNode}
       </div>
 
@@ -1490,7 +1503,8 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
           <>
             <button
               className="link-btn danger q-clear"
-              onClick={() => { p.clear(); showToast('队列已清空') }}
+              disabled={!q.length}
+              onClick={clearQueue}
             >清空队列</button>
             <span className="num">总时长 {fmtTime(total)}</span>
           </>
@@ -1589,7 +1603,7 @@ export function TabletDock({ onOpenNow, onOpenQueue }: { onOpenNow(): void; onOp
         </button>
       </div>
 
-      {!t && <div className="td-empty">还没有正在播放的歌曲</div>}
+      {!t && <div className="td-empty">暂无播放中的歌曲</div>}
 
       {t && (
         <>

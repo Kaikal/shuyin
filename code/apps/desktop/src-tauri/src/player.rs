@@ -4,6 +4,8 @@
 //! 因此音频对象（OutputStream / Sink）活在一个专用线程里，外部只持有
 //! `Player` 句柄（Send + Sync），通过 mpsc 发命令、通过共享原子量读状态。
 
+mod progress;
+use progress::{MediaClock, OutputWatch};
 use rodio::mixer::Mixer;
 use rodio::{Decoder, OutputStreamBuilder, Sink, Source};
 use rustfft::num_complex::Complex;
@@ -749,6 +751,7 @@ enum PfCmd {
 }
 
 struct PrefetchSource {
+    clock: MediaClock,
     rx: Receiver<(u64, Vec<f32>)>,
     cmd: Sender<PfCmd>,
     /// 当前轮次：seek 时 +1，worker 也用同一套编号，对不上的是 seek 前的残留块
@@ -843,6 +846,7 @@ impl PrefetchSource {
             .ok();
 
         let mut me = Self {
+            clock: MediaClock::new(sample_rate, channels),
             rx,
             cmd: cmd_tx,
             epoch: 0,
@@ -886,6 +890,7 @@ impl Iterator for PrefetchSource {
             if self.idx < self.cur.len() {
                 let s = self.cur[self.idx];
                 self.idx += 1;
+                self.clock.consume(self.idx == self.cur.len());
                 // 从欠载恢复：几毫秒淡入，避免波形从 0 冷启动出爆音
                 if self.ramp < 1.0 {
                     self.ramp = (self.ramp + self.ramp_step).min(1.0);
@@ -974,6 +979,7 @@ impl Source for PrefetchSource {
         self.ramp = 0.0;
         self.last = 0.0;
         self.epoch += 1;
+        self.clock.seek(pos);
         let _ = self.cmd.send(PfCmd::Seek(pos));
         Ok(())
     }
@@ -1009,6 +1015,8 @@ pub struct PlayerSnapshot {
     pub index: i64,
     /// 曲终（一次性，读取后复位）
     pub ended: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_reason: Option<&'static str>,
     /// 原生自己接上了下一首时，报它接到的下标（-1 = 没有）。
     ///
     /// 前端拿它把队列下标对齐（见 PlayerProvider 的 `auto` 处理）：
@@ -1109,15 +1117,11 @@ pub struct Shared {
     pub playing: AtomicBool,
     pub position_base: Mutex<f64>,
     pub started_at: Mutex<Option<Instant>>,
-    /// **真正送进声卡的播放位置**（秒）+ 采样时刻。
-    ///
-    /// 为什么还要这一份：`started_at.elapsed()` 只说明「墙钟过了多久」，
-    /// 而解码抖动、网络拉流、声卡缓冲都会让**听到的声音**落后于墙钟。
-    /// 位置按墙钟走，歌词就会越走越慢（用户反馈「Windows 上正在唱的歌词总是慢一些」，
-    /// 同一份前端代码在安卓上报的是播放器自己的渲染位置，所以没那么明显）。
-    ///
-    /// rodio 的 `Sink::get_pos()` 统计的是被输出回调**消费掉的样本数**，天然对齐声音。
-    /// 音频线程每 150ms 采一次写进这里，两次之间按墙钟外推（播放是 1x 速度）。
+    /// 回调消费的有效解码样本位置。补零只推动输出计数，不推进歌词和断点。
+    media_position: Mutex<Arc<AtomicU64>>,
+    media_moving: AtomicBool,
+    sleep_stopped: AtomicBool,
+    /// 最近的可靠采样与采样时刻，只有显示用的 current_position 会插值。
     pub played: Mutex<(f64, Instant)>,
     pub duration: Mutex<f64>,
     pub volume: Mutex<f32>,
@@ -1219,15 +1223,9 @@ pub struct Shared {
     pub interrupt_at: AtomicU64,
     /// iOS：看门狗上一次尝试恢复的时刻（Unix 毫秒），用来做「每 2 秒试一次」的节流。
     pub interrupt_try_at: AtomicU64,
-    /// iOS：**被打断那一刻是不是在播**（中断结束后据此决定要不要自己接回来）。
-    ///
-    /// 不能只信系统的 `AVAudioSessionInterruptionOptionShouldResume`：微信语音条、
-    /// 短视频、别家播放器这类「播完就还回来」的中断，系统经常给 0 —— 照它说的做，
-    /// 用户听到的就是「听了一条语音，音乐再也不回来」（2026-12-03 反馈）。
-    ///
-    /// 写 = 中断开始时的 `playing`；清 = 用户在任何地方主动暂停（`Player::pause`），
-    /// 这样「中断期间用户自己按了暂停」不会被我们在中断结束时硬拉起来。
-    pub interrupt_resume: AtomicBool,
+    /// 只允许中断前仍在播放的同一首恢复。用户操作会使已排队的恢复失效。
+    recovery_id: AtomicU64,
+    interrupt_resume: Mutex<Option<RecoveryTicket>>,
     /// iOS：**这一轮「被打断 → 自己接回来 → 又被打断」已经反复几次**。
     ///
     /// 2026-12-13 用户报「打开抖音，我们的音乐被打断两三次就自己停了」。日志里
@@ -1433,6 +1431,9 @@ impl Default for Shared {
         Self {
             playing: AtomicBool::new(false),
             position_base: Mutex::new(0.0),
+            media_position: Mutex::new(Arc::new(AtomicU64::new(0))),
+            media_moving: AtomicBool::new(false),
+            sleep_stopped: AtomicBool::new(false),
             started_at: Mutex::new(None),
             played: Mutex::new((0.0, Instant::now())),
             duration: Mutex::new(0.0),
@@ -1468,7 +1469,8 @@ impl Default for Shared {
             audio_interrupted: AtomicBool::new(false),
             interrupt_at: AtomicU64::new(0),
             interrupt_try_at: AtomicU64::new(0),
-            interrupt_resume: AtomicBool::new(false),
+            recovery_id: AtomicU64::new(0),
+            interrupt_resume: Mutex::new(None),
             interrupt_streak: AtomicU32::new(0),
             interrupt_recovered_at: AtomicU64::new(0),
             pause_at: Mutex::new(None),
@@ -1517,6 +1519,45 @@ impl Drop for RelayGuard {
     }
 }
 
+/// load_gen 区分同一位置换源或重载，id 还覆盖暂停、停止和下一次中断。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RecoveryTicket {
+    id: u64,
+    load: u64,
+    index: usize,
+}
+
+impl Shared {
+    fn recovery_ticket(&self) -> RecoveryTicket {
+        RecoveryTicket {
+            id: self.recovery_id.load(Ordering::SeqCst),
+            load: self.load_gen.load(Ordering::SeqCst),
+            index: self.index.load(Ordering::SeqCst),
+        }
+    }
+
+    fn can_recover(&self, ticket: RecoveryTicket) -> bool {
+        ticket == self.recovery_ticket()
+            && ticket.index != usize::MAX
+            && self.pending_target.load(Ordering::SeqCst) == usize::MAX
+            && self.relay_target.load(Ordering::SeqCst) == usize::MAX
+    }
+
+    fn cancel_recovery(&self) {
+        self.recovery_id.fetch_add(1, Ordering::SeqCst);
+        self.interrupt_resume.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.interrupt_at.store(0, Ordering::SeqCst);
+        self.interrupt_try_at.store(0, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RebuildCause {
+    Manual,
+    Interruption,
+    Stall,
+}
+
 enum Cmd {
     Play {
         src: TrackSrc,
@@ -1529,6 +1570,8 @@ enum Cmd {
         /// 前端这一轮的意图代号（0 = 没有代号，照旧执行）。
         /// 比 `Shared::latest_epoch` 小 = 已经被后来的点击顶掉，直接跳过。
         epoch: u64,
+        /// 曲终与断流恢复在音频线程排队，暂停后不能再接旧歌。
+        continuation: Option<RecoveryTicket>,
     },
     /// `hold` = 用户主动按的暂停（停输出、保留暂停的卡，见 `Cmd::Pause` 的处理）；
     /// false = 让路（来电/别的 App 抢会话/定时关闭/停止），同样停 AudioUnit。
@@ -1555,9 +1598,8 @@ enum Cmd {
     RearmRelayHold,
     Resume,
     Stop,
-    /// 重建 cpal 输出流（iOS 音频被打断后 AudioUnit 失效，唯一恢复手段）。
-    /// `resume` = 重建后是否接着播；`start_at` = 从哪一秒续上（被打断时的进度）。
-    RebuildStream { resume: bool, start_at: f64 },
+    /// 仅当用户意图和目标曲目仍匹配，才从最后的有效音频位置重建。
+    RebuildStream { ticket: RecoveryTicket, start_at: f64, cause: RebuildCause },
     Seek(f64),
     SetVolume(f32),
 }
@@ -1659,23 +1701,9 @@ impl Player {
             let mut mixer = stream.mixer().clone();
             let mut sink: Option<Sink> = None;
             let mut last_tick = Instant::now();
-            /* 位置对齐诊断：每 2s 记一行「声卡位置 vs 墙钟」，用来判断「进度条
-               不动」到底是声卡计数没走、被那道 5s 闸退回墙钟，还是前端没收到。
-               环境变量照旧能开；**iOS 默认开**——真机上的进度条问题从日志里
-               一眼看不出来，只能靠这两列数字（2026-11-25 那条）。 */
             let pos_log = cfg!(target_os = "ios") || std::env::var("SHUYIN_POS_LOG").is_ok();
             let mut pos_log_at = Instant::now();
-            /*
-             * 卡死看门狗：声明在播、声卡位置却不动。
-             *
-             * iOS 锁屏之后音频会话有可能被系统掐掉，而 cpal 的流不报错、
-             * `playing` 还挂着 true——表现就是「声音没了，界面还在播」。
-             * 这里只处理「真的不动了」（8 秒、且不在开头缓冲阶段、不在 seek 中），
-             * 重开这首一次；其余情况只留日志。
-             */
-            let mut stall_pos = -1.0f64;
-            let mut stall_at = Instant::now();
-            let mut stall_tries = 0u32;
+            let mut watch = OutputWatch::default();
 
             loop {
                 /*
@@ -1789,7 +1817,10 @@ impl Player {
                     }
                 }
                 match rx.recv_timeout(Duration::from_millis(200)) {
-                    Ok(Cmd::Play { src, index, duration_hint, start_at, autoplay, epoch }) => {
+                    Ok(Cmd::Play { src, index, duration_hint, start_at, autoplay, epoch, continuation }) => {
+                        if continuation.is_some_and(|t| !sh.can_recover(t) || !sh.want_play.load(Ordering::SeqCst)) {
+                            continue;
+                        }
                         /*
                          * 被后来的点击顶掉了：这一条只剩「再建一次 HTTP 流」的代价，
                          * 建完立刻又会被换掉，中间那几秒还没有声音。
@@ -1853,9 +1884,8 @@ impl Player {
                         sh.pause_hold_until.store(0, Ordering::SeqCst);
                         let remote = src.is_remote();
                         sh.seeking.store(false, Ordering::SeqCst);
-                        stall_pos = -1.0;
-                        stall_at = Instant::now();
-                        stall_tries = 0;
+                        watch = OutputWatch::default();
+                        sh.sleep_stopped.store(false, Ordering::SeqCst);
                         if let Some(s) = sink.take() {
                             s.stop();
                         }
@@ -1973,7 +2003,10 @@ impl Player {
                                 *sh.position_base.lock().unwrap_or_else(|e| e.into_inner()) = start;
                                 /* 换歌：把「声卡位置」也归到起点，否则新歌开头会先报上一首的位置 */
                                 *sh.played.lock().unwrap_or_else(|e| e.into_inner()) = (start, Instant::now());
-                                if autoplay {
+                                let still_wanted = continuation.map_or(true, |t|
+                                    t.id == sh.recovery_id.load(Ordering::SeqCst)
+                                        && sh.want_play.load(Ordering::SeqCst));
+                                if autoplay && still_wanted {
                                     /* iOS：上一轮暂停把 AudioUnit 停了，起播先拉回来（幂等） */
                                     #[cfg(target_os = "ios")]
                                     {
@@ -2273,6 +2306,7 @@ impl Player {
                         ));
                     }
                     Ok(Cmd::Pause { hold }) => {
+                        watch.suspend();
                         /*
                          * 只有用户主动按的暂停（`hold=true`）才写 `pause_at` / 清
                          * `relay_waiting`；`hold=false` 是「让路」（来电 / 别的 App
@@ -2284,7 +2318,7 @@ impl Player {
                         if let Some(s) = sink.as_ref() {
                             s.pause();
                         }
-                        let pos = current_position(&sh);
+                        let pos = sh.played.lock().unwrap_or_else(|e| e.into_inner()).0;
                         *sh.position_base.lock().unwrap_or_else(|e| e.into_inner()) = pos;
                         *sh.played.lock().unwrap_or_else(|e| e.into_inner()) = (pos, Instant::now());
                         *sh.started_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -2502,6 +2536,8 @@ impl Player {
                         }
                     }
                     Ok(Cmd::Resume) => {
+                        watch = OutputWatch::default();
+                        sh.sleep_stopped.store(false, Ordering::SeqCst);
                         /*
                          * **正在等下一首的链：别把上一首的 sink 放出来。**
                          *
@@ -2613,6 +2649,7 @@ impl Player {
                                         autoplay: true,
                                         /* 内部自救：不带代号 */
                                         epoch: 0,
+                                        continuation: Some(sh.recovery_ticket()),
                                     });
                                     continue;
                                 }
@@ -2635,7 +2672,17 @@ impl Player {
                             }
                         }
                     }
-                    Ok(Cmd::RebuildStream { resume, start_at }) => {
+                    Ok(Cmd::RebuildStream { mut ticket, start_at, cause }) => {
+                        let stalled = cause == RebuildCause::Stall;
+                        let automatic = cause != RebuildCause::Manual;
+                        if !sh.can_recover(ticket)
+                            || (automatic && crate::smtc::other_audio_playing())
+                            || (stalled && (!sh.want_play.load(Ordering::SeqCst)
+                                || sh.seeking.load(Ordering::SeqCst)
+                                || sh.audio_interrupted.load(Ordering::SeqCst)))
+                        {
+                            continue;
+                        }
                         /* 新流是「活的」：暂停保活到此结束（旧流反正已经扔了） */
                         sh.pause_hold_until.store(0, Ordering::SeqCst);
                         /*
@@ -2657,16 +2704,20 @@ impl Player {
                          * 顺序要紧：先把会话激活（AudioUnit 创建需要 active 的
                          * session），再开新 stream、换 mixer，最后重新加载曲目。
                          */
-                        sh.load_gen.fetch_add(1, Ordering::SeqCst);
+                        if sh.load_gen.compare_exchange(ticket.load, ticket.load + 1,
+                            Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                            continue;
+                        }
+                        ticket.load += 1;
+                        *sh.position_base.lock().unwrap_or_else(|e| e.into_inner()) = start_at;
+                        sh.media_moving.store(false, Ordering::Relaxed);
                         if let Some(s) = sink.take() {
                             s.stop();
                         }
                         sh.playing.store(false, Ordering::SeqCst);
                         sh.has_sink.store(false, Ordering::SeqCst);
                         sh.spectrum.clear();
-                        stall_pos = -1.0;
-                        stall_at = Instant::now();
-                        stall_tries = 0;
+                        if stalled { watch.suspend(); } else { watch = OutputWatch::default(); }
                         /* 会话可能仍是 deactivate 状态，先要回来（强行要，不看缓存判断） */
                         crate::smtc::ensure_session_hard();
                         let rebuilt = OutputStreamBuilder::open_default_stream();
@@ -2732,7 +2783,12 @@ impl Player {
                                         *sh.position_base.lock().unwrap_or_else(|e| e.into_inner()) = at;
                                         *sh.played.lock().unwrap_or_else(|e| e.into_inner()) =
                                             (at, Instant::now());
+                                        // 重建和网络加载期间也可能收到暂停、换歌或新的中断。
+                                        let resume = sh.can_recover(ticket)
+                                            && !(automatic && crate::smtc::other_audio_playing());
                                         if resume {
+                                            sh.want_play.store(true, Ordering::SeqCst);
+                                            *sh.pause_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                             /* iOS：新流是开出来的（在跑），对齐旧状态；
                                                resume=false 的对应分支停在下面 */
                                             #[cfg(target_os = "ios")]
@@ -2753,7 +2809,9 @@ impl Player {
                                         }
                                         sink = Some(s);
                                         sh.has_sink.store(true, Ordering::SeqCst);
-                                        sh.audio_interrupted.store(false, Ordering::SeqCst);
+                                        if resume {
+                                            sh.audio_interrupted.store(false, Ordering::SeqCst);
+                                        }
                                         log_line(&format!(
                                             "rebuild stream ok: resume={} at={at:.1}/{dur:.1} remote={remote}",
                                             resume as u8
@@ -2782,11 +2840,15 @@ impl Player {
                             }
                             Err(e) => {
                                 /* 新流都开不出来：保留标记，下次 resume 再试一次 */
+                                sh.audio_interrupted.store(true, Ordering::SeqCst);
+                                *sh.error.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some("音频输出设备不可用".into());
                                 log_line(&format!("rebuild stream FAILED: {e}"));
                             }
                         }
                     }
                     Ok(Cmd::Stop) => {
+                        sh.sleep_stopped.store(false, Ordering::SeqCst);
                         /* 真停了：状态式保活也不许再接管 */
                         sh.want_play.store(false, Ordering::SeqCst);
                         clear_pending_fields(&sh);
@@ -2834,9 +2896,12 @@ impl Player {
                             log_line(&format!(
                                 "seek ignored: relay 换歌/等源中 target={secs:.2}s"
                             ));
+                            sh.seeking.store(false, Ordering::SeqCst);
                             continue;
                         }
                         // 计时：拖动/点进度条到出声之间到底花了多久，日志里能直接看到
+                        watch = OutputWatch::default();
+                        sh.media_moving.store(false, Ordering::Relaxed);
                         let seek_t0 = Instant::now();
                         let dur = *sh.duration.lock().unwrap_or_else(|e| e.into_inner());
                         let target = secs.clamp(0.0, if dur > 0.0 { dur } else { secs.max(0.0) });
@@ -2904,8 +2969,8 @@ impl Player {
                                 }));
                                 if let Ok(Ok(s)) = reloaded {
                                     let _ = s.try_seek(Duration::from_secs_f64(target));
-                                    if !sh.playing.load(Ordering::SeqCst) {
-                                        s.pause();
+                                    if sh.playing.load(Ordering::SeqCst) {
+                                        s.play();
                                     }
                                     sink = Some(s);
                                     sh.has_sink.store(true, Ordering::SeqCst);
@@ -2995,30 +3060,39 @@ impl Player {
                         }
                     }
                     let playing = sh.playing.load(Ordering::SeqCst);
-                    /* 墙钟位置：只在「声卡计数不可信」时兜底用 */
-                    let wall = {
-                        let b = *sh.position_base.lock().unwrap_or_else(|e| e.into_inner());
-                        match *sh.started_at.lock().unwrap_or_else(|e| e.into_inner()) {
-                            Some(t) => b + t.elapsed().as_secs_f64(),
-                            None => b,
-                        }
-                    };
-                    if playing {
-                        if let Some(s) = sink.as_ref() {
-                            let p = s.get_pos().as_secs_f64();
-                            /* 两道闸：
-                               · get_pos 在 stop/skip 后会归零；
-                               · seek 走「重开解码器」兜底时，新 sink 的计数从 0 起，
-                                 跟目标位置差着几秒甚至几分钟。
-                               和墙钟差超过 5s 就认为这个计数没跟上，退回墙钟（=旧行为）。 */
-                            let p = if p >= 0.0 && (p - wall).abs() <= 5.0 { p } else { wall };
-                            *sh.played.lock().unwrap_or_else(|e| e.into_inner()) = (p, Instant::now());
-                        }
+                    let empty = sink.as_ref().map(|s| s.empty()).unwrap_or(true);
+                    let ticket = sh.recovery_ticket();
+                    let eligible = playing && !empty && sh.can_recover(ticket)
+                        && sh.want_play.load(Ordering::SeqCst)
+                        && !sh.seeking.load(Ordering::SeqCst)
+                        && !sh.audio_interrupted.load(Ordering::SeqCst)
+                        && !sh.rebuilding.load(Ordering::SeqCst);
+                    if !eligible {
+                        watch.suspend();
                     }
-                    if pos_log && pos_log_at.elapsed() >= Duration::from_millis(2000) {
-                        pos_log_at = Instant::now();
-                        let (p, _) = *sh.played.lock().unwrap_or_else(|e| e.into_inner());
-                        log_line(&format!("pos played={p:.3} wall={wall:.3} diff={:.3}", p - wall));
+                    if let Some(s) = sink.as_ref().filter(|_| playing) {
+                        let output = s.get_pos();
+                        let media = f64::from_bits(sh.media_position.lock()
+                            .unwrap_or_else(|e| e.into_inner()).load(Ordering::Relaxed));
+                        {
+                            let mut played = sh.played.lock().unwrap_or_else(|e| e.into_inner());
+                            sh.media_moving.store(media > played.0, Ordering::Relaxed);
+                            *played = (media, Instant::now());
+                        }
+                        if pos_log && pos_log_at.elapsed() >= Duration::from_secs(2) {
+                            pos_log_at = Instant::now();
+                            log_line(&format!("pos media={media:.3} output={:.3}", output.as_secs_f64()));
+                        }
+                        if eligible && watch.stalled(output, media, Instant::now()) {
+                            if crate::smtc::other_audio_playing() {
+                                watch = OutputWatch::default();
+                                continue;
+                            }
+                            log_line(&format!("stall output idx={} media={media:.2} -> rebuild", ticket.index));
+                            let _ = tx_self.send(Cmd::RebuildStream {
+                                ticket, start_at: media, cause: RebuildCause::Stall,
+                            });
+                        }
                     }
                     /*
                      * 断点存档：进程被 iOS 回收之后，下次打开靠它接着上次的位置。
@@ -3037,74 +3111,7 @@ impl Player {
                         let dur_s = *sh.duration.lock().unwrap_or_else(|e| e.into_inner());
                         crate::resume::note(sh.index.load(Ordering::SeqCst), p, dur_s, playing);
                     }
-                    let empty = sink.as_ref().map(|s| s.empty()).unwrap_or(true);
-                    /*
-                     * 卡死检测（见上面 stall_* 的说明）。
-                     *
-                     * 只在「在播、不在 seek、还有剩」时判；位置动过就清零。
-                     * 8 秒是给在线曲目留的缓冲余量：刚起播那几秒位置本来就不动。
-                     */
-                    if playing && !empty && !sh.seeking.load(Ordering::SeqCst) {
-                        let dur_s = *sh.duration.lock().unwrap_or_else(|e| e.into_inner());
-                        if (wall - stall_pos).abs() < 0.05 && wall > 1.0 {
-                            if stall_at.elapsed() >= Duration::from_secs(8) {
-                                log_line(&format!(
-                                    "stall idx={} pos={wall:.2}/{dur_s:.2} try={stall_tries}",
-                                    sh.index.load(Ordering::SeqCst)
-                                ));
-                                stall_at = Instant::now();
-                                if stall_tries < 1 && wall < dur_s - 1.0 {
-                                    stall_tries += 1;
-                                    let cur = sh
-                                        .track
-                                        .lock()
-                                        .ok()
-                                        .and_then(|t| t.clone())
-                                        .filter(|p| !p.is_empty());
-                                    if let Some(p) = cur {
-                                        let src = if sh.remote.load(Ordering::SeqCst) {
-                                            TrackSrc::Url(p)
-                                        } else {
-                                            TrackSrc::File(p)
-                                        };
-                                        log_line(&format!("stall 重开 pos={wall:.2}"));
-                                        let _ = tx_self.send(Cmd::Play {
-                                            src,
-                                            index: sh.index.load(Ordering::SeqCst),
-                                            duration_hint: dur_s,
-                                            start_at: wall,
-                                            autoplay: true,
-                                            /* 内部自救：没有用户代号，不能被「最新代号」挡掉 */
-                                            epoch: 0,
-                                        });
-                                    }
-                                } else if sh.relay_target.load(Ordering::SeqCst) == usize::MAX {
-                                    /*
-                                     * 同一首重开一次还是卡住：不是一次网络抖动，而是
-                                     * 这条流/CDN 卡死了。继续原地空等就是「播着播着
-                                     * 就停了」；交给原生 relay 从下一首/换源接着放。
-                                     */
-                                    stall_tries += 1;
-                                    log_line(&format!(
-                                        "stall 连续卡住 idx={} pos={wall:.2}/{dur_s:.2} -> 原生换源接下一首",
-                                        sh.index.load(Ordering::SeqCst)
-                                    ));
-                                    if !relay_next(&sh, &tx_self) {
-                                        sh.ended.store(true, Ordering::SeqCst);
-                                        relay_retry_later(sh.clone(), tx_self.clone(), true);
-                                    }
-                                }
-                            }
-                        } else {
-                            stall_pos = wall;
-                            stall_at = Instant::now();
-                            stall_tries = 0;
-                        }
-                    } else {
-                        stall_pos = -1.0;
-                        stall_at = Instant::now();
-                    }
-                    if playing && empty {
+                    if playing && empty && sh.want_play.load(Ordering::SeqCst) {
                         /*
                          * 曲终那一刻的**全部判据**一行记完。
                          *
@@ -3181,8 +3188,12 @@ impl Player {
                          * 但切了一首」。
                          */
                         if crate::sleep::stop_after_track() {
+                            sh.cancel_recovery();
+                            apply_pause_intent(&sh, true);
+                            sh.sleep_stopped.store(true, Ordering::SeqCst);
                             sh.auto.store(-1, Ordering::SeqCst);
-                            sh.ended.store(true, Ordering::SeqCst);
+                            sh.relayed.store(-1, Ordering::SeqCst);
+                            sh.ended.store(false, Ordering::SeqCst);
                             /* 真的要停：收掉保活，把硬件停干净（锁屏卡跟着收） */
                             #[cfg(target_os = "ios")]
                             {
@@ -3256,6 +3267,7 @@ impl Player {
                                             autoplay: true,
                                             /* 流断自救：内部动作，不带代号 */
                                             epoch: 0,
+                                            continuation: Some(ticket),
                                         });
                                         continue;
                                     }
@@ -3313,6 +3325,7 @@ impl Player {
                                     autoplay: true,
                                     /* 曲终自动接下一首：内部动作，不带代号 */
                                     epoch: 0,
+                                    continuation: Some(ticket),
                                 });
                                 continue;
                             }
@@ -3509,6 +3522,8 @@ impl Player {
          * 用户自己点了别的歌，前一次自动接的那首就翻篇了——不清的话，前端下一次
          * 醒来会被一个过期的下标把队列拉回去。
          */
+        self.shared.cancel_recovery();
+        crate::smtc::clear_route_intent();
         self.shared.auto.store(-1, Ordering::SeqCst);
         self.shared.relayed.store(-1, Ordering::SeqCst);
         /* 前台 Play 到了：待播目标已兑现，别再让后台重复接管同一个目标 */
@@ -3530,7 +3545,7 @@ impl Player {
             self.shared.latest_epoch.fetch_max(epoch, Ordering::SeqCst);
         }
         self.tx
-            .send(Cmd::Play { src, index, duration_hint, start_at, autoplay, epoch })
+            .send(Cmd::Play { src, index, duration_hint, start_at, autoplay, epoch, continuation: None })
             .map_err(|e| e.to_string())
     }
 
@@ -3606,20 +3621,29 @@ impl Player {
 
     /// 换一份预告表（前端在「当前这首已经在放」之后递过来）。
     ///
-    /// 整表替换而不是追加：前端每次给的都是一份完整的「接下来几首」，
-    /// 追加会让同下标越堆越多，曲终接上一首几年前递的旧地址。
+    /// 首批替换整表，之后核对已交付的前缀，只追加尚未交付的歌曲。
     ///
     /// `base` = 这份表是从**第几首**往后算的（前端递表那一刻的队列下标）。
     /// 曲终要拿它和「当前真正在放的第几首」对一下——对不上说明用户动过队列
     /// （连点下一首 / 点了别的歌），这份表的队头已经不是下一首了，必须作废。
-    pub fn set_prefetch(&self, items: Vec<PrefetchItem>, base: Option<usize>) {
-        if let Ok(mut q) = self.shared.prefetch.lock() {
+    pub fn set_prefetch(&self, items: Vec<PrefetchItem>, base: Option<usize>, previous: usize) {
+        let sh = &self.shared;
+        let base = base.unwrap_or(usize::MAX);
+        let Ok(mut q) = sh.prefetch.lock() else { return };
+        // 已经消费、换表或清空时，迟到的补表不得把队头放回来。
+        if previous > 0 {
+            if sh.pf_base.load(Ordering::SeqCst) != base || q.len() != previous
+                || items.len() <= previous
+                || !q.iter().zip(&items).all(|(a, b)| a.index == b.index && a.id == b.id)
+            {
+                return;
+            }
+            q.extend(items.into_iter().skip(previous));
+        } else {
             q.clear();
             q.extend(items);
+            sh.pf_base.store(base, Ordering::SeqCst);
         }
-        self.shared
-            .pf_base
-            .store(base.unwrap_or(usize::MAX), Ordering::SeqCst);
     }
 
     /// 用户按的暂停（界面 / 锁屏卡 / 耳机线控 / 托盘 / 画中画那颗键）。
@@ -3628,16 +3652,9 @@ impl Player {
     /// 看真实音频输出，静音渲染会让它把暂停画成在播。只保持音频会话 active，
     /// 由系统保留暂停的 Now Playing（见 `Cmd::Pause { hold }` 与 `PAUSE_HOLD_MS`）。
     pub fn pause(&self) {
-        /*
-         * 任何人按下的暂停都作废「被打断后自动接回来」这份意图。
-         *
-         * 中断期间的暂停有两个来源：我们自己（中断开始时）和用户（系统卡 /
-         * 耳机 / 界面）。前者在调用后紧跟 `note_interruption` 把意图写回来，
-         * 所以这里可以一刀切地清——用户真按了暂停就绝不会再被拉起。
-         */
-        self.shared
-            .interrupt_resume
-            .store(false, Ordering::SeqCst);
+        self.shared.want_play.store(false, Ordering::SeqCst);
+        self.shared.cancel_recovery();
+        crate::smtc::clear_route_intent();
         /*
          * 用户暂停：前端交来的待播目标作废，同时作废在飞的 relay 取链
          * （否则取链线程回来照样发 `Cmd::Play`，pause 之后又自己响起来）。
@@ -3676,6 +3693,7 @@ impl Player {
         if epoch > 0 {
             sh.latest_epoch.fetch_max(epoch, Ordering::SeqCst);
         }
+        sh.cancel_recovery();
         let idx = index as usize;
         let old_id = sh.pending_id.lock().map(|g| g.clone()).unwrap_or_default();
         let same_idx = sh.pending_target.load(Ordering::SeqCst) == idx;
@@ -3774,6 +3792,7 @@ impl Player {
         if epoch > 0 {
             self.shared.latest_epoch.fetch_max(epoch, Ordering::SeqCst);
         }
+        self.shared.cancel_recovery();
         log_line(&format!("halt[switch] ep={epoch} why={why}"));
         let _ = self.tx.send(Cmd::HaltForSwitch { duration_hint: 0.0 });
     }
@@ -3784,9 +3803,7 @@ impl Player {
     /// 场景走这条。真停 AudioUnit 之后 iOS 才会把会话完整交还给对方；
     /// 只 `sink.pause()` 会一直占着硬件，对方起播可能没声或被打断。
     pub fn pause_now(&self) {
-        self.shared
-            .interrupt_resume
-            .store(false, Ordering::SeqCst);
+        self.shared.want_play.store(false, Ordering::SeqCst);
         let _ = self.tx.send(Cmd::Pause { hold: false });
     }
 
@@ -3836,11 +3853,13 @@ impl Player {
     /// 那个定时器**在后台永远不触发**（WKWebView 后台冻 setTimeout）。结果就是
     /// 「点了下一曲，没有下一曲，歌还停了」——卡在 68.8 秒一动不动。
     pub fn native_next(&self) -> bool {
+        self.shared.cancel_recovery();
         relay_next(&self.shared, &self.tx)
     }
 
     /// 原生自己接上一首。同 [`Player::native_next`]，方向反过来。
     pub fn native_prev(&self) -> bool {
+        self.shared.cancel_recovery();
         relay_prev(&self.shared, &self.tx)
     }
 
@@ -3864,12 +3883,14 @@ impl Player {
 
     /// iOS：记下「被打断那一刻是不是在播」（见 `Shared::interrupt_resume`）。
     ///
-    /// **必须在 `pause()` 之后调**：`pause()` 会清这份意图，顺序反了就被自己抹掉。
+    /// 必须在让路暂停入队前记录，避免音频线程先放下 want_play。
     ///
     /// 顺手记「这一轮反复几次」：距上次自己恢复不到 90 秒又被打断，就是同一轮
     /// 拉锯（典型场景：抖音在后台起播，我们抢回来它再踢）。看门狗拿这个数决定
     /// 还要不要抢第二次——抢回别人的音频本来就不该做。
     pub fn note_interruption(&self, was_playing: bool) {
+        self.shared.cancel_recovery();
+        let ticket = self.shared.recovery_ticket();
         let now = now_ms();
         let recovered = self.shared.interrupt_recovered_at.load(Ordering::SeqCst);
         if recovered != 0 && now.saturating_sub(recovered) < 90_000 {
@@ -3877,9 +3898,9 @@ impl Player {
         } else {
             self.shared.interrupt_streak.store(0, Ordering::SeqCst);
         }
-        self.shared
-            .interrupt_resume
-            .store(was_playing, Ordering::SeqCst);
+        if was_playing && self.shared.want_play.load(Ordering::SeqCst) {
+            *self.shared.interrupt_resume.lock().unwrap_or_else(|e| e.into_inner()) = Some(ticket);
+        }
     }
 
     /// iOS：这一轮已经被打断几次了（0 = 第一次）。
@@ -3895,8 +3916,19 @@ impl Player {
     }
 
     /// iOS：中断结束，取走「要不要自己接回来」的意图（取一次就清）。
-    pub fn take_interruption(&self) -> bool {
-        self.shared.interrupt_resume.swap(false, Ordering::SeqCst)
+    pub(crate) fn take_interruption(&self) -> Option<RecoveryTicket> {
+        self.shared.interrupt_resume.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    pub(crate) fn recover_interruption(&self, ticket: RecoveryTicket) -> bool {
+        let sh = &self.shared;
+        if !sh.can_recover(ticket) || !sh.has_sink.load(Ordering::SeqCst)
+            || !sh.audio_interrupted.load(Ordering::SeqCst) || crate::smtc::other_audio_playing()
+        {
+            return false;
+        }
+        let start_at = sh.played.lock().unwrap_or_else(|e| e.into_inner()).0;
+        self.tx.send(Cmd::RebuildStream { ticket, start_at, cause: RebuildCause::Interruption }).is_ok()
     }
 
     /// 标记「音频会话被系统打断过」（iOS AVAudioSession 中断）。
@@ -3948,16 +3980,6 @@ impl Player {
         self.shared.interrupt_try_at.store(now, Ordering::SeqCst);
     }
 
-    /// 中断这条路走完了（恢复了 / 本来就没在播）：把三枚记号一起清干净。
-    ///
-    /// `audio_interrupted` 也要清：它决定下一次 resume 走不走重建输出流。
-    /// 留着的话用户下次点播放会白重建一次新的 AudioUnit（会多一次会话重配，
-    /// 出声慢半拍）。
-    pub fn clear_interrupt(&self) {
-        self.shared.audio_interrupted.store(false, Ordering::SeqCst);
-        self.clear_interrupt_watch();
-    }
-
     /// 只让看门狗收手，**保留** `audio_interrupted`（下次 resume 还要靠它重建流）。
     ///
     /// 收到系统那条 Ended 时用它：中断确实结束了，但输出流已经死了，
@@ -4007,6 +4029,7 @@ impl Player {
     /// 「咔一下、转圈、又从头放一遍」（2026-11-24 反馈）。
     /// 直接把这个答案交回去，前端可以当场决定：能 resume 就 resume，不能就重新加载。
     pub fn resume(&self) -> bool {
+        self.shared.cancel_recovery();
         /*
          * **换歌挂起中（卡已换、链还在取）：什么都不做。**
          *
@@ -4057,6 +4080,7 @@ impl Player {
         crate::srchost::clear_health_cooldown();
         let has = self.shared.has_sink.load(Ordering::SeqCst);
         if has {
+            self.shared.sleep_stopped.store(false, Ordering::SeqCst);
             /*
              * iOS 被别的 App / 来电打断过：AudioUnit 已被系统停用，普通
              * `sink.play()` 救不回来（这正是「打断后再也播不起来、除非重启」
@@ -4098,8 +4122,9 @@ impl Player {
                  */
                 self.shared.rebuild_at.store(now_ms(), Ordering::SeqCst);
                 /* 会话可能已经是「active 但没声」的状态：强制再要一次 */
+                let ticket = self.shared.recovery_ticket();
                 crate::smtc::ensure_session_hard();
-                let _ = self.tx.send(Cmd::RebuildStream { resume: true, start_at: at });
+                let _ = self.tx.send(Cmd::RebuildStream { ticket, start_at: at, cause: RebuildCause::Manual });
                 return has;
             }
             /*
@@ -4134,6 +4159,9 @@ impl Player {
     }
 
     pub fn stop(&self) {
+        self.shared.want_play.store(false, Ordering::SeqCst);
+        self.shared.cancel_recovery();
+        crate::smtc::clear_route_intent();
         /* 用户停止：待播目标与在飞取链当场作废，别等音频线程排队 */
         clear_pending_fields(&self.shared);
         reset_relay_targets(&self.shared, true);
@@ -4264,6 +4292,7 @@ impl Player {
             track_path: if remote { None } else { track.clone() },
             track_url: if remote { track } else { None },
             index: sh.index.load(Ordering::SeqCst) as i64,
+            end_reason: sh.sleep_stopped.load(Ordering::SeqCst).then_some("sleep"),
             ended: if drain { sh.ended.swap(false, Ordering::SeqCst) } else { sh.ended.load(Ordering::SeqCst) },
             auto: sh.auto.load(Ordering::SeqCst),
             seeking: sh.seeking.load(Ordering::SeqCst),
@@ -4311,8 +4340,8 @@ pub fn log(line: &str) {
 /// 不进这段清理，队头照原语义吃。
 fn take_next_prefetch(sh: &Shared) -> Option<PrefetchItem> {
     let cur = sh.index.load(Ordering::SeqCst);
-    let base = sh.pf_base.load(Ordering::SeqCst);
     let mut q = sh.prefetch.lock().ok()?;
+    let base = sh.pf_base.load(Ordering::SeqCst);
     /*
      * **`base > cur` 只有一个含义：下标往回走了 —— 换队列（新队列从 0 起）
      * 或者用户点了前面那首。这张表属于「另一条时间线」，整张作废。**
@@ -5076,6 +5105,7 @@ fn relay_play_ok(
         autoplay: true,
         /* 后台 relay 现场取链接上：内部动作，不带代号 */
         epoch: 0,
+        continuation: None,
     });
 }
 
@@ -5144,7 +5174,8 @@ fn respawn_from_other_source(
     };
     let sh2 = sh.clone();
     let tx2 = tx.clone();
-    let gen = sh.load_gen.load(Ordering::SeqCst);
+    let ticket = sh.recovery_ticket();
+    let gen = ticket.load;
     log_line(&format!(
         "end short idx={index} pos={at:.2}/{dur:.2} -> 换一条链重取"
     ));
@@ -5167,6 +5198,7 @@ fn respawn_from_other_source(
                     autoplay: true,
                     /* 内部动作：不带代号 */
                     epoch: 0,
+                    continuation: Some(ticket),
                 });
             }
             other => {
@@ -5191,6 +5223,7 @@ fn respawn_from_other_source(
                         start_at: at,
                         autoplay: true,
                         epoch: 0,
+                        continuation: Some(ticket),
                     });
                     return;
                 }
@@ -5213,6 +5246,7 @@ fn respawn_from_other_source(
                         start_at: at,
                         autoplay: true,
                         epoch: 0,
+                        continuation: Some(ticket),
                     });
                 } else if !relay_next(&sh2, &tx2) {
                     sh2.ended.store(true, Ordering::SeqCst);
@@ -5483,6 +5517,7 @@ fn rebind_same_track(
                             autoplay: true,
                             /* 内部动作：不带代号 */
                             epoch: 0,
+                            continuation: None,
                         });
                     }
                     Err(alt_e) => {
@@ -5514,6 +5549,7 @@ fn rebind_same_track(
                     autoplay: true,
                     /* 内部动作：不带代号 */
                     epoch: 0,
+                    continuation: None,
                 });
             }
             Ok(p) => {
@@ -5653,6 +5689,7 @@ fn relay_dir(
             autoplay: true,
             /* 锁屏上下曲：内部动作，不带代号 */
             epoch: 0,
+            continuation: None,
         });
         return true;
     }
@@ -5715,6 +5752,7 @@ fn relay_dir(
             autoplay: true,
             /* 后台 relay 自己接上一首：内部动作，不带代号 */
             epoch: 0,
+            continuation: None,
         });
         return true;
     }
@@ -5888,6 +5926,7 @@ fn relay_dir(
                             autoplay: true,
                             /* 后台 relay 现场取链接上：内部动作，不带代号 */
                             epoch: 0,
+                            continuation: None,
                         });
                     }
                     Ok(p) => {
@@ -6698,11 +6737,15 @@ fn current_position(sh: &Shared) -> f64 {
     let pos = match started {
         /*
          * 播放中：以「声卡消费到哪儿」为准，两次采样之间按墙钟外推。
-         * 外推上限 0.4s 只是防呆——音频线程 150ms 就会重新采一次，
+         * 最多外推一个 150ms 采样周期，欠载或停滞立即停止插值。
          * 真卡住（网络断流）时不该让歌词继续往前跑。
          */
         Some(_) if sh.playing.load(Ordering::SeqCst) => {
-            played + at.elapsed().as_secs_f64().min(0.4)
+            if sh.media_moving.load(Ordering::Relaxed) {
+                played + at.elapsed().as_secs_f64().min(0.15)
+            } else {
+                played
+            }
         }
         _ => base,
     };
@@ -6772,7 +6815,11 @@ where
     sink.set_volume(*sh.volume.lock().unwrap_or_else(|e| e.into_inner()));
     // 链路：解码（后台线程预取）→ 音效 EQ → 频谱取样 → 声卡。
     // 频谱放在 EQ 之后，看到的才是「实际听到的声音」（调低音时低频条真的会动得更多）
-    let fx = FxSource::new(PrefetchSource::new(decoder), sh.fx.clone());
+    sink.pause();
+    let source = PrefetchSource::new(decoder);
+    *sh.media_position.lock().unwrap_or_else(|e| e.into_inner()) = source.clock.reader();
+    sh.media_moving.store(false, Ordering::Relaxed);
+    let fx = FxSource::new(source, sh.fx.clone());
     sink.append(TapSource::new(fx, sh.spectrum.clone()));
 
     *sh.duration.lock().unwrap_or_else(|e| e.into_inner()) = duration;
@@ -6962,6 +7009,26 @@ mod tests {
     use super::*;
     use crate::srchost::{ChainItem, ChainPayload};
 
+    #[test]
+    fn underrun_padding_keeps_last_decoded_position() {
+        let (tx, rx) = mpsc::sync_channel(2);
+        let (cmd, _commands) = mpsc::channel();
+        let mut source = PrefetchSource {
+            rx, cmd, clock: MediaClock::new(8_000, 1), epoch: 0, queue: VecDeque::new(),
+            cur: vec![0.0; 800], idx: 0, sample_rate: 8_000, channels: 1, total: None,
+            starve_since: None, hold: 0, ramp: 1.0, ramp_step: 0.01, last: 0.0,
+        };
+        let read = source.clock.reader();
+        for _ in 0..800 { assert_eq!(source.next(), Some(0.0)); }
+        assert_eq!(f64::from_bits(read.load(Ordering::Relaxed)), 0.1);
+        for _ in 0..=PF_HOLD { assert!(source.next().is_some()); }
+        assert!(source.starve_since.is_some());
+        assert_eq!(f64::from_bits(read.load(Ordering::Relaxed)), 0.1);
+        tx.send((0, vec![0.25; 800])).unwrap();
+        for _ in 0..800 { assert!(source.next().is_some()); }
+        assert_eq!(f64::from_bits(read.load(Ordering::Relaxed)), 0.2);
+    }
+
     fn item(index: usize) -> ChainItem {
         ChainItem {
             index,
@@ -7100,6 +7167,22 @@ mod tests {
     }
 
     /// 正常情况下：表就是从当前这首算起的，直接吃队头，起点往前挪一首。
+    #[test]
+    fn late_prefix_cannot_restore_consumed_or_replaced_tracks() {
+        let (p, _) = bare_player();
+        p.shared.index.store(0, Ordering::SeqCst);
+        p.set_prefetch(vec![pf(1)], Some(0), 0);
+        p.set_prefetch(vec![pf(1), pf(2)], Some(0), 1);
+        assert_eq!(take_next_prefetch(&p.shared).unwrap().index, 1);
+        p.set_prefetch(vec![pf(1), pf(2), pf(3)], Some(0), 2);
+        p.shared.index.store(1, Ordering::SeqCst);
+        assert_eq!(take_next_prefetch(&p.shared).unwrap().index, 2);
+        assert!(p.shared.prefetch.lock().unwrap().is_empty());
+        p.set_prefetch(vec![pf(7)], Some(0), 0);
+        p.set_prefetch(vec![pf(1), pf(2)], Some(0), 1);
+        assert_eq!(p.shared.prefetch.lock().unwrap()[0].index, 7);
+    }
+
     #[test]
     fn prefetch_taken_in_order() {
         let sh = Shared::default();
@@ -7252,7 +7335,8 @@ mod tests {
         assert!(!relay_net_fail("直链返回的不是音频（text/html;charset=utf8）"));
     }
 
-    /// 预告表里的直链有保鲜期，本地路径没有。    #[test]
+    /// 预告表里的直链有保鲜期，本地路径没有。
+    #[test]
     fn prefetch_url_expires() {
         let fresh = pf(1);
         assert!(fresh.fresh());
@@ -7383,6 +7467,49 @@ mod tests {
         (Player { tx, shared: Arc::new(Shared::default()) }, rx)
     }
 
+    #[test]
+    fn sleep_stop_survives_snapshot_drain() {
+        let (p, _) = bare_player();
+        p.shared.sleep_stopped.store(true, Ordering::SeqCst);
+        for frame in [p.snapshot(), p.peek()] {
+            assert_eq!(frame.end_reason, Some("sleep"));
+            assert!(!frame.ended && !frame.want);
+        }
+    }
+
+    #[test]
+    fn interruption_ticket_is_one_shot_and_cancellable() {
+        let (p, rx) = bare_player();
+        let sh = &p.shared;
+        sh.index.store(2, Ordering::SeqCst);
+        sh.has_sink.store(true, Ordering::SeqCst);
+        sh.want_play.store(true, Ordering::SeqCst);
+        sh.played.lock().unwrap().0 = 60.0;
+        p.note_interruption(true);
+        p.mark_audio_interrupted();
+        let ticket = p.take_interruption().unwrap();
+        assert!(p.take_interruption().is_none());
+        p.pause();
+        assert!(!p.recover_interruption(ticket));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Pause { hold: true })));
+        p.note_interruption(true);
+        assert!(p.take_interruption().is_none());
+        sh.want_play.store(true, Ordering::SeqCst);
+        p.note_interruption(true);
+        let old = p.take_interruption().unwrap();
+        p.note_interruption(true);
+        assert!(!p.recover_interruption(old));
+        let ticket = p.take_interruption().unwrap();
+        sh.load_gen.fetch_add(1, Ordering::SeqCst);
+        assert!(!p.recover_interruption(ticket));
+        p.note_interruption(true);
+        let ticket = p.take_interruption().unwrap();
+        assert!(p.recover_interruption(ticket));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::RebuildStream { start_at: 60.0, .. })));
+        p.stop();
+        assert!(!sh.can_recover(ticket));
+    }
+
     /// 2026-12-20「播完《主角》就暂停、不续播」的代号守卫：
     /// 被后来操作顶掉的旧 pause / resume / halt 一律丢弃；新的 halt 只发
     /// `HaltForSwitch`（不写用户暂停意图），并把 latest_epoch 抬上去。
@@ -7413,13 +7540,13 @@ mod tests {
         }
     }
 
-    /// `load:*` 的「先按住上一首」绝不能当用户暂停：不写 `pause_at`、不熄
-    /// `want_play` / `interrupt_resume`——否则自动续播的链还没回来歌就被停死。
+    /// `load:*` 暂停旧歌时不写用户暂停时间。
+    /// 保留 want_play 让新歌接管，旧歌的中断恢复必须取消。
     #[test]
     fn halt_for_switch_keeps_user_intent_untouched() {
         let (p, rx) = bare_player();
         p.shared.want_play.store(true, Ordering::SeqCst);
-        p.shared.interrupt_resume.store(true, Ordering::SeqCst);
+        p.note_interruption(true);
         p.halt_for_switch(3, "load:ended");
         match rx.try_recv() {
             Ok(Cmd::HaltForSwitch { .. }) => {}
@@ -7427,7 +7554,7 @@ mod tests {
         }
         assert!(p.shared.want_play.load(Ordering::SeqCst));
         assert!(p.shared.pause_at.lock().unwrap().is_none());
-        assert!(p.shared.interrupt_resume.load(Ordering::SeqCst));
+        assert!(p.take_interruption().is_none(), "切歌后不能恢复旧歌");
     }
 
     /// 2026-12-21 长停根因：系统打断的「让路暂停」（hold=false）不能写成用户暂停。

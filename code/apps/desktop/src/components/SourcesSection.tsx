@@ -77,6 +77,8 @@ export function SourcesSection() {
   /** 仓库目录预检结果：非空时弹窗切到「确认导入」这一步 */
   const [repoItems, setRepoItems] = useState<Array<{ name: string; url: string }> | null>(null)
   const [repoLabel, setRepoLabel] = useState('')
+  /** 仓库预览里的勾选项，用文件名作为目录内稳定的条目标识 */
+  const [repoSelected, setRepoSelected] = useState<string[]>([])
   /**
    * 体检结论快照（`Record<源 id, HealthRecord>`）。
    *
@@ -191,6 +193,7 @@ export function SourcesSection() {
     setImportCode('')
     setRepoItems(null)
     setRepoLabel('')
+    setRepoSelected([])
   }, [])
 
   const doImport = useCallback(async () => {
@@ -219,6 +222,7 @@ export function SourcesSection() {
             }
             setRepoItems(r.items)
             setRepoLabel(`${r.host === 'github' ? 'GitHub' : 'Gitee'} · ${r.repo}`)
+            setRepoSelected(r.items.map(it => it.name))
           } catch (e) {
             setMsg({ text: e instanceof Error ? e.message : String(e), bad: true })
           } finally {
@@ -231,7 +235,7 @@ export function SourcesSection() {
       setImporting(true)
       try {
         if (repoItems) {
-          const r = await bridge.sourceRepoImport(url)
+          const r = await bridge.sourceRepoImport(url, repoSelected)
           closeImport()
           await afterImport(r.names, '')
           if (r.errors.length) {
@@ -268,7 +272,7 @@ export function SourcesSection() {
         setImporting(false)
       }
     }
-  }, [importMode, importUrl, importCode, importing, repoItems, afterImport, closeImport])
+  }, [importMode, importUrl, importCode, importing, repoItems, repoSelected, afterImport, closeImport])
 
   const remove = useCallback(async (s: LoadedSource) => {
     const ok = await confirm({
@@ -349,16 +353,15 @@ export function SourcesSection() {
             <span>加载失败</span>
           </div>
         </div>
-        <p className="src-stat-note">
-          {sources.length === 0
-            ? '还没导入音源：搜索、歌单、歌词照常可用，点播放时才需要它'
-            : stat.ready === 0
-              ? '当前没有可用音源，在线歌曲点播放会提示'
-              : downCount > 0
-                /* 失效的源还在链上、还能手动选，所以这里说的是「排到末尾」而不是「已禁用」 */
-                ? `${downCount} 个音源的域名已失效，取链时排到最后（仍可在列表里手动停用 / 删除）`
-                : '音源只负责取播放直链，搜索 / 歌单 / 歌词走平台官方接口'}
-        </p>
+        {sources.length === 0 ? (
+          <p className="src-stat-note">
+            {loading ? '正在加载音源…' : '播放和下载在线歌曲需导入音源。搜索、歌单和歌词可直接使用。'}
+          </p>
+        ) : stat.ready === 0 ? (
+          <p className="src-stat-note">{stat.loading ? '正在加载音源…' : '暂无可用音源，请检查加载状态或启用音源。'}</p>
+        ) : downCount > 0 && (
+          <p className="src-stat-note">{downCount} 个音源的域名已失效，已排到最后。可手动停用或删除。</p>
+        )}
       </div>
 
       {/* 这一行右侧只放三个导入入口（手机上一行刚好放得下，见 mobile.css 的 .set-row-stack） */}
@@ -367,15 +370,15 @@ export function SourcesSection() {
           音源脚本
           <HelpTip
             width={340}
-            text={'音源存在应用数据目录的 sources.json 清单里，只认下面三个导入入口。\n直接往文件夹里放 .js、或改动里面的文件都不会生效——防止脚本被悄悄换掉。\n同名重新导入 = 更新这一条；列表里删除 = 从清单移除。'}
+            text={'请通过文件、链接或粘贴代码导入脚本。直接修改目录中的文件不会生效。\n重新导入同名脚本可更新音源。删除只会将音源从清单移除。'}
           />
         </span>
         <div className="src-dir-actions">
           <button className="primary-btn" onClick={() => void importFiles()}>
-            <IconImport width={13} height={13} /> 选择脚本文件
+            <IconImport width={13} height={13} /> 选择文件
           </button>
           <button className="ghost-btn" onClick={() => { setImportUrl(''); setImportMode('url') }}>
-            从链接导入
+            链接导入
           </button>
           <button className="ghost-btn" onClick={() => { setImportCode(''); setImportMode('code') }}>
             粘贴代码
@@ -389,10 +392,7 @@ export function SourcesSection() {
        * 它和「全部停用」一样是维护动作，放一行更顺。
        */}
       <div className="set-row">
-          <span className="set-label">
-            维护
-            <span className="set-sub">改脚本后点「重新加载」生效</span>
-          </span>
+        <span className="set-label">维护</span>
         <span className="set-ctl src-maint">
           <button className="ghost-btn" disabled={!sources.length || !!probing} onClick={() => void runCheck()}>
             <IconPulse width={13} height={13} /> {probing ? `体检中 ${probing.done}/${probing.total || '…'}` : '音源体检'}
@@ -409,12 +409,6 @@ export function SourcesSection() {
       </div>
 
       {msg && <div className={'src-msg' + (msg.bad ? ' bad' : '')}>{msg.text}</div>}
-
-      {!sources.length && !loading && (
-        <div className="src-empty">
-          还没有导入任何音源。搜索、歌单、歌词照常可用；点播放时会提示需要音源。
-        </div>
-      )}
 
       <div className="src-list">
         {sources.map(s => {
@@ -498,12 +492,14 @@ export function SourcesSection() {
             <button
               className="primary-btn"
               disabled={importing
-                || (importMode === 'url' ? !importUrl.trim() : !importCode.trim())}
+                || (importMode === 'url'
+                  ? (!importUrl.trim() || (!!repoItems && repoSelected.length === 0))
+                  : !importCode.trim())}
               onClick={() => void doImport()}
             >
               {importing
                 ? (repoItems ? '导入中…' : '处理中…')
-                : repoItems ? `导入这 ${repoItems.length} 个` : '导入'}
+                : repoItems ? `导入这 ${repoSelected.length} 个` : '导入'}
             </button>
           </>
         }
@@ -511,10 +507,37 @@ export function SourcesSection() {
         <div className="src-import">
           {repoItems ? (
             <>
+              <div className="src-repo-toolbar">
+                <label className="src-repo-select-all">
+                  <input
+                    type="checkbox"
+                    checked={repoSelected.length === repoItems.length}
+                    onChange={e => setRepoSelected(e.target.checked ? repoItems.map(it => it.name) : [])}
+                  />
+                  <span>全选</span>
+                </label>
+                <span className="src-repo-count">已选 {repoSelected.length} / {repoItems.length}</span>
+              </div>
               <ul className="src-repo-list">
-                {repoItems.map(it => <li key={it.url}>{it.name}</li>)}
+                {repoItems.map(it => {
+                  const checked = repoSelected.includes(it.name)
+                  return (
+                    <li key={it.url}>
+                      <label className="src-repo-item">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => setRepoSelected(prev => checked
+                            ? prev.filter(name => name !== it.name)
+                            : [...prev, it.name])}
+                        />
+                        <span>{it.name}</span>
+                      </label>
+                    </li>
+                  )
+                })}
               </ul>
-              <p className="src-repo-note">只导入这个目录第一层的 .js；导入后可在音源列表里逐个停用或删除。</p>
+              <p className="src-repo-note">只导入当前目录下的 .js 文件，不含子目录。可以取消勾选不需要的音源。</p>
             </>
           ) : (
             <>

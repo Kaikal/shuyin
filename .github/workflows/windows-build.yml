@@ -44,6 +44,14 @@ jobs:
         with:
           workspaces: 'code/apps/desktop/src-tauri'
 
+      - name: Test playback and check locked dependencies
+        working-directory: code/apps/desktop/src-tauri
+        shell: bash
+        run: |
+          set -e
+          cargo test --locked --lib player::
+          cargo check --locked --lib
+
       # tauri build 会先跑 beforeBuildCommand（vite build），再编 Rust、最后打包 NSIS。
       # NSIS 工具由 tauri-cli 自己下载，不需要预装。
       - name: Build installer (NSIS)

@@ -27,7 +27,8 @@
   font: 400 13px/1 var(--sy-font-cn);
 }
 .search-page .search-box input::placeholder { color: var(--sy-text-4); }
-.search-page .search-box .icon-btn { width: 22px; height: 22px; font-size: 14px; line-height: 1; }
+.search-page .search-box input { min-width: 0; }
+.search-page .search-box .icon-btn { flex: none; width: 30px; height: 30px; font-size: 18px; line-height: 1; }
 
 /* ---------- 搜索联想（输入框下拉） ----------
  * 挂在页头操作区上、贴着输入框下沿；桌面和手机同一套，手机单独调高度。
@@ -162,16 +163,21 @@
 }
 
 /* ---------- 历史 / 提示 ---------- */
-.sr-history {
+.sr-history-head { display: flex; align-items: center; gap: 14px; margin: 6px 0; }
+.sr-history-head .sr-hot-title { margin-right: auto; }
+.sr-history .sr-history-head .link-btn { min-height: 32px; padding: 4px; }
+.sr-history-items {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  padding: 14px 0 0;
 }
-.sr-history-label { font-size: 11.5px; color: var(--sy-text-4); }
 .sr-ghost {
-  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  height: 30px;
   padding: 0 12px;
   border: 1px solid var(--sy-surface-border);
   border-radius: var(--sy-radius-pill);
@@ -185,6 +191,8 @@
   white-space: nowrap;
   transition: color var(--sy-dur-fast) var(--sy-ease-soft), background var(--sy-dur-fast) var(--sy-ease-soft);
 }
+.sr-ghost span:first-child { overflow: hidden; text-overflow: ellipsis; }
+.sr-history-items.editing .sr-ghost span[aria-hidden] { font-size: 16px; }
 .sr-ghost:hover { color: var(--sy-text-1); background: var(--sy-row-hover); }
 
 /* ---------- 空态：各平台热搜 ----------
@@ -763,14 +771,6 @@
   background: var(--sy-surface);
 }
 .src-msg.bad { color: var(--sy-error); background: var(--sy-error-a10); }
-.src-empty {
-  font-size: 11.5px;
-  color: var(--sy-text-3);
-  line-height: 1.7;
-  padding: 12px 14px;
-  border-radius: var(--sy-radius-small);
-  border: 1px dashed var(--sy-surface-border);
-}
 .src-list { display: flex; flex-direction: column; gap: 8px; }
 .src-item {
   display: flex;
@@ -851,6 +851,24 @@
 /* 导入弹窗 */
 .src-import { display: flex; flex-direction: column; gap: 12px; }
 /* 仓库目录预览：长列表自己滚，别把弹窗撑出屏幕 */
+.src-repo-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 28px;
+  font-size: 11px;
+  color: var(--sy-text-3);
+}
+.src-repo-select-all,
+.src-repo-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.src-repo-select-all input,
+.src-repo-item input { accent-color: var(--sy-accent); }
+.src-repo-count { color: var(--sy-text-3); }
 .src-repo-list {
   margin: 0;
   padding: 0;
@@ -868,6 +886,7 @@
   border-bottom: 1px solid var(--sy-line);
   word-break: break-all;
 }
+.src-repo-item span { min-width: 0; word-break: break-all; }
 .src-repo-list li:last-child { border-bottom: none; }
 .src-repo-note {
   margin: 0;

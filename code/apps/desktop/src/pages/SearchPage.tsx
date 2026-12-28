@@ -28,6 +28,7 @@ import { useHotWords } from '../lib/hotSearch'
 import { useSearchSuggest } from '../lib/searchSuggest'
 import { KEYS, settings } from '../lib/settings'
 import { toast } from '../lib/toast'
+import { confirm } from '../lib/confirm'
 import { queueToast } from '../lib/queueToast'
 import { consumeLongPress, longPressProps } from '../lib/longPress'
 import { usePlaylists } from '../lib/localPlaylists'
@@ -79,6 +80,7 @@ export function SearchPage({ onOpenPlaylist }: Props) {
   /** 右键菜单：在线曲目以前没有菜单，右键等于没反应 */
   const [menu, setMenu] = useState<{ x: number; y: number; song: SearchSong } | null>(null)
   const [input, setInput] = useState('')
+  const inputRef = useRef<HTMLInputElement>(null)
   const [keyword, setKeyword] = useState('')
   /*
    * 联想面板的三个状态：有没有焦点、有没有被 Esc/回车关掉、键盘高亮第几条。
@@ -90,6 +92,8 @@ export function SearchPage({ onOpenPlaylist }: Props) {
   const [hi, setHi] = useState(-1)
   const [platforms, setPlatforms] = useState<PlatformSource[]>(ALL_PLATFORMS)
   const [history, setHistory] = useState<string[]>([])
+  const [editingHistory, setEditingHistory] = useState(false)
+  const historyRef = useRef<string[]>([])
   /** 空态里的「各平台热搜」（按当前勾选的平台，按天缓存） */
   const hot = useHotWords(platforms)
   const sugOpen = focused && !sugDismissed && input.trim().length > 0
@@ -125,19 +129,37 @@ export function SearchPage({ onOpenPlaylist }: Props) {
 
   /* 历史 + 平台偏好 */
   useEffect(() => {
-    void settings.get<string[]>(KEYS.searchHistory).then(v => { if (v) setHistory(v) })
+    const initial = historyRef.current
+    void settings.get<string[]>(KEYS.searchHistory).then(v => {
+      if (v && historyRef.current === initial) {
+        historyRef.current = v
+        setHistory(v)
+      }
+    })
     void settings.get<PlatformSource[]>(KEYS.searchPlatforms).then(v => {
       if (v && v.length) setPlatforms(v)
     })
   }, [])
 
-  const pushHistory = useCallback((kw: string) => {
-    setHistory(prev => {
-      const next = [kw, ...prev.filter(x => x !== kw)].slice(0, 12)
-      void settings.set(KEYS.searchHistory, next)
-      return next
-    })
+  const saveHistory = useCallback((next: string[]) => {
+    historyRef.current = next
+    setHistory(next)
+    if (!next.length) setEditingHistory(false)
+    void settings.set(KEYS.searchHistory, next)
   }, [])
+
+  const pushHistory = useCallback((kw: string) => {
+    saveHistory([kw, ...historyRef.current.filter(x => x !== kw)].slice(0, 12))
+  }, [saveHistory])
+
+  const clearHistory = async () => {
+    if (await confirm({
+      title: '清空最近搜索？',
+      message: '将删除本机的全部搜索记录，播放历史会保留。',
+      confirmText: '清空搜索记录',
+      danger: true,
+    })) saveHistory([])
+  }
 
   const togglePlatform = useCallback((s: PlatformSource) => {
     setPlatforms(prev => {
@@ -177,6 +199,7 @@ export function SearchPage({ onOpenPlaylist }: Props) {
       return
     }
     const id = ++reqId.current
+    setEditingHistory(false)
     setLoading(true)
     setErrors([])
     setBusy([])
@@ -251,7 +274,8 @@ export function SearchPage({ onOpenPlaylist }: Props) {
         publish()
       })
     }
-    // nonce：同一个词再点一次「搜索」也要真发一轮（见上面 nonce 的注释）
+    // 清空输入或离开页面后，旧请求不能再填回结果和历史。
+    return () => { reqId.current++ }
   }, [keyword, platforms, tab, pushHistory, nonce])
 
   /*
@@ -292,6 +316,11 @@ export function SearchPage({ onOpenPlaylist }: Props) {
     setSugDismissed(true)
     setHi(-1)
   }, [input])
+
+  const clearSearch = () => {
+    submit('')
+    inputRef.current?.focus()
+  }
 
   /*
    * 网络回来时，把当前这个词**自动重发一轮**。
@@ -341,19 +370,16 @@ export function SearchPage({ onOpenPlaylist }: Props) {
       <header className="lib-head">
         <div className="lib-head-left">
           <h1>在线搜索</h1>
-          <span className="sub">网易云 · QQ 音乐 · 酷我 · 酷狗</span>
-          {/* 和洛雪一样：搜索/歌单/歌词走平台官方接口，音源脚本只在取直链时用。
-              这句放在这里，是为了不再让人以为「不导入音源就搜不了」。 */}
-          <span className="sr-note" title="音源脚本只负责把搜到的歌换成能播的直链">
-            搜索无需音源 · 播放/下载才需要
-          </span>
+          <span className="sr-note">搜索无需音源，播放和下载需要音源</span>
         </div>
         <div className="lib-actions">
           <div className="search-box">
             <IconSearch />
             <input
+              ref={inputRef}
               value={input}
-              placeholder="搜歌名、歌手、专辑"
+              aria-label={tab === 'song' ? '搜索歌曲' : '搜索歌单'}
+              placeholder={tab === 'song' ? '搜歌名、歌手、专辑' : '搜歌单'}
               onChange={e => {
                 setInput(e.target.value)
                 /* 改了字就把上次 Esc 关掉的状态解除：面板应该跟着重新出现 */
@@ -363,11 +389,16 @@ export function SearchPage({ onOpenPlaylist }: Props) {
               onFocus={() => setFocused(true)}
               onBlur={() => { setFocused(false); setSugDismissed(false); setHi(-1) }}
               onKeyDown={e => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return
                 if (e.key === 'Escape') {
-                  if (!sugOpen) return
-                  e.preventDefault()
-                  setSugDismissed(true)
-                  setHi(-1)
+                  if (sugOpen) {
+                    e.preventDefault()
+                    setSugDismissed(true)
+                    setHi(-1)
+                  } else if (input) {
+                    e.preventDefault()
+                    clearSearch()
+                  }
                   return
                 }
                 /*
@@ -396,7 +427,7 @@ export function SearchPage({ onOpenPlaylist }: Props) {
               spellCheck={false}
             />
             {input && (
-              <button className="icon-btn" aria-label="清空" onClick={() => { setInput(''); submit('') }}>
+              <button className="icon-btn" aria-label="清空搜索" onMouseDown={e => e.preventDefault()} onClick={clearSearch}>
                 ×
               </button>
             )}
@@ -476,12 +507,28 @@ export function SearchPage({ onOpenPlaylist }: Props) {
       {!keyword && (history.length > 0 || hot.groups.length > 0 || hot.loading) && (
         <div className="sr-empty" ref={takeScroller}>
           {history.length > 0 && (
-            <div className="sr-history">
-              <span className="sr-history-label">最近搜索</span>
-              {history.map(h => (
-                <button key={h} className="sr-ghost" onClick={() => submit(h)}>{h}</button>
-              ))}
-            </div>
+            <section className="sr-history" aria-label="最近搜索">
+              <div className="sr-history-head">
+                <span className="sr-hot-title">最近搜索</span>
+                {editingHistory && (
+                  <button className="link-btn danger" onClick={clearHistory}>清空全部</button>
+                )}
+                <button className="link-btn" aria-pressed={editingHistory}
+                  onClick={() => setEditingHistory(v => !v)}>{editingHistory ? '完成' : '管理'}</button>
+              </div>
+              <div className={'sr-history-items' + (editingHistory ? ' editing' : '')}>
+                {history.map(h => (
+                  <button key={h} className="sr-ghost" title={h}
+                    aria-label={editingHistory ? `删除搜索记录 ${h}` : h}
+                    onClick={() => editingHistory
+                      ? saveHistory(historyRef.current.filter(x => x !== h))
+                      : submit(h)}>
+                    <span>{h}</span>
+                    {editingHistory && <span aria-hidden="true">×</span>}
+                  </button>
+                ))}
+              </div>
+            </section>
           )}
 
           {/*
@@ -495,8 +542,7 @@ export function SearchPage({ onOpenPlaylist }: Props) {
           {hot.groups.length > 0 ? (
             <section className="sr-hot">
               <div className="sr-hot-head">
-                <span className="sr-hot-title">各平台热搜</span>
-                <span className="sr-hot-sub">点一个直接搜</span>
+                <span className="sr-hot-title">热搜</span>
               </div>
               {hot.groups.map(g => (
                 <div className="sr-hot-row" key={g.source}>
@@ -513,7 +559,7 @@ export function SearchPage({ onOpenPlaylist }: Props) {
             /* 四家要各取一次榜单再取一次详情，冷启动 1~2 秒：先占住位置，
                否则这块会在「什么都没有」和「突然铺满」之间跳一下 */
             <div className="sr-hot sr-hot-wait">
-              <span className="sr-hot-title">各平台热搜</span>
+              <span className="sr-hot-title">热搜</span>
               <span className="sr-hot-sub">正在获取…</span>
             </div>
           ) : null}

@@ -115,6 +115,14 @@ html:not([data-shell='phone']) .page-slot[data-active='true'] > .page:not([hidde
 .search-box { position: relative; display: flex; align-items: center; color: var(--sy-text-3); }
 .search-box svg { position: absolute; left: 10px; pointer-events: none; }
 .search-box .text-input { width: 220px; padding-left: 30px; }
+.library-page .search-box .text-input { min-width: 0; max-width: 100%; padding-right: 32px; }
+.library-page .lib-query-clear {
+  position: absolute;
+  right: 1px;
+  width: 32px;
+  height: 32px;
+  font-size: 18px;
+}
 
 .scan-banner {
   display: flex;

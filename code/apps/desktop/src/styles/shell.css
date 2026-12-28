@@ -410,7 +410,18 @@ html[data-fs='true'] .rz-host { display: none; }
 @keyframes eq-bounce { from { transform: scaleY(0.45); } to { transform: scaleY(1); } }
 
 .q-sep { height: 1px; background: var(--sy-line); flex: none; }
-.q-label { flex: none; height: 30px; padding: 10px 20px 4px; font-size: 10.5px; color: var(--sy-text-3); }
+.q-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: none;
+  min-height: 32px;
+  padding: 0 20px;
+  font-size: 12px;
+  color: var(--sy-text-3);
+}
+.queue-drawer .q-label .q-locate { font-size: inherit; padding: 8px 0 8px 10px; }
+.queue-drawer .link-btn:disabled { opacity: 0.45; cursor: default; }
 
 .q-list {
   flex: 1;

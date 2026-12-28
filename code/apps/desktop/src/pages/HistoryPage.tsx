@@ -88,8 +88,7 @@ export function HistoryPage({ onBack }: Props) {
 
       {tracks.length === 0 ? (
         <div className="empty-state">
-          <div className="title">还没有播放记录</div>
-          <div className="sub">放过的歌都会自动收进这里</div>
+          <div className="title">暂无播放记录</div>
         </div>
       ) : (
         <div className="sr-list">

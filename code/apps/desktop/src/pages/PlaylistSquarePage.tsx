@@ -316,7 +316,7 @@ export function PlaylistSquarePage({ onOpenPlaylist, onImport, active = true }: 
          * 4xx 是接口变了或参数不对，重试没用。
          */
         setErr(e.status >= 500 || e.status === 204
-          ? `${platformName(p)}这会儿有点忙，点「重试」再要一次`
+          ? `${platformName(p)}暂时无法加载，请重试`
           : `${platformName(p)}返回了异常（${e.status}），稍后再试`)
       } else {
         setErr(e instanceof Error ? e.message : String(e))
@@ -550,25 +550,7 @@ export function PlaylistSquarePage({ onOpenPlaylist, onImport, active = true }: 
       <header className="lib-head">
         <div className="lib-head-left">
           <h1>歌单广场</h1>
-          <span className="sub">
-            {/*
-             * 分成两段，好让手机上只留后半句。
-             *
-             * 手机上页头是「副标题在左、导入歌单在右」一行，副标题只剩 232 宽：
-             * 整句 26 个字塞不下，浏览器会在任意字之间断开——实测断成
-             * 「…的排行 / 榜与热门歌单」，一个词被劈成两半。
-             * 更关键的是前半句那四个平台名在下面平台胶囊里已经有了（还能点），
-             * 在这儿再列一遍只是挤掉宽度。所以手机只显示「排行榜与热门歌单」，
-             * 桌面（宽）两句照样连成一行。
-             */}
-            <span className="sub-sq-head">{HOT_PLATFORMS.map(s => platformName(s)).join(' · ')}</span>
-            {' '}
-            <span className="sub-sq-tail">
-              {/* 这个「的」是给「……酷狗 的排行榜与热门歌单」连读用的；
-                  手机上后半句独占一行（下一段 CSS 会把它藏掉）。 */}
-              <span className="sub-sq-de">的</span>排行榜与热门歌单
-            </span>
-          </span>
+          <span className="sub">排行榜与热门歌单</span>
         </div>
         <div className="lib-actions">
           {/*
@@ -718,8 +700,7 @@ export function PlaylistSquarePage({ onOpenPlaylist, onImport, active = true }: 
 
         {!loading && !err && !list.length && (
           <div className="empty-state">
-            <div className="title">这个平台这会儿没有推荐歌单</div>
-            <div className="sub">换一个平台看看，或者稍后再来</div>
+            <div className="title">该平台暂无推荐歌单</div>
           </div>
         )}
 

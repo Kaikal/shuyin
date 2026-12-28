@@ -981,6 +981,9 @@ mod apple {
     /// ——cpal 还在往音频单元写，只是会话被系统挂起，谁也不会主动把它恢复。
     #[cfg(target_os = "ios")]
     fn observe_interruptions(app: &AppHandle) {
+        const BEGAN: usize = 1;
+        const ENDED: usize = 0;
+        const SHOULD_RESUME: usize = 1;
         use std::ptr::NonNull;
         use tauri::Manager;
         unsafe {
@@ -1005,7 +1008,10 @@ mod apple {
                     let t: usize = objc2::msg_send![v, unsignedIntegerValue];
                     match t {
                         // Began：别跟系统抢，先自己停，并记下「输出流已被系统打断」
-                        1 => {
+                        BEGAN => {
+                            if let Ok(mut last) = OTHER_SILENT.lock() {
+                                *last = None;
+                            }
                             /*
                              * **正在重建输出流：这条中断是我们自己引起的。**
                              *
@@ -1051,20 +1057,10 @@ mod apple {
                                 return;
                             };
                             let (_, playing, pos, dur) = p.state_lite();
-                            /*
-                             * 顺序有讲究：先 `pause_now()`（它会清掉「想续播」的意图），
-                             * 再把「打断前在不在播」写回去。反了就被自己抹掉。
-                             *
-                             * 这里**不走 `dispatch("pause")`**：那条路是给系统卡/
-                             * 耳机用的，语义是「用户主动暂停」，会把意图清干净。
-                             *
-                             * 也**不能用 `pause()`**：用户暂停在 iOS 上会开「静音保活」
-                             * （不停 AudioUnit，为的是锁屏卡别消失）。别人的 App 正要
-                             * 起播，我们占着硬件会让它没声——中断这条路必须真停。
-                             */
-                            p.pause_now();
+                            // 音频线程收到 Pause 后会放下 want_play，先记录原曲和意图。
                             p.note_interruption(playing);
                             p.mark_audio_interrupted();
+                            p.pause_now();
                             /*
                              * **给这次中断挂一个看门狗。**
                              *
@@ -1105,67 +1101,35 @@ mod apple {
                                 &format!("interruption: began was_playing={playing}"),
                             );
                         }
-                        // Ended：重新激活会话；打断前在播就接回来
-                        2 => {
-                            let _ = setup_audio_session();
-                            let ok = ns("AVAudioSessionInterruptionOptionKey");
-                            let o: *mut AnyObject = objc2::msg_send![user, objectForKey: &*ok];
-                            let should = if o.is_null() {
-                                false
-                            } else {
-                                let n: usize = objc2::msg_send![o, unsignedIntegerValue];
-                                // AVAudioSessionInterruptionOptionShouldResume == 1
-                                n & 1 != 0
+                        ENDED => {
+                            let Some(p) = app2.try_state::<crate::player::Player>() else {
+                                return;
                             };
-                            /*
-                             * **判据不是系统那位，是「打断前我在不在播」。**
-                             *
-                             * 微信语音条、短视频、别家播放器这类「播完就还回来」的
-                             * 中断，`ShouldResume` 经常是 0：照它说的做，用户听到的
-                             * 就是「听了一条语音，音乐再也不回来」（2026-12-03）。
-                             *
-                             * 反过来，`was == false`（本来就暂停 / 中断期间用户自己
-                             * 按了暂停——`Player::pause` 会清掉意图）一律不动，绝不
-                             * 替用户开播。
-                             */
-                            let was = app2
-                                .try_state::<crate::player::Player>()
-                                .map(|p| p.take_interruption())
-                                .unwrap_or(false);
-                            /* 真收到了 Ended：看门狗到此收手，别再自己试 */
-                            if let Some(p) = app2.try_state::<crate::player::Player>() {
-                                p.clear_interrupt_watch();
-                            }
-                            crate::append_log(
-                                &app2,
-                                &format!("interruption: ended should_resume={should} was_playing={was}"),
-                            );
-                            if was {
-                                /*
-                                 * **等 350ms 再发 play。**
-                                 *
-                                 * Began 里那句 `pause()` 是投进音频线程通道的，
-                                 * 提示音这种「毫秒级中断」很可能 Began 和 Ended
-                                 * 前后脚到：这时 `playing` 还是 true，`dispatch`
-                                 * 里那句 `if !s.playing` 会跳过 resume，紧接着
-                                 * 排队的 Pause 生效 —— 声音就永远回不来了。
-                                 */
+                            p.clear_interrupt_watch();
+                            let ticket = p.take_interruption();
+                            let key = ns("AVAudioSessionInterruptionOptionKey");
+                            let value: *mut AnyObject = objc2::msg_send![user, objectForKey: &*key];
+                            let should = !value.is_null() && {
+                                let options: usize = objc2::msg_send![value, unsignedIntegerValue];
+                                options & SHOULD_RESUME != 0
+                            };
+                            crate::append_log(&app2, &format!(
+                                "interruption: ended should_resume={should} was_playing={}",
+                                ticket.is_some()
+                            ));
+                            if let Some(ticket) = ticket.filter(|_| should) {
+                                // 等待已投递的让路暂停落地。只恢复这次中断的播放器。
                                 let h = app2.clone();
                                 std::thread::spawn(move || {
                                     std::thread::sleep(std::time::Duration::from_millis(350));
-                                    dispatch(&h, "play", None);
+                                    if let Some(p) = h.try_state::<crate::player::Player>() {
+                                        p.recover_interruption(ticket);
+                                    }
                                 });
-                            } else if let Some(p) = app2.try_state::<crate::player::Player>() {
-                                /*
-                                 * 打断前没在播：不替用户开播，但要把卡留住。
-                                 * 若后台还在等源自愈、且别的 App 已安静下来：
-                                 * 续上静默保活（不 Resume 旧歌），让重试线程继续跑。
-                                 */
-                                if p.relay_waiting() && !other_audio_playing() {
-                                    p.rearm_relay_hold();
-                                } else {
-                                    p.hold_paused();
-                                }
+                            } else if should && p.relay_waiting() && !other_audio_playing() {
+                                p.rearm_relay_hold();
+                            } else {
+                                p.hold_paused();
                             }
                         }
                         _ => {}
@@ -1377,6 +1341,7 @@ mod apple {
 
     #[cfg(target_os = "ios")]
     fn observe_route_changes(app: &AppHandle) {
+        use tauri::Manager;
         use std::ptr::NonNull;
         use std::sync::atomic::Ordering as O;
         unsafe {
@@ -1411,7 +1376,7 @@ mod apple {
                         1 => {
                             let _ = setup_audio_session();
                             snapshot_out();
-                            if ROUTE_RESUME.swap(false, O::SeqCst) {
+                            if ROUTE_RESUME.swap(false, O::SeqCst) && !other_audio_playing() {
                                 log_route(&app2, "route back -> resume");
                                 dispatch(&app2, "play", None);
                             }
@@ -1500,10 +1465,16 @@ mod apple {
             let app3 = app.clone();
             let reset_block = block2::StackBlock::new(move |_note: NonNull<AnyObject>| {
                 unsafe {
-                    let _ = setup_audio_session();
-                    log_route(&app3, "media services reset -> reactivate");
-                    if ROUTE_RESUME.load(O::SeqCst) || was_playing(&app3) {
-                        dispatch(&app3, "play", None);
+                    let Some(p) = app3.try_state::<crate::player::Player>() else { return };
+                    p.mark_audio_interrupted();
+                    let state = p.peek();
+                    if state.playing && state.want && !other_audio_playing() {
+                        let _ = setup_audio_session();
+                        log_route(&app3, "media services reset -> rebuild");
+                        p.note_interruption(true);
+                        if let Some(ticket) = p.take_interruption() {
+                            p.recover_interruption(ticket);
+                        }
                     }
                 }
             });
@@ -1934,9 +1905,8 @@ mod apple {
                 reapply(true, s.position, s.duration);
             }
             "pause" => {
-                if s.playing {
-                    p.pause();
-                }
+                // 系统让路后 playing 已经是 false，仍需取消待执行的恢复。
+                p.pause();
                 /* 用户自己停的：「耳机回来接着放」这份意图作废 */
                 clear_route_intent();
                 reapply(false, s.position, s.duration);
@@ -2058,6 +2028,19 @@ mod apple {
         Some(arc)
     }
 
+    // macOS 的 NSSize 是 CGSize 的别名，两个 CGFloat 在支持的架构上均为 f64。
+    #[cfg(target_os = "macos")]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ArtworkSize { width: f64, height: f64 }
+
+    #[cfg(target_os = "macos")]
+    unsafe impl objc2::Encode for ArtworkSize {
+        const ENCODING: objc2::Encoding = objc2::Encoding::Struct(
+            "CGSize", &[objc2::Encoding::Double, objc2::Encoding::Double],
+        );
+    }
+
     /// 封面 → MPMediaItemArtwork。
     ///
     /// 吃本地文件路径，也吃**已经下载过**的封面网址（见 `coverart::lookup`）：
@@ -2089,17 +2072,38 @@ mod apple {
                 dataWithBytes: bytes.as_ptr(),
                 length: bytes.len()
             ];
+            let art_class = cls("MPMediaItemArtwork")?;
             #[cfg(target_os = "ios")]
-            let img: Retained<AnyObject> =
-                objc2::msg_send![class!(UIImage), imageWithData: &*data];
+            {
+                let img: Option<Retained<AnyObject>> =
+                    objc2::msg_send![class!(UIImage), imageWithData: &*data];
+                let img = img?;
+                let alloc: Allocated<AnyObject> = objc2::msg_send![art_class, alloc];
+                objc2::msg_send![alloc, initWithImage: &*img]
+            }
             #[cfg(target_os = "macos")]
-            let img: Retained<AnyObject> = {
-                let alloc: Allocated<AnyObject> = objc2::msg_send![class!(NSImage), alloc];
-                objc2::msg_send![alloc, initWithData: &*data]
-            };
-            let alloc: Allocated<AnyObject> = objc2::msg_send![class!(MPMediaItemArtwork), alloc];
-            let art: Retained<AnyObject> = objc2::msg_send![alloc, initWithImage: &*img];
-            Some(art)
+            {
+                let supported: bool = objc2::msg_send![art_class,
+                    instancesRespondToSelector: objc2::sel!(initWithBoundsSize:requestHandler:)];
+                if !supported { return None; }
+                let alloc: Allocated<AnyObject> = objc2::msg_send![cls("NSImage")?, alloc];
+                let img: Option<Retained<AnyObject>> = objc2::msg_send![alloc, initWithData: &*data];
+                let img = img?;
+                let valid: bool = objc2::msg_send![&*img, isValid];
+                if !valid { return None; }
+                let size: ArtworkSize = objc2::msg_send![&*img, size];
+                if !size.width.is_finite() || !size.height.is_finite()
+                    || size.width <= 0.0 || size.height <= 0.0
+                {
+                    return None;
+                }
+                // MediaPlayer 会复制 block，随它持有 NSImage，回调返回 +0 对象。
+                let handler = block2::StackBlock::new(move |_: ArtworkSize| {
+                    Retained::autorelease_return(img.clone())
+                });
+                let alloc: Allocated<AnyObject> = objc2::msg_send![art_class, alloc];
+                objc2::msg_send![alloc, initWithBoundsSize: size, requestHandler: &handler]
+            }
         }
     }
 

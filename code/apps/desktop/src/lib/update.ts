@@ -16,6 +16,7 @@ import { bridge } from './bridge'
 import { androidAppInfo, onNative } from './native/android'
 import { settings, KEYS } from './settings'
 import { statDownload } from './stats'
+import { openIosUpdate } from './iosUpdateOpen'
 
 export interface UpdateInfo {
   current: string
@@ -25,6 +26,8 @@ export interface UpdateInfo {
   url: string
   /** 备用下载地址（国内源打不开时用）。没有就空串 */
   urlAlt: string
+  /** 仅由 macOS 原生端返回经过来源检查的镜像直链。 */
+  macos_urls?: string[]
   date: string
   /** 强制更新（不显示「以后再说」） */
   force: boolean
@@ -155,7 +158,12 @@ export async function openLink(url: string): Promise<void> {
 
 /** 用系统浏览器打开下载页；浏览器预览（非 Tauri / 非安卓）时退回 window.open */
 export async function openDownload(url: string): Promise<void> {
-  await openLink(url || 'https://gitee.com/ghpgitee/shuyin')
+  const target = url || 'https://gitee.com/ghpgitee/shuyin'
+  if (bridge.isIOS) {
+    await openIosUpdate(target, (cmd, args) => bridge.invoke(cmd, args))
+    return
+  }
+  await openLink(target)
 }
 
 /* ------------------------------------------------------------------ *
@@ -179,6 +187,7 @@ export interface DlProgress {
 }
 
 export type InstallResult =
+  | { status: 'mounted'; path?: never }
   /** 已经把安装器拉起来了（应用会被系统挂起，用户点「安装」） */
   | { status: 'installed'; path: string }
   /** 缺「安装未知应用」权限，原生已经跳到设置页 */
@@ -208,9 +217,9 @@ function apkName(latest: string): string {
  * 国内直连 GitHub 的 release 时快时慢，两个都试比只给一个稳。
  */
 export async function downloadAndInstall(info: UpdateInfo): Promise<InstallResult> {
-  const urls = [info.url, info.urlAlt].filter(Boolean)
-  if (!urls.length) throw new Error('更新地址是空的')
   if (bridge.isAndroid) {
+    const urls = [info.url, info.urlAlt].filter(Boolean)
+    if (!urls.length) throw new Error('更新地址是空的')
     const r = await bridge.invoke<InstallResult>('update_download', {
       urls,
       name: apkName(info.latest),
@@ -223,13 +232,10 @@ export async function downloadAndInstall(info: UpdateInfo): Promise<InstallResul
   }
   /* macOS：应用内下载 dmg 并挂载打开（Rust 的 update_dmg_install）。
      没有静默安装通道，但比跳浏览器顺：下载完 Finder 直接弹镜像窗口。 */
-  if (bridge.isMac) {
-    const r = await bridge.invoke<{ status: string; path: string }>('update_dmg_install', {
-      urls,
-      name: `shuyin-${info.latest}.dmg`,
-    })
+  if (bridge.isMac && info.macos_urls?.length) {
+    await bridge.invoke('update_dmg_install', { urls: info.macos_urls })
     void statDownload(info.latest)
-    return { status: 'installed', path: r?.path ?? '' }
+    return { status: 'mounted' }
   }
   throw new Error('应用内安装只支持安卓与 macOS')
 }

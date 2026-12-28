@@ -27,6 +27,9 @@
     "targets": [
       "nsis"
     ],
+    "macOS": {
+      "infoPlist": "Info.macos.plist"
+    },
     "windows": {
       "webviewInstallMode": {
         "type": "embedBootstrapper"

@@ -13,7 +13,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.8.batch1";
+pub const BUILD_TAG: &str = "1.0.8.batch2";
 /// 原生侧跨平台兜底取链（后台 relay / 预取 / 同曲换源共用）
 pub mod altsearch;
 /// 封面小图（原生接歌时给系统卡补封面）
@@ -28,6 +28,8 @@ pub mod ios_share;
 pub mod lyrics_pip;
 pub mod island;
 pub mod net;
+#[cfg(any(target_os = "macos", test))]
+mod mac_update;
 #[cfg(desktop)]
 pub mod platform_login;
 pub mod player;
@@ -803,7 +805,9 @@ struct PrefetchIn {
 }
 
 #[tauri::command]
-fn next_prefetch(player: State<'_, Player>, items: Vec<PrefetchIn>, base: Option<i64>) {
+fn next_prefetch(
+    player: State<'_, Player>, items: Vec<PrefetchIn>, base: Option<i64>, previous: Option<usize>,
+) {
     /* 整张表同一时刻递到：保鲜期从这里起算（见 player::PrefetchItem::fresh） */
     let now = std::time::Instant::now();
     let list: Vec<_> = items
@@ -834,7 +838,7 @@ fn next_prefetch(player: State<'_, Player>, items: Vec<PrefetchIn>, base: Option
         base.map(|b| b.to_string()).unwrap_or_else(|| "-".into())
     ));
     /* base 决定这张表可不可信（见 Shared::pf_base 的说明） */
-    player.set_prefetch(list, base.map(|b| b.max(0) as usize));
+    player.set_prefetch(list, base.map(|b| b.max(0) as usize), previous.unwrap_or(0));
 }
 
 /// 原生取链上下文：接下来能播的歌 + 取链原料 + 启用的音源脚本。
@@ -939,6 +943,8 @@ pub struct UpdateInfo {
     has_update: bool,
     notes: Vec<String>,
     url: String,
+    #[cfg(target_os = "macos")]
+    macos_urls: Vec<String>,
     date: String,
     /// true = 这个版本必须更新（不显示「以后再说」）
     force: bool,
@@ -993,12 +999,18 @@ async fn check_update(url: Option<String>) -> Result<UpdateInfo, String> {
         .and_then(|x| x.as_array())
         .map(|a| a.iter().filter_map(|s| s.as_str()).map(|s| s.to_string()).collect())
         .unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    let (url, macos_urls) = mac_update::links(&v);
+    #[cfg(not(target_os = "macos"))]
+    let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string();
     Ok(UpdateInfo {
         has_update: version_gt(&latest, &current),
         current,
         latest,
         notes,
-        url: v.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        url,
+        #[cfg(target_os = "macos")]
+        macos_urls,
         date: v.get("date").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         force: v.get("force").and_then(|x| x.as_bool()).unwrap_or(false),
     })
@@ -1016,75 +1028,34 @@ fn open_url(app: AppHandle, url: String) -> Result<(), String> {
     if !(u.starts_with("https://") || u.starts_with("http://")) {
         return Err("只支持 http/https 链接".into());
     }
+    /*
+     * iOS 的 UIApplication.open 需要在主线程调度。opener 插件的
+     * `inAppBrowser` 分支会走主线程并展示 SFSafariViewController，
+     * 这样更新弹窗里的链接在 iPhone 上能稳定出现，不会点完像没有反应。
+     */
+    #[cfg(target_os = "ios")]
+    let open_with = Some("inAppBrowser");
+    #[cfg(not(target_os = "ios"))]
+    let open_with: Option<&str> = None;
     use tauri_plugin_opener::OpenerExt;
     app.opener()
-        .open_url(u.to_string(), None::<&str>)
+        .open_url(u.to_string(), open_with)
         .map_err(|e| format!("打开链接失败：{e}"))
 }
 
-/// macOS 应用内更新：下载 dmg 到临时目录并直接挂载打开。
-///
-/// Windows 的更新走 NSIS 安装器（安卓走原生 update_download），macOS 的 dmg
-/// 没有「静默安装」的官方通道——但 `open xxx.dmg` 会自动挂载并弹出 Finder
-/// 窗口，用户把「疏音.app」拖进「应用程序」就完成更新，比跳浏览器再翻
-/// 下载目录顺得多。下载用 ureq（跟取链同一套 TLS），写到系统临时目录。
-#[derive(serde::Serialize)]
-struct MacInstall {
-    status: &'static str,
-    path: String,
-}
-
+/// 仅在系统确认挂载后返回。拖入“应用程序”仍由用户完成。
 #[tauri::command]
-async fn update_dmg_install(
-    app: AppHandle,
-    urls: Vec<String>,
-    name: String,
-) -> Result<MacInstall, String> {
-    let _ = &app;
-    #[cfg(not(target_os = "macos"))]
-    {
-        Err("应用内安装 dmg 只在 macOS 上可用".to_string())
-    }
+async fn update_dmg_install(urls: Vec<String>) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let target_dir = std::env::temp_dir();
-        let safe_name: String = name
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
-            .collect();
-        let path = target_dir.join(if safe_name.ends_with(".dmg") { safe_name } else { format!("{safe_name}.dmg") });
-        tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-            let mut last_err = String::new();
-            for u in urls.iter().filter(|u| u.starts_with("http")) {
-                match ureq::get(u.as_str())
-                    .timeout(std::time::Duration::from_secs(180))
-                    .call()
-                {
-                    Ok(resp) => {
-                        let mut f = std::fs::File::create(&path).map_err(|e| e.to_string())?;
-                        use std::io::Read;
-                        let mut reader = resp.into_reader();
-                        std::io::copy(&mut reader, &mut f).map_err(|e| e.to_string())?;
-                        drop(f);
-                        let st = std::process::Command::new("open")
-                            .arg(&path)
-                            .spawn();
-                        return match st {
-                            Ok(_) => Ok(path.display().to_string()),
-                            Err(e) => Err(format!("镜像挂载失败：{e}")),
-                        };
-                    }
-                    Err(e) => {
-                        last_err = format!("{e}");
-                        continue;
-                    }
-                }
-            }
-            Err(if last_err.is_empty() { "更新地址是空的".into() } else { format!("下载失败：{last_err}") })
-        })
-        .await
-        .map_err(|e| format!("下载线程异常：{e}"))?
-        .map(|path| MacInstall { status: "installed", path })
+        tauri::async_runtime::spawn_blocking(move || mac_update::mount(urls))
+            .await
+            .map_err(|_| "镜像处理线程异常".to_owned())?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = urls;
+        Err("应用内安装 dmg 只在 macOS 上可用".to_string())
     }
 }
 
@@ -2559,6 +2530,24 @@ fn fetch_repo_items(api: &str, host: &str) -> Result<Vec<SourceRepoItem>, String
     Ok(out)
 }
 
+/// 把预览阶段返回的条目收缩到用户勾选的文件名。
+///
+/// 只接受刚从仓库目录列出的文件名，不能让前端借批量导入接口下载任意地址。
+fn selected_repo_items(items: Vec<SourceRepoItem>, selected: &[String]) -> Result<Vec<SourceRepoItem>, String> {
+    if selected.is_empty() {
+        return Err("请至少选择一个音源脚本".to_string());
+    }
+    let selected: std::collections::HashSet<&str> = selected.iter().map(String::as_str).collect();
+    let out: Vec<_> = items
+        .into_iter()
+        .filter(|it| selected.contains(it.name.as_str()))
+        .collect();
+    if out.is_empty() {
+        return Err("没有找到选中的音源脚本，请重新预览后再试".to_string());
+    }
+    Ok(out)
+}
+
 #[tauri::command]
 async fn source_repo_list(url: String) -> Result<SourceRepoListing, String> {
     let (host, repo, api) = repo_api_url(&url)?;
@@ -2570,7 +2559,11 @@ async fn source_repo_list(url: String) -> Result<SourceRepoListing, String> {
 }
 
 #[tauri::command]
-async fn source_repo_import(app: AppHandle, url: String) -> Result<SourceRepoImportResult, String> {
+async fn source_repo_import(
+    app: AppHandle,
+    url: String,
+    selected: Vec<String>,
+) -> Result<SourceRepoImportResult, String> {
     let (host, _repo, api) = repo_api_url(&url)?;
     let dir = sources_dir(&app);
     let result = tauri::async_runtime::spawn_blocking(move || -> Result<SourceRepoImportResult, String> {
@@ -2578,6 +2571,7 @@ async fn source_repo_import(app: AppHandle, url: String) -> Result<SourceRepoImp
         if items.is_empty() {
             return Err("这个仓库目录里没有 .js 音源脚本".to_string());
         }
+        let items = selected_repo_items(items, &selected)?;
         let mut headers = std::collections::HashMap::new();
         headers.insert("User-Agent".to_string(), "shuyin/0.2".to_string());
         let mut names = Vec::new();
@@ -2719,7 +2713,7 @@ pub(crate) fn stage_deeplink(app: &AppHandle, url: &tauri::Url) {
         return;
     }
     if std::fs::write(&f, raw).is_ok() {
-        append_log(app, &format!("deeplink: 收到 {raw}"));
+        append_log(app, "deeplink: 收到分享链接");
         /*
          * 应用已经开着（Windows 单实例回调 / 已在后台）时，窗口可能本来就
          * 是可见的，`visibilitychange` 不会触发——前端只靠「回到前台再取一次」
@@ -2818,7 +2812,16 @@ fn stage_opened_file(app: &AppHandle, url: &tauri::Url) {
         }
     };
     #[cfg(not(target_os = "ios"))]
-    let Ok(bytes) = app.fs().read(FilePath::Url(url.clone())) else {
+    let Ok(bytes) = (|| -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        let file = std::fs::File::open(&src)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let mut bytes = Vec::new();
+        file.take(32 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })() else {
         stage_open_failed(app, &raw, "读不出这个文件");
         return;
     };
@@ -2849,7 +2852,7 @@ fn stage_opened_file(app: &AppHandle, url: &tauri::Url) {
     let _ = std::fs::write(inbox.join("pending.json"), obj.to_string());
     crate::append_log(
         app,
-        &format!("open-file: staged {raw} {}B source={looks}", bytes.len()),
+        &format!("open-file: staged {}B source={looks}", bytes.len()),
     );
 }
 
@@ -2885,21 +2888,24 @@ fn handle_deeplink_args(app: &AppHandle, argv: &[String]) {
             match tauri::Url::parse(url) {
                 Ok(u) => {
                     stage_deeplink(app, &u);
-                    append_log(app, &format!("deeplink: 命令行收到 {url}"));
                 }
-                Err(e) => append_log(app, &format!("deeplink: --deeplink 解析失败 {url}（{e}）")),
+                Err(_) => append_log(app, "deeplink: 命令行链接解析失败"),
             }
         }
     }
 }
 
-/// Tauri 在 macOS / iOS 上把 openURL 转成 `RunEvent::Opened`，URL 是 `file://`。
+/// Tauri 把文件和分享链接都转成 Opened。已在前台的窗口不会再次收到可见性变化。
 #[allow(unused_variables)]
 fn on_run_event(app: &AppHandle, event: tauri::RunEvent) {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     if let tauri::RunEvent::Opened { urls } = event {
         for u in urls {
             stage_opened_file(app, &u);
+            #[cfg(target_os = "macos")]
+            if u.scheme() == "file" {
+                let _ = app.emit("app://open-file", ());
+            }
         }
     }
 }
@@ -4883,17 +4889,15 @@ pub fn run() {
                                         );
                                     } else {
                                         p.mark_interrupt_try(now);
-                                        if crate::smtc::try_end_interruption() {
-                                            let was = p.take_interruption();
-                                            if was {
-                                                /*
-                                                 * resume 内部会消费
-                                                 * `audio_interrupted` 走 RebuildStream
-                                                 * （死掉的 AudioUnit 只能重建），
-                                                 * 所以先 resume 再收手。
-                                                 */
-                                                p.resume();
-                                                p.mark_interrupt_recovered();
+                                        if crate::smtc::try_end_interruption()
+                                            && p.shared.interrupt_at.load(std::sync::atomic::Ordering::SeqCst) == since
+                                        {
+                                            let ticket = p.take_interruption();
+                                            let was = ticket.is_some();
+                                            if let Some(ticket) = ticket {
+                                                if p.recover_interruption(ticket) {
+                                                    p.mark_interrupt_recovered();
+                                                }
                                                 p.clear_interrupt_watch();
                                             } else if p.relay_waiting() {
                                                 /*
@@ -4909,7 +4913,7 @@ pub fn run() {
                                                     "interruption: watchdog 收到会话 -> relay 继续等源",
                                                 );
                                             } else {
-                                                p.clear_interrupt();
+                                                p.clear_interrupt_watch();
                                                 let (_, _, ppos, pdur) = p.state_lite();
                                                 crate::smtc::refresh_idle(ppos, pdur);
                                             }
@@ -5295,7 +5299,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod src_url_tests {
-    use super::{normalize_source_download_url, percent_decode_utf8};
+    use super::{normalize_source_download_url, percent_decode_utf8, repo_api_url, selected_repo_items, SourceRepoItem};
 
     #[test]
     fn github_blob_encodes_to_raw_and_keeps_percent_path() {
@@ -5320,5 +5324,26 @@ mod src_url_tests {
             normalize_source_download_url("https://example.com/x.js?a=1"),
             "https://example.com/x.js?a=1"
         );
+    }
+
+    #[test]
+    fn gitee_repo_root_maps_to_contents_api() {
+        let (host, repo, api) = repo_api_url("https://gitee.com/ghpgitee/shuyin-sources").unwrap();
+        assert_eq!(host, "gitee");
+        assert_eq!(repo, "ghpgitee/shuyin-sources");
+        assert_eq!(api, "https://gitee.com/api/v5/repos/ghpgitee/shuyin-sources/contents/");
+    }
+
+    #[test]
+    fn repo_import_keeps_only_selected_download_urls() {
+        let items = vec![
+            SourceRepoItem { name: "one.js".into(), url: "https://example.test/one.js".into() },
+            SourceRepoItem { name: "two.js".into(), url: "https://example.test/two.js".into() },
+        ];
+        let selected = vec!["two.js".to_string()];
+        let out = selected_repo_items(items, &selected).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].name, "two.js");
+        assert!(selected_repo_items(Vec::new(), &[]).is_err());
     }
 }

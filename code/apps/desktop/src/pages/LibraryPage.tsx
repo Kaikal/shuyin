@@ -60,6 +60,12 @@ export function LibraryPage({
   const anchorRef = useRef(-1)
   /** 用户是否已经动过搜索框：动过就别被存档回填覆盖 */
   const queryTouched = useRef(false)
+  const searchRef = useRef<HTMLInputElement>(null)
+  const clearSearch = () => {
+    queryTouched.current = true
+    setQuery('')
+    searchRef.current?.focus()
+  }
   const cur = p.current
 
   const progress: ScanProgressPayload | null = p.scanProgress
@@ -83,7 +89,9 @@ export function LibraryPage({
   const allChecked = filtered.length > 0 && selectedTracks.length === filtered.length
   const someChecked = selectedTracks.length > 0 && !allChecked
 
-  const scopeLabel = p.scanScope === 'full' ? '全盘扫描' : p.scanScope === 'custom' ? '指定文件夹' : '音乐文件夹'
+  const fullLabel = bridge.isMac ? '扫描所有已选目录' : '全盘扫描'
+  const fastLabel = bridge.isMac ? '扫描音乐文件夹' : '扫描全部音乐'
+  const scopeLabel = p.scanScope === 'full' ? fullLabel : p.scanScope === 'custom' ? '指定文件夹' : '音乐文件夹'
 
   const statusText = p.scanning
     ? (progress
@@ -93,7 +101,7 @@ export function LibraryPage({
         : '正在扫描…')
     : p.library.length
       ? [
-          `共 ${p.library.length} 首`,
+        query.trim() || chip === 'fav' ? `匹配 ${filtered.length} / ${p.library.length} 首` : `共 ${p.library.length} 首`,
           scopeLabel,
           p.lastSkipped > 0 ? `已过滤 ${p.lastSkipped} 个无效文件` : '',
           p.lastTruncated ? '扫描达上限已停止' : '',
@@ -109,19 +117,21 @@ export function LibraryPage({
   }, [])
   useEffect(() => {
     if (!queryTouched.current) return
+    if (!query) { void settings.set(KEYS.uiQuery, ''); return }
     const id = window.setTimeout(() => void settings.set(KEYS.uiQuery, query), 400)
     return () => window.clearTimeout(id)
   }, [query])
 
-  /* 曲库刷新后清掉已经不在库里的选中项 */
+  /* 筛选后只保留可见的勾选，避免批量操作栏消失后点击歌曲仍在勾选。 */
   useEffect(() => {
+    anchorRef.current = -1
     setSelected(prev => {
       if (!prev.size) return prev
-      const alive = new Set(p.library.map(t => t.id))
+      const alive = new Set(filtered.map(t => t.id))
       const next = new Set([...prev].filter(id => alive.has(id)))
       return next.size === prev.size ? prev : next
     })
-  }, [p.library])
+  }, [filtered])
 
   /* ---------- 多选 ---------- */
 
@@ -162,6 +172,8 @@ export function LibraryPage({
   /* Ctrl+A 全选 / Esc 取消（输入框内不抢键） */
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || document.querySelector('.modal-scrim:not([data-closing])')) return
+      if (searchRef.current?.closest('.page-slot:not([data-active])')) return
       const tag = (e.target as HTMLElement)?.tagName?.toLowerCase()
       if (tag === 'input' || tag === 'textarea') return
       if ((e.ctrlKey || e.metaKey) && (e.key === 'a' || e.key === 'A')) {
@@ -181,15 +193,10 @@ export function LibraryPage({
       selectRange(anchorRef.current, i, e.ctrlKey || e.metaKey)
       return
     }
-    if (e.ctrlKey || e.metaKey) {
+    if (e.ctrlKey || e.metaKey || selected.size > 0) {
       toggleOne(t.id, i)
       return
     }
-    /*
-     * 多选态下的行点击由 TrackRow 外层的 `selected.size > 0 ? toggleOne : onRowClick`
-     * 直接接管——以前这里还有一句 `if (selected.size > 0) setSelected(new Set([t.id]))`，
-     * 会把之前勾的全清掉（用户 2026-12-02：每次只能选一条）。现在统一由外层累加。
-     */
     p.playList(filtered, i)
   }
 
@@ -300,11 +307,11 @@ export function LibraryPage({
           ) : (
             <>
               <button className="primary-btn" onClick={() => void p.scan('fast')} disabled={p.scanning}>
-                <IconRefresh width={14} height={14} /> 扫描全部音乐
+                <IconRefresh width={14} height={14} /> {fastLabel}
               </button>
               <button className="ghost-btn" onClick={() => void p.scan('full')} disabled={p.scanning}
-                title="扫描所有磁盘（自动跳过系统目录）">
-                全盘扫描
+                title={bridge.isMac ? '扫描系统音乐文件夹和已添加的文件夹' : '扫描所有磁盘（自动跳过系统目录）'}>
+                {fullLabel}
               </button>
               {bridge.isDesktop && (
                 <button className="ghost-btn" onClick={() => void addFolder()} disabled={p.scanning}>
@@ -314,11 +321,22 @@ export function LibraryPage({
               <div className="search-box">
                 <IconSearch width={14} height={14} />
                 <input
+                  ref={searchRef}
                   className="text-input" placeholder={shell === 'desk' ? '搜索本地曲库（按 / 聚焦）' : '搜索本地曲库'}
                   value={query}
                   onChange={e => { queryTouched.current = true; setQuery(e.target.value) }}
+                  onKeyDown={e => {
+                    if (e.key === 'Escape' && query && !e.nativeEvent.isComposing) {
+                      e.preventDefault()
+                      clearSearch()
+                    }
+                  }}
                   aria-label="搜索本地曲库"
                 />
+                {query && (
+                  <button type="button" className="icon-btn lib-query-clear" aria-label="清空曲库搜索"
+                    onMouseDown={e => e.preventDefault()} onClick={clearSearch}>×</button>
+                )}
               </div>
             </>
           )}
@@ -376,13 +394,11 @@ export function LibraryPage({
 
       {p.library.length === 0 && !p.scanning && (
         <div className="empty-state">
-          <div className="title">曲库还是空的</div>
-          <div className="sub">点「扫描全部音乐」会自动查找系统音乐文件夹；也可以全盘扫描或指定文件夹</div>
+          <div className="title">暂无本地音乐</div>
           <div className="empty-actions">
-            <button className="primary-btn" onClick={() => void p.scan('fast')}><IconRefresh width={14} height={14} /> 扫描全部音乐</button>
-            <button className="ghost-btn" onClick={() => void p.scan('full')}>全盘扫描</button>
+            <button className="primary-btn" onClick={() => void p.scan('fast')}><IconRefresh width={14} height={14} /> {fastLabel}</button>
+            <button className="ghost-btn" onClick={() => void p.scan('full')}>{fullLabel}</button>
           </div>
-          <div className="sub">支持 MP3 / AAC / M4A / FLAC / WAV / OGG / Opus</div>
         </div>
       )}
 
@@ -422,7 +438,7 @@ export function LibraryPage({
                 checked={selected.has(t.id)}
                 selecting={selected.size > 0}
                 onCheck={() => toggleOne(t.id, i)}
-                onRowClick={e => (selected.size > 0 ? toggleOne(t.id, i) : onRowClick(t, i, e))}
+                  onRowClick={e => onRowClick(t, i, e)}
                 onDetail={() => onOpenDetail(t)}
                 onMenu={e => {
                   /*
@@ -436,8 +452,8 @@ export function LibraryPage({
               />
             )}
             empty={<div className="empty-state">
-              <div className="title">没有找到「{query}」相关的歌曲</div>
-              <div className="sub">试试其他关键词</div>
+              <div className="title">{query.trim() ? '没有匹配的歌曲' : chip === 'fav' ? '暂无本地收藏' : '暂无本地音乐'}</div>
+              {query.trim() && <button className="link-btn" onClick={clearSearch}>清除搜索</button>}
             </div>}
           />
         </>

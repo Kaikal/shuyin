@@ -22,7 +22,7 @@ export { isAndroid }
  * 但那类环境没有 __TAURI_INTERNALS__，而这里只被桌面分支消费，误判无害。
  */
 export const isMac =
-  isTauri && typeof navigator !== 'undefined' && /Macintosh/.test(navigator.userAgent)
+  isTauri && !isIOS && typeof navigator !== 'undefined' && /Macintosh/.test(navigator.userAgent)
 
 /**
  * 真·桌面（Windows / macOS / Linux）。
@@ -239,6 +239,7 @@ export interface PlayerStateSnapshot {
   rebuilding?: boolean
   /** 原生当前的播放意图（用户/系统是不是要出声） */
   want?: boolean
+  endReason?: 'natural' | 'sleep'
   /** 前端交来的待播目标下标（-1 / 缺省 = 没有；Android 没有这个字段） */
   pending?: number
 }
@@ -548,9 +549,9 @@ export const bridge = {
   }> {
     return invoke('source_repo_list', { url })
   },
-  /** GitHub / Gitee 仓库目录：确认后批量下载并写入音源清单 */
-  async sourceRepoImport(url: string): Promise<{ names: string[]; errors: string[] }> {
-    return invoke('source_repo_import', { url })
+  /** GitHub / Gitee 仓库目录：只下载确认勾选的脚本名 */
+  async sourceRepoImport(url: string, selected: string[]): Promise<{ names: string[]; errors: string[] }> {
+    return invoke('source_repo_import', { url, selected })
   },
   async deleteSourceScript(path: string): Promise<void> {
     return invoke('delete_source_script', { path })
@@ -915,14 +916,20 @@ export const bridge = {
     return true
   },
 
-  /* ---- 其他应用「打开方式」送进来的文件（安卓 / iOS）---- */
+  /* ---- 其他应用「打开方式」送进来的文件（安卓 / iOS / macOS）---- */
 
-  /**
-   * 取一次「打开方式」收到的文件（取走即清空）；没有就 null。
-   *
-   * 两端协议一致：原生把文件拷进 `caches/inbox` 并写一行 `pending.json`，
-   * 这里读走就删。iOS 的冷启动时机比 WebView 早得多，事件必丢，只有落盘可靠。
-   */
+  onMacOpenFile(take: () => void): () => void {
+    let disposed = false
+    let off: (() => void) | undefined
+    void import('@tauri-apps/api/event').then(async ({ listen }) => {
+      off = await listen('app://open-file', take)
+      if (disposed) off()
+      else take() // 补取挂载后、监听就绪前收到的文件
+    })
+    return () => { disposed = true; off?.() }
+  },
+
+  /** 取走原生暂存的文件信息。冷启动早于 WebView 的事件也能在这里取到。 */
   async takeOpenFile(): Promise<IncomingFile | null> {
     if (!isNative) return null
     try {
@@ -963,7 +970,7 @@ export const bridge = {
    * 光靠 `takeDeeplink` 的「回到前台再取一次」拿不到链接。原生落盘后
    * 会推一条 `app://deeplink` 事件，这里接住后再去取。
    */
-  onDeeplink(cb: (raw: string) => void): () => void {
+  onDeeplink(cb: (raw: string | null) => void): () => void {
     if (!isTauri) return () => {}
     let unlisten: (() => void) | null = null
     let disposed = false
@@ -973,7 +980,11 @@ export const bridge = {
         const raw = typeof e.payload === 'string' ? e.payload : ''
         if (raw) cb(raw)
       }).then(u => {
-        if (disposed) u(); else unlisten = u
+        if (disposed) u()
+        else {
+          unlisten = u
+          cb(null) // 补取监听就绪前到达的分享链接
+        }
       })
     })
     return () => { disposed = true; unlisten?.() }

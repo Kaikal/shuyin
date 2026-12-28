@@ -3,6 +3,7 @@ package cn.shuyin.player
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.URLDecoder
 
 /**
  * 音源脚本清单（`sources.json`）。
@@ -117,12 +118,39 @@ object Sources {
     }
 
     fun importUrl(url: String, nameIn: String): String {
-        val res = Http.request(url, timeoutMs = 20_000)
+        val fetchUrl = normalizeSourceDownloadUrl(url)
+        val res = Http.request(fetchUrl, timeoutMs = 20_000)
         val status = res.optInt("status")
         if (status !in 200..299) throw IllegalStateException("下载脚本失败：HTTP $status")
         val code = res.optString("body")
-        val name = nameIn.ifBlank { url.substringAfterLast('/').substringBeforeLast(".js", "") }
+        val fallback = url.substringBefore('?').substringBefore('#').substringAfterLast('/')
+            .let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+            .substringBeforeLast(".js", "")
+        val name = nameIn.ifBlank { fallback.ifBlank { "导入的音源" } }
         return importText(name, code)
+    }
+
+    /** GitHub / Gitee 文件页不能直接当脚本下载，转换为 raw 地址。 */
+    private fun normalizeSourceDownloadUrl(raw: String): String {
+        val s = raw.trim()
+        val schemeEnd = s.indexOf("://")
+        if (schemeEnd < 0) return s
+        val scheme = s.substring(0, schemeEnd).lowercase()
+        if (scheme != "http" && scheme != "https") return s
+        val rest = s.substring(schemeEnd + 3).substringBefore('#')
+        val pathPart = rest.substringBefore('?')
+        val slash = pathPart.indexOf('/')
+        if (slash < 0) return s
+        val host = pathPart.substring(0, slash).lowercase()
+        val seg = pathPart.substring(slash + 1).split('/').filter { it.isNotEmpty() }
+        if (seg.size < 5 || !seg[2].equals("blob", true)) return s
+        val tail = seg.drop(4).joinToString("/")
+        if (tail.isBlank()) return s
+        return when (host) {
+            "github.com", "www.github.com" -> "$scheme://raw.githubusercontent.com/${seg[0]}/${seg[1]}/${seg[3]}/$tail"
+            "gitee.com", "www.gitee.com" -> "$scheme://gitee.com/${seg[0]}/${seg[1]}/raw/${seg[3]}/$tail"
+            else -> s
+        }
     }
 
     fun delete(path: String) {
@@ -269,9 +297,15 @@ object Sources {
     }
 
     /** 批量下载入库。返回 {names:[...], errors:[...]}，部分失败照样报成功那几个。 */
-    fun importRepo(url: String): JSONObject {
-        val items = listRepo(url).optJSONArray("items") ?: JSONArray()
-        if (items.length() == 0) throw IllegalStateException("这个仓库目录里没有 .js 音源脚本")
+    fun importRepo(url: String, selectedNames: Set<String>): JSONObject {
+        if (selectedNames.isEmpty()) throw IllegalStateException("请至少选择一个音源脚本")
+        val allItems = listRepo(url).optJSONArray("items") ?: JSONArray()
+        val items = JSONArray()
+        for (i in 0 until allItems.length()) {
+            val it = allItems.optJSONObject(i) ?: continue
+            if (selectedNames.contains(it.optString("name"))) items.put(it)
+        }
+        if (items.length() == 0) throw IllegalStateException("没有找到选中的音源脚本，请重新预览后再试")
         val names = JSONArray()
         val errors = JSONArray()
         for (i in 0 until items.length()) {
