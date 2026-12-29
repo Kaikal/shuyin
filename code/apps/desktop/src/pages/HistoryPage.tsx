@@ -100,7 +100,6 @@ export function HistoryPage({ onBack }: Props) {
               <div
                 key={t.id}
                 className={'sr-row' + (live ? ' live' : '')}
-                title="点击播放"
                 onClick={() => p.playOne(t)}
               >
                 <span

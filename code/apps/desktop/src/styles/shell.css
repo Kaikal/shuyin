@@ -98,10 +98,19 @@ html[data-fs='true'] .rz-host { display: none; }
 .rz-se { right: 0; bottom: 0; width: 12px; height: 12px; cursor: nwse-resize; }
 
 /* ---------- 侧栏 ---------- */
+/* 侧栏、页面和播放条是同级元素，折叠时一起调整左侧占位。 */
+:root { --sidebar-width: 240px; }
+.sidebar.collapsed,
+.sidebar.collapsed ~ :is(.page-host, .playbar) {
+  --sidebar-width: 64px;
+}
+html[data-shell='desk'] :is(.page, .playbar) {
+  transition: left var(--sy-dur-panel) var(--sy-ease-panel);
+}
 .sidebar {
   position: fixed;
   left: 0; top: var(--tb-h, 38px); bottom: 0;
-  width: 240px;
+  width: var(--sidebar-width);
   display: flex;
   flex-direction: column;
   padding: 20px 14px 16px;
@@ -110,7 +119,6 @@ html[data-fs='true'] .rz-host { display: none; }
   z-index: 30;
   transition: width var(--sy-dur-panel) var(--sy-ease-panel);
 }
-.sidebar.collapsed { width: 64px; }
 
 .sb-head {
   display: flex;
@@ -178,7 +186,7 @@ html[data-fs='true'] .rz-host { display: none; }
 /* ---------- 播放条 ---------- */
 .playbar {
   position: fixed;
-  left: 256px; right: 16px; bottom: 16px;
+  left: calc(var(--sidebar-width) + 16px); right: 16px; bottom: 16px;
   height: 72px;
   border-radius: var(--sy-radius-container);
   display: flex;
@@ -658,9 +666,8 @@ html[data-fs='true'] .rz-host { display: none; }
  * 顶上那颗「折叠」按钮也就变成了点了没反应（状态改了，CSS 不认）。
  * 现在文字常驻，窄窗只收窄宽度与内边距；要不要折叠交给用户自己点。 */
 @media (max-width: 1180px) {
-  .sidebar { width: 208px; }
+  :root { --sidebar-width: 208px; }
   .sb-item { padding-left: 12px; padding-right: 10px; gap: 9px; }
-  .playbar { left: 224px; }
 }
 
 /* 窄窗：播放条左右让位，次要按钮收起（歌词/详情仍可从播放页进入） */

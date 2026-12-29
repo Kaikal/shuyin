@@ -421,7 +421,6 @@ export function PlayBar({ onOpenQueue, queueOpen, onOpenNow, onOpenDetail, onOpe
                看起来就是「下拉框选不到」）。这里必须向上展开 */
             up
             width={200}
-            title="音质：这里显示的是**正在播**的档位。某一档取不到会自动降到下一档，不用你再点一次"
             options={[
               // 当前实际生效的档位不在可用列表里（音源降级到了别的档）也要能显示出来
               ...(p.onlineQuality && !p.onlineQualities.includes(p.onlineQuality)
@@ -441,7 +440,6 @@ export function PlayBar({ onOpenQueue, queueOpen, onOpenNow, onOpenDetail, onOpe
             className="ghost-btn pb-switch"
             onClick={p.switchSource}
             disabled={p.onlineBusy}
-            title="当前音源取不到链接时，换下一个音源再试"
           >
             {p.onlineBusy ? '取链中' : '换源'}
           </button>
@@ -502,7 +500,7 @@ function VolumeControl() {
         className="icon-btn"
         aria-label={p.muted ? '取消静音' : '静音'}
         aria-pressed={p.muted}
-        data-tip={p.muted ? '取消静音' : '音量：拖动或滚轮调节'}
+        data-tip={p.muted ? '取消静音' : '静音'}
         data-tip-pos="up"
         onClick={p.toggleMute}
       >
@@ -669,8 +667,9 @@ export function Sidebar({ page, onNavigate, trackCount, onOpenNow, onOpenLibrary
   onOpenLibrary?(): void
   nowOpen?: boolean
 }) {
-  const [collapsed, setCollapsed] = useState(false)
+  const [deskCollapsed, setDeskCollapsed] = useState(false)
   const shell = useShell()
+  const collapsed = shell === 'desk' && deskCollapsed
   const items: Array<{ id: Page; label: string; icon: React.ReactNode }> = [
     { id: 'home', label: '我的', icon: <IconUser width={17} height={17} /> },
     { id: 'search', label: '在线搜索', icon: <IconSearch width={17} height={17} /> },
@@ -688,7 +687,8 @@ export function Sidebar({ page, onNavigate, trackCount, onOpenNow, onOpenLibrary
       <div className="sb-head">
         <div className="sb-logo">疏音</div>
         <button className="icon-btn" aria-label={collapsed ? '展开侧栏' : '折叠侧栏'}
-          data-tip={collapsed ? '展开侧栏' : '折叠侧栏'} onClick={() => setCollapsed(c => !c)}>
+          aria-expanded={!collapsed}
+          data-tip={collapsed ? '展开侧栏' : '折叠侧栏'} onClick={() => setDeskCollapsed(c => !c)}>
           <IconPanel />
         </button>
       </div>
@@ -730,7 +730,7 @@ export function Sidebar({ page, onNavigate, trackCount, onOpenNow, onOpenLibrary
             aria-current={page === it.id ? 'page' : undefined}
             onClick={() => onNavigate(it.id)}
             aria-label={it.label}
-            data-tip={collapsed && shell === 'desk' ? it.label : undefined}
+            data-tip={collapsed ? it.label : undefined}
           >
             {it.icon}
             <span className="sb-label">{it.label}</span>

@@ -620,7 +620,6 @@ export function SearchPage({ onOpenPlaylist }: Props) {
                     <div
                       key={`${plat}:${row.song.id}`}
                       className={'sr-row' + (live ? ' live' : '') + (livePlaying ? ' playing' : '')}
-                      title={live ? '点一下暂停 / 继续' : '点击播放 · 右键更多操作'}
                       /* 点行就播：不必精确点到右侧那个小三角（双击同样有效）。
                          用户点的是一首歌，不是一行表格。 */
                       onClick={() => { if (consumeLongPress()) return; playSong(row) }}

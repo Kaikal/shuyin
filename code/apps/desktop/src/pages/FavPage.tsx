@@ -123,7 +123,6 @@ export function FavPage({ onBack }: Props) {
               <div
                 key={t.id}
                 className={'sr-row' + (live ? ' live' : '') + (on ? ' selected' : '')}
-                title="点击播放 · 长按多选"
                 onClick={() => {
                   /* 长按进多选后浏览器会补一个 click——不吞掉的话刚勾上的这首立刻被取消 */
                   if (consumeLongPress()) return

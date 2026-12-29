@@ -619,7 +619,6 @@ export function QualitySection() {
           activeId={quality}
           alignEnd
           width={220}
-          title="优先音质：取不到就自动降档 / 换平台，不用手动切"
           options={qualitys.map(q => ({ id: q, name: qualityLabel(q), note: q }))}
           onPick={q => {
             setQuality(q)

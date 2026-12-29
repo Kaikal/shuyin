@@ -381,7 +381,7 @@ export function PlaylistDetailPage({ source, id, name, backLabel = '返回搜索
                 <button
                   className={'ghost-btn sr-mixbtn' + (refreshing ? ' is-busy' : '')}
                   disabled={refreshing}
-                  title="从各平台今天的推荐里重新抽一批"
+                  title="换一批推荐"
                   onClick={() => nextMixSeed()}
                 >
                   <IconRefresh width={13} height={13} /> {refreshing ? '换一批…' : '换一批'}
@@ -508,7 +508,6 @@ export function PlaylistDetailPage({ source, id, name, backLabel = '返回搜索
               <div
                 key={`${sg.id}:${i}`}
                 className={'sr-row' + (live ? ' live' : '') + (on ? ' selected' : '')}
-                title="点击播放 · 长按多选 · ⋯ 更多"
                 onClick={e => { if (consumeLongPress()) return; onRowClick(sg, i, e) }}
                 onTouchStart={() => { touchAt.current = Date.now() }}
                 {...longPressProps(at => {

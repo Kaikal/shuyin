@@ -571,7 +571,6 @@ export function LyricsView({
          */
         touchAction: 'pan-x',
       }}
-      title="滚轮或按住拖动可翻歌词，松手后自动回到当前句"
     >
       <div
         className="lyrics-track"

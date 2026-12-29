@@ -469,7 +469,6 @@ export function LocalPlaylistPage({ id, onBack, onOpenDetail }: Props) {
                     if (!on) { setSel(new Set([t.id])); anchor.current = i }
                     setMenu({ x: e.clientX, y: e.clientY, track: t, index: i })
                   }}
-                  title="单击播放 · 长按多选"
                 >
                   <button
                     className={'cbx plp-cbx' + (on ? ' on' : '')}

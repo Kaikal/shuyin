@@ -527,7 +527,6 @@ function TrackRow({ track, index, playing, checked, selecting, onCheck, onHold, 
       /* 手机上快速点两下「播放」会被当成双击直接跳详情——手指场景不需要双击 */
       onDoubleClick={isCoarsePointer ? undefined : onDetail}
       onContextMenu={e => { e.preventDefault(); onMenu(e) }}
-      title={isCoarsePointer ? '单击播放 · 长按多选' : '单击播放 · 双击查看详情 · 长按多选 · 右键更多操作'}
     >
       <span className="col-check">
         <button

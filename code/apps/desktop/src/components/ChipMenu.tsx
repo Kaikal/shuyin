@@ -134,7 +134,7 @@ export function ChipMenu({
         aria-haspopup="listbox"
         aria-expanded={open}
         onClick={() => setOpen(o => !o)}
-        title={title ?? `${label}：${value}`}
+        title={title}
         disabled={disabled}
       >
         {icon}

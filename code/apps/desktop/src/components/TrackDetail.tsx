@@ -106,7 +106,6 @@ export function TrackDetail({ track: selected, onClose, onPlay, onQueueNext }: P
                 className={'ghost-btn' + (isCurrent ? ' is-current' : '')}
                 onClick={() => onQueueNext(track)}
                 disabled={isCurrent}
-                title={isCurrent ? '这首正在播，不需要排到下一首' : '插到当前曲后面播放'}
               >
                 <IconNext width={13} height={13} /> {isCurrent ? '正在播放' : '下一首播放'}
               </button>

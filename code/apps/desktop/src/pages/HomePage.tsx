@@ -1031,8 +1031,8 @@ export function HomePage({ onOpenLocalPlaylist, onOpenOnlinePlaylist, onOpenLibr
               {tidy ? (
                 <>
                   <span className="home-edit-hint">
-                    {view === 'grid' ? '拖动封面排序 · 点 × 移除' : '拖动右侧手柄排序 · 点 × 移除'}
-                    {platKeys.length > 1 && <span className="he-desk"> · 拖动平台名旁的手柄调整分组</span>}
+                    拖动{view === 'grid' ? '封面' : '手柄'}
+                    {view === 'grid' && platKeys.length > 1 && <span className="he-desk">或分组手柄</span>}排序
                   </span>
                   <button className="ghost-btn home-edit-done" onClick={() => setTidy(false)}>
                     完成
@@ -1040,7 +1040,7 @@ export function HomePage({ onOpenLocalPlaylist, onOpenOnlinePlaylist, onOpenLibr
                 </>
               ) : (
                 (pl.lists.length > 0 || platShown.length > 0 || pl.favs.length > 0) && (
-                  <button className="ghost-btn home-edit-btn" onClick={enterEdit} title="整理歌单：拖动排序、移除">
+                  <button className="ghost-btn home-edit-btn" onClick={enterEdit}>
                     整理
                   </button>
                 )
@@ -1434,7 +1434,7 @@ export function HomePage({ onOpenLocalPlaylist, onOpenOnlinePlaylist, onOpenLibr
                           {tidy && (
                             <button
                               className="card-x" data-nodrag=""
-                              title="从「我的」里移除（平台上的还在）"
+                              title="仅从「我的」移除"
                               aria-label={`移除 ${item.name}`}
                               onClick={e => { e.stopPropagation(); hidePlat(item) }}
                             ><IconClose width={11} height={11} /></button>
@@ -1458,7 +1458,7 @@ export function HomePage({ onOpenLocalPlaylist, onOpenOnlinePlaylist, onOpenLibr
                 {tidy ? (
                   <button className="ghost-btn home-edit-done" onClick={() => setTidy(false)}>完成</button>
                 ) : (
-                  <button className="ghost-btn home-edit-btn" onClick={enterEdit} title="整理歌单：拖动排序、移除">
+                  <button className="ghost-btn home-edit-btn" onClick={enterEdit}>
                     整理
                   </button>
                 )}

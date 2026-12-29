@@ -1293,7 +1293,6 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
           value={p.onlineQuality ? qualityLabel(p.onlineQuality) : (p.onlineBusy ? '取链中' : '—')}
           activeId={p.onlineQuality ?? undefined}
           disabled={p.onlineBusy}
-          title="音质：只列这首歌真实有的档位。某一档取不到时会自动降到下一档，不用你再点一次"
           /* 只列这首歌真有的档位：平台没有的真无损，列出来也是点不动的摆设。
              正在播的那一档如果不在列表里（自动降档 / 换了平台），补一条进去——
              否则下拉里没有任何一项带勾，看着像「音质未知」。 */
@@ -1314,7 +1313,6 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
         label="音效"
         value={fxName}
         activeId={fx.preset}
-        title="音效：三段均衡 + 前置增益，改完立刻生效"
         options={fxOptions}
         onPick={id => { if (id !== 'custom') setFxPreset(id) }}
         width={230}      />
@@ -1331,7 +1329,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
         label="位置"
         value={spectrumPosName(specPos)}
         activeId={specPos}
-        title="频谱摆在哪儿"
+        title="频谱位置"
         options={SPECTRUM_POSITIONS.map(x => ({ id: x.id, name: x.name, desc: x.desc }))}
         onPick={setSpecPos}
         width={256}      />
@@ -1350,7 +1348,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
         label="视图"
         value={vinyl ? '唱片' : '封面'}
         activeId={vinyl ? 'vinyl' : 'cover'}
-        title="播放页封面样式"
+        title="封面样式"
         options={[
           { id: 'vinyl', name: '黑胶唱片', desc: '圆盘 + 唱臂，播放时转动' },
           { id: 'cover', name: '方形封面', desc: '更紧凑' },
@@ -1475,7 +1473,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
   const quick = (
     <div className="imm-tools" role="toolbar" aria-label="播放控制">
       <button className="imm-tool" onClick={toggleFolia} aria-pressed={foliaFx}
-        title={foliaFx ? '歌词动效：开（F 切换）' : '歌词动效：关（F 切换）'}>
+        title={foliaFx ? '关闭动效 (F)' : '开启动效 (F)'}>
         <IconSparkle width={13} height={13} /> <span className="it-lbl">动效</span>
       </button>
       {/* 手机上这颗是「翻到歌词页 / 翻回封面页」（solo 排版只给桌面，见渲染处的注释）；
@@ -1485,7 +1483,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
         aria-pressed={mobile ? pager === 'lyric' : solo}
         title={mobile
           ? (pager === 'lyric' ? '回到封面' : '翻到歌词页')
-          : (solo ? '回到播放页 (L)' : '只留歌词，全屏显示 (L)')}>
+          : (solo ? '回到播放页 (L)' : '全屏歌词 (L)')}>
         <IconLyric width={13} height={13} />
         <span className="it-lbl">{mobile ? (pager === 'lyric' ? '封面' : '歌词页') : (solo ? '播放页' : '全屏歌词')}</span>
       </button>
@@ -1717,10 +1715,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                 <IconShare width={15} height={15} />
               </button>
             )}
-            <TopSettings
-              title="音质 · 音效 · 频谱 · 位置 · 视图"
-              tip="调节 · 音质 / 音效 / 频谱 / 位置 / 视图"
-            >{menus}</TopSettings>
+            <TopSettings title="播放设置">{menus}</TopSettings>
             {/* 音乐桌面 / 全屏：两个都是桌面窗口层面的事。
                 安卓上 musicDesk 是空实现、全屏按钮只是把系统栏再藏一次（=没有全屏），
                 留着的就是「点了没反应」——直接不渲染。
@@ -1734,7 +1729,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                   className="icon-btn imm-icobtn"
                   aria-label={deskOn ? '收起音乐桌面' : '打开音乐桌面'}
                   aria-pressed={deskOn}
-                  data-tip={deskOn ? '收起音乐桌面' : '音乐桌面（可置底当壁纸）'}
+                  data-tip={deskOn ? '收起音乐桌面' : '打开音乐桌面'}
                   onClick={onToggleDesk}
                 >
                   <IconMonitor width={15} height={15} />
@@ -2204,7 +2199,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                   role={!mobile && shellKind !== 'car' ? 'button' : undefined}
                   tabIndex={!mobile && shellKind !== 'car' ? 0 : undefined}
                   aria-label={!mobile && shellKind !== 'car' ? '只看歌词' : undefined}
-                  title={!mobile && shellKind !== 'car' ? '点击只看歌词（再点右上角的「全屏歌词」回来）' : undefined}
+                  title={!mobile && shellKind !== 'car' ? '全屏歌词 (L)' : undefined}
                   onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onArtTap() } }}
                 >
                   <div className="imm-disc-spin">
@@ -2234,7 +2229,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                   role={!mobile && shellKind !== 'car' ? 'button' : undefined}
                   tabIndex={!mobile && shellKind !== 'car' ? 0 : undefined}
                   aria-label={!mobile && shellKind !== 'car' ? '只看歌词' : undefined}
-                  title={!mobile && shellKind !== 'car' ? '点击只看歌词（再点右上角的「全屏歌词」回来）' : undefined}
+                  title={!mobile && shellKind !== 'car' ? '全屏歌词 (L)' : undefined}
                   onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onArtTap() } }}
                 >
                   <Cover track={t} size={300} radius={18} />
@@ -2506,7 +2501,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                     </h1>
                     <p className="imm-head-meta">
                       <span>专辑：{t.album || '—'}</span>
-                      <span title={actual ? `原曲目歌手：${t.artist || '未知'}（这一条来自兜底平台）` : undefined}>
+                      <span title={actual ? `原曲目歌手：${t.artist || '未知'}` : undefined}>
                         歌手：{shownArtist || '未知歌手'}
                       </span>
                       {/* 兜底到的版本连歌名都不一样时也要说清楚，不然「名字」这一栏还是假的 */}

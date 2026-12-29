@@ -9,7 +9,7 @@
    * 大标题和右上角按钮直接顶进标题栏里）+ 顶部频谱（绝对定位的子元素不吃父级 padding）。
    * 取两者较大值，谁在场都避得开。
    */
-  inset: max(var(--sy-sedge-top, 0px), var(--tb-h, 38px)) 0 104px 240px;
+  inset: max(var(--sy-sedge-top, 0px), var(--tb-h, 38px)) 0 104px var(--sidebar-width);
   display: flex;
   flex-direction: column;
   padding: 12px 32px 0;

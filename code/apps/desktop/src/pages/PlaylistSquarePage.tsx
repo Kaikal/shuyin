@@ -563,7 +563,7 @@ export function PlaylistSquarePage({ onOpenPlaylist, onImport, active = true }: 
           <button
             className="ghost-btn sq-refresh"
             disabled={loading}
-            title="重新取一屏（不是在原地重放同一批）"
+            title="换一批歌单"
             onClick={refresh}
           >
             <IconRefresh width={14} height={14} />
