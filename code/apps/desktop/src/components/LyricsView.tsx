@@ -9,14 +9,14 @@
  *   · `align`：整行按居左 / 居中 / 居右贴边——右栏是一整块很宽的区域，
  *     只靠左会让短句缩在左边一小条里。
  *   · `scrollOverflow`：长句**不再缩字号**硬塞，超出就裁掉，等唱到这一句时
- *     随进度横向平移（`--wrap-x`），整句都能看到。没唱到的行仍然用省略号收尾，
+ *     随进度横向平移，整句都能看到。没唱到的行仍然用省略号收尾，
  *     否则满屏都在飘。
  */
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { fmtTime, type LyricsDoc } from '@shuyin/core'
 import { IconRefresh } from './icons'
 import { LyricSearchForm } from './LyricSearchForm'
-import { indexAt, lineSpan, useSmoothTime } from '../lib/smoothClock'
+import { indexAt, lineSpan, paintLyric, useLyricClock, useLyricFrames } from '../lib/smoothClock'
 import { visualWidth } from '../lib/textFit'
 import type { LyricAlign } from '../lib/lyricAlign'
 
@@ -24,6 +24,7 @@ interface Props {
   doc: LyricsDoc | null
   loading: boolean
   currentTime: number
+  playing: boolean
   onSeek?(t: number): void
   /** 在线搜索歌词；带上用户填的歌名 / 歌手（搜索表单里改过的） */
   onSearchOnline?(q: { title: string; artist: string }): void
@@ -40,15 +41,7 @@ interface Props {
   scrollOverflow?: boolean
   /** 行高覆盖（默认沉浸 76 / 普通 42）：手机播放页的歌词窗口矮，用 62 塞下更多句 */
   rowH?: number
-  /**
-   * 这块歌词现在看不看得见（默认 true）。
-   *
-   * 播放页是常驻挂载的：页关着的时候它照样每个位置快照都跟着重渲染，
-   * 而「平滑时钟」还额外开着 30Hz 定时器往上推——不可见的时候纯属白烧，
-   * 主线程被占着，别处动画就跟着掉帧。
-   *
-   * 名字不叫 active：这个组件里 `active` 是「当前句下标」，已经用掉了。
-   */
+  /** 不可见时停掉逐帧绘制。 */
   live?: boolean
 }
 
@@ -76,27 +69,13 @@ function availOf(row: HTMLElement): number {
   const padR = parseFloat(cs.paddingRight) || 0
   return Math.max(80, row.clientWidth - padL - padR)
 }
-/**
- * 染色的「时间提前量」（秒）。
- *
- * `.lyric-text.kara` 上有 40ms 的 `--kara` 线性过渡，它的稳态滞后正好是一个过渡时长，
- * 于是眼睛看到的颜色总比声音晚 40ms。把算进度用的时间往前送 40ms，刚好抵消。
- * 改 CSS 里的过渡时长时，这个数要跟着改。
- */
-const KARA_LAG = 0.04
-
-/**
- * 一行歌词。
- * memo 是必需的：染色每秒要更新 30 次，如果每次都把整首歌词（可能上百行）重建一遍，
- * 长歌词会明显掉帧。现在每帧只有「当前这一行」需要重渲染。
- */
+/** 只在换句或手动跨行时更新行状态。 */
 const LyricRow = memo(function LyricRow({
-  text, time, height, active, shown, kara, timed, fit, isRef, onSeek, movedRef, tapGuard,
+  text, time, height, shown, kara, timed, fit, isRef, onSeek, movedRef, tapGuard,
 }: {
   text: string
   time: number
   height: number
-  active: boolean
   shown: boolean
   kara: boolean
   timed: boolean
@@ -122,10 +101,7 @@ const LyricRow = memo(function LyricRow({
       }}
       onKeyDown={e => { if (e.key === 'Enter' && timed && time >= 0) onSeek?.(time) }}
     >
-      {/* KTV 染色 v3：底层暗色整句 + .kara-fill 强调色同句文字用 clip-path
-          从左往右揭示（见 pages.css）。v2 的滑入方案在 wrap 跑马灯模式下
-          会重影（fill 滑入层与位移中的底层文字叠印），clip-path 不需要
-          裁切祖先、fill 永远对齐，两端兼容；合成器裁切，文字光栅只做一次 */}
+      {/* 两层文字共用同一横移，强调色层只改变裁切范围。 */}
       <span className={'lyric-text' + (kara ? ' kara' : '')}>
         {text}
         {kara && <span className="kara-fill" aria-hidden="true">{text}</span>}
@@ -136,7 +112,7 @@ const LyricRow = memo(function LyricRow({
 })
 
 export function LyricsView({
-  doc, loading, currentTime, onSeek, onSearchOnline, trackTitle, trackArtist, compact, immersive, align, scrollOverflow,
+  doc, loading, currentTime, playing, onSeek, onSearchOnline, trackTitle, trackArtist, compact, immersive, align, scrollOverflow,
   rowH: rowHProp, live = true,
 }: Props) {
   const boxRef = useRef<HTMLDivElement>(null)
@@ -146,12 +122,7 @@ export function LyricsView({
   const [searching, setSearching] = useState(false)
   const rowH = rowHProp ?? (immersive ? ROW_H_IMM : ROW_H)
 
-  /**
-   * 位置快照 250ms 一跳，直接拿它上色会「一顿一顿」并且看起来慢半拍。
-   * 这里插值成 ~30Hz 的连续时间，染色才跟得上耳朵。
-   * （原来 15Hz：33ms 一格配 40ms 过渡才看不出台阶；15Hz 会露馅。）
-   */
-  const smooth = useSmoothTime(currentTime, 30, live)
+  const { clock, time } = useLyricClock(currentTime, playing)
 
   /** 用户额外位移（正值 = 内容下移，即往回看）。**只存 ref、不存 state**：
       每帧 setState 会重渲染整份歌词（上百行），真机上就是「滑动卡卡的」。 */
@@ -198,55 +169,48 @@ export function LyricsView({
     return () => ro.disconnect()
   }, [])
 
-  const active = useMemo(() => {
-    if (!doc || !doc.lines.length) return -1
-    return indexAt(doc.lines, smooth)
-  }, [doc, smooth])
+  const active = doc ? indexAt(doc.lines, time) : -1
 
   /** 前奏里还没有「当前句」时，先把第一句点亮，比整块灰着更像在等歌词 */
   const shown = active >= 0 ? active : (doc && doc.lines.length ? 0 : -1)
 
   const follow = shown >= 0 ? boxH / 2 - (shown * rowH + rowH / 2) : 0
-  const timed = doc?.lines.some(l => l.time >= 0) ?? false
+  const timed = useMemo(() => doc?.lines.some(l => l.time >= 0) ?? false, [doc])
 
-  /**
-   * 当前句横向溢出多少（px）。
-   *
-   * 为什么不按字数估：`visualWidth` 只是近似值（中文 1 字宽、拉丁 0.55），
-   * 估小了最后几个字就永远滚不出来，等于白滚。这里直接量高亮那一行的文字块——
-   * 它在 CSS 里是 `max-width: none` 的自然宽度，减掉可用宽度就是真正要滚的距离。
-   *
-   * 激活行的字号有 200ms 过渡，立刻量到的是「放大前」的宽度，会偏小；
-   * 过渡结束后补量一次，前后两次都只是覆盖同一个 state，不会闪。
-   */
+  // 换行才查找节点和测量宽度。字体加载或窗口改变时由 ResizeObserver 补测。
+  const textRef = useRef<HTMLElement | null>(null)
+  const fillRef = useRef<HTMLElement | null>(null)
   const [ov, setOv] = useState(0)
+  useLayoutEffect(() => () => {
+    // 退场时保持当前句的位置，换句时再清理旧行的横移。
+    if (textRef.current) textRef.current.style.transform = ''
+    textRef.current = null
+    fillRef.current = null
+  }, [active, doc, loading])
   useLayoutEffect(() => {
-    if (!scrollOverflow) { setOv(0); return }
-    const box = boxRef.current
-    const row = box?.querySelector<HTMLElement>('.lyric-line.active')
+    if (!live || loading) return
+    const row = boxRef.current?.querySelector<HTMLElement>('.lyric-line.active')
     const text = row?.querySelector<HTMLElement>('.lyric-text')
-    if (!box || !row || !text) { setOv(0); return }
-    const avail = availOf(row)
-    const read = () => {
-      /* 用 offsetWidth 而不是 getBoundingClientRect：这一行现在可能正被 --wrap-x 平移，
-         外接矩形是平移后的，宽度倒不受影响——但 offsetWidth 更便宜，也不会被 transform 影响 */
-      setOv(Math.max(0, Math.round(text.offsetWidth - avail)))
+    if (!row || !text) return
+    textRef.current = text
+    fillRef.current = text.querySelector('.kara-fill')
+    const measure = () => setOv(scrollOverflow ? Math.max(0, Math.round(text.offsetWidth - availOf(row))) : 0)
+    measure()
+    const ro = new ResizeObserver(measure)
+    if (scrollOverflow) {
+      ro.observe(text)
+      ro.observe(row)
     }
-    read()
-    const t = window.setTimeout(read, 260)
-    return () => window.clearTimeout(t)
-  }, [scrollOverflow, shown, boxW, doc])
+    return () => ro.disconnect()
+  }, [scrollOverflow, active, doc, loading, live])
 
-  /** 长句：随这一句的进度从左往右推，唱完正好露到最后一个字 */
-  let wrapX = 0
-  const curLine = doc && active >= 0 ? doc.lines[active] : null
-  if (scrollOverflow && ov > 0 && curLine && curLine.time >= 0) {
-    const chars = Array.from(curLine.text).length
-    const nx = doc!.lines[active + 1]
-    const span = lineSpan(chars, curLine.time, nx ? nx.time : 0, 0)
-    const p = Math.min(1, Math.max(0, (smooth - curLine.time) / span))
-    wrapX = -ov * p
-  }
+  const cur = doc?.lines[active]
+  const karaOn = !!cur && cur.time >= 0
+  const span = karaOn ? lineSpan(Array.from(cur.text).length, cur.time, doc?.lines[active + 1]?.time ?? 0, 0) : 0
+  useLyricFrames(clock, live && timed && !loading, t => {
+    if (doc && indexAt(doc.lines, t) !== active) return true
+    if (karaOn) paintLyric(fillRef.current, (t - cur.time) / span, textRef.current, ov)
+  })
 
   /*
    * 可翻范围：从「第一行居中」到「最后一行居中」，两端各留 20% 盒高的过滚动。
@@ -391,7 +355,7 @@ export function LyricsView({
    */
   useLayoutEffect(() => {
     paint(clampOffset((frozenFollow.current ?? follow) + dragRef.current))
-  }, [follow, boxH, rowH, doc, clampOffset])
+  }, [follow, boxH, rowH, doc, clampOffset, loading])
 
   const onWheel = (e: React.WheelEvent) => {
     // 紧凑模式（详情面板）里歌词跟着面板滚，不抢滚轮
@@ -502,42 +466,6 @@ export function LyricsView({
   }, [apply, doc, boxH, rowH, onSeek, hold])
 
   /*
-   * KTV 染色（当前句）：整行从左往右被主题色"唱"过去，边界是软的。
-   * 不用逐字换色——逐字换色在 250ms 快照下会一顿一顿，而且边界是硬的；
-   * 连续渐变只改一个自定义属性，浏览器用 @property 过渡，观感是平滑的扫过。
-   *
-   * 注意：这段必须在上面两个条件 return 之前算完（hook 顺序不能变），
-   * 否则「歌词加载完」那一刻 hook 数量变化，React 直接抛 #310。
-   */
-  const cur = doc && active >= 0 ? doc.lines[active] : null
-  let kara = 0
-  if (doc && cur && cur.time >= 0) {
-    const chars = Array.from(cur.text).length
-    const nx = doc.lines[active + 1]
-    const span = lineSpan(chars, cur.time, nx ? nx.time : 0, 0)
-    kara = Math.min(1, Math.max(0, (smooth + KARA_LAG - cur.time) / span))
-  }
-  /** 只有「当前句 + 有时间轴」才染色；无时间轴的歌词整行就是正文色 */
-  const karaOn = active >= 0 && !!cur && cur.time >= 0
-
-  /*
-   * 染色进度直接写到 DOM。
-   *
-   * 为什么不用 React 传值：这个数每 33ms 变一次，一旦出现在 `rows` 的依赖里，
-   * 整份歌词（可能上百行）就得跟着重建，长歌直接掉帧——这也是当初把 `--kara`
-   * 挂在根节点、靠继承让所有行共享的原因。
-   *
-   * 但挂在根节点有个副作用（用户反馈的「换行时先染几个字又退回来」）：
-   * 上一句唱到 1.0，换行那一刻新句继承到的还是 1.0，40ms 过渡把它拉回 0 的过程中
-   * 新句就「亮一下再退掉」。所以现在只写在**当前那一行自己的** `.lyric-text` 上——
-   * 新行没有继承值，天然从 0 起，不会再闪。
-   */
-  useEffect(() => {
-    const el = boxRef.current?.querySelector<HTMLElement>('.lyric-text.kara')
-    if (el) el.style.setProperty('--kara', kara.toFixed(4))
-  }, [kara, active])
-
-  /*
    * 长句不再靠省略号：按可用宽度把字号收下来。
    * 以前是 nowrap + text-overflow: ellipsis——一句 30 字会直接被吃掉半句，
    * 收字号虽然小一点，但整句读得全。参考字号取各场景里最大的那一档，
@@ -568,7 +496,7 @@ export function LyricsView({
   const scrolling = !compact && !!doc && (dragging || refRow >= 0)
   const refLine = refRow >= 0 && doc ? doc.lines[refRow] : null
 
-  /* 行列表本身不随播放进度变化：memo 住，染色靠直接改当前行上的 --kara */
+  /* 行列表不随染色进度重建。 */
   const rows = useMemo(() => (doc ? doc.lines.map((l, i) => (
     <LyricRow
       key={i}
@@ -576,7 +504,6 @@ export function LyricsView({
       time={l.time}
       height={rowH}
       shown={i === shown}
-      active={i === active}
       kara={karaOn && i === active}
       timed={timed}
       fit={fitFor(l.text, i === active ? refActive : refNormal)}
@@ -623,7 +550,7 @@ export function LyricsView({
       ref={boxRef}
       data-dragging={dragging}
       /* 对齐 / 溢出滚动都交给 CSS：`data-align` 决定整行贴哪边，`data-wrap`
-         打开「行内裁切 + 当前句横向平移」（位移量是下面的 --wrap-x） */
+         打开「行内裁切 + 当前句横向平移」 */
       data-align={align}
       data-wrap={scrollOverflow ? 'true' : undefined}
       /* 当前句确实溢出时，整行改成靠左起排：居中会让这句左右都被裁掉，
@@ -635,11 +562,7 @@ export function LyricsView({
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
-      /* 长句横移放根节点（行是 memo 的，只有继承下来的变量在变）。
-         染色进度**不能**放这里：它会被下一行继承走，换行时新句先亮一下再退掉，
-         改成由上面的 effect 直接写在当前那一行上。 */
       style={{
-        ['--wrap-x' as never]: `${wrapX.toFixed(1)}px`,
         /*
          * 纵向手势归 JS 自己算位移，别交给浏览器当滚动——
          * 一旦被判成滚动就会发 pointercancel，拖动直接断在第一步，

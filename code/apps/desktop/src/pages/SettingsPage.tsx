@@ -2,7 +2,7 @@
  * 设置页：主题模式 / 内置+自定义主题卡 / 自定义参数面板（实时预览）/
  * 导入导出 JSON / 减弱动效 / 关于。
  */
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   ACCENT_SWATCHES, BG_PRESETS, BUILTIN_THEMES, MOTION_PRESETS,
   THEME_FILE_EXT, parseThemeFile, serializeTheme, validateTokens, withAlpha,
@@ -26,6 +26,7 @@ import {
 } from '../lib/audioFx'
 import { Modal } from '../components/Modal'
 import { LYRIC_COLORS, lyricColorValue, useLyricColor } from '../lib/lyricsColor'
+import { LYRIC_SCRIPTS } from '../lib/lyricScript'
 import {
   LYRIC_BG_MAX, LYRIC_BG_MIN, LYRIC_FONT_MAX, LYRIC_FONT_MIN, LYRIC_W_MAX, LYRIC_W_MIN, useLyricsLayout,
 } from '../lib/lyricsLayout'
@@ -175,16 +176,8 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
    * 存储只存 id，认不出来的（比如降级包里的旧值）回落到外观。
    */
   const [pane, setPaneState] = useState<SetPane>('look')
-  /**
-   * 这台设备上真的有东西的分类。
-   *
-   * 「界面」只在原生里有内容：安卓是锁屏播放页，桌面是音乐桌面 / 桌面歌词 / 快捷键。
-   * 浏览器预览时两样都没有，把这个分类留着就是个「点进去全白」的死胡同。
-   */
-  const panes = useMemo(
-    () => SET_PANES.filter(x => x.id !== 'shell' || bridge.isAndroid || bridge.isTauri),
-    [],
-  )
+  // 「界面」中的播放页和歌词设置在浏览器里也可用。
+  const panes = SET_PANES
   useEffect(() => {
     void settings.get<string>(KEYS.settingsPane).then(v => {
       if (v && panes.some(x => x.id === v)) setPaneState(v as SetPane)
@@ -1214,6 +1207,17 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
               <button
                 key={id} role="radio" aria-checked={(id === 'vinyl') === vinylView}
                 onClick={() => setVinylView(id === 'vinyl')}
+              >{label}</button>
+            ))}
+          </div>
+        </div>
+        <div className="set-row">
+          <span className="set-label">中文歌词</span>
+          <div className="segmented" role="radiogroup" aria-label="中文歌词">
+            {LYRIC_SCRIPTS.map(({ id, label }) => (
+              <button
+                key={id} type="button" role="radio" aria-checked={p.lyricScript === id}
+                onClick={() => p.setLyricScript(id)}
               >{label}</button>
             ))}
           </div>

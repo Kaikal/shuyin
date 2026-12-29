@@ -93,7 +93,8 @@ export function UpdateDialog({
     }
   }, [start])
 
-  if (!info) return null
+  // 保持 Modal 挂载，让它在 info 被清掉后用最后一帧内容完成退场。
+  if (!info) return <Modal open={false} title="" onClose={onSkip}>{null}</Modal>
 
   const busy = stage === 'downloading'
   const primary: Record<Stage, string> = {

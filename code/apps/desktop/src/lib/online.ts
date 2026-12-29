@@ -1140,6 +1140,14 @@ export interface ResolvedPlay {
  */
 const URL_TTL = 20 * 60 * 1000
 const urlCache = new Map<string, ResolvedPlay & { at: number }>()
+
+/** 原生自行接歌时，只用实际播放的 URL 对应的音源信息。 */
+export function resolvedSource(trackId: string, url: string) {
+  for (const [key, item] of urlCache) {
+    if (key.startsWith(trackId + '|') && item.url === url) return item
+  }
+  return null
+}
 const urlKeyOf = (trackId: string, quality: string) => `${trackId}|${quality}`
 
 /** 「换源」要的是**另一个**音源，不能命中缓存；跳过平台时更不能（缓存里就是那段试听） */
@@ -1280,6 +1288,18 @@ interface CrossFail {
   errors: string[]
 }
 
+/** 按候选歌曲自己的档位起步。只报一档可能是平台漏报，此时仍允许脚本尝试。 */
+function startingQuality(song: SearchSong, requested: string): string {
+  const available = song.qualities
+  if (!available?.length || available.includes(requested)) return requested
+  if (available.length === 1 && sourceManager.qualitysFor(song.source).includes(requested)) return requested
+  const ceiling = QUALITY_CHOICES.indexOf(requested)
+  for (let i = ceiling; i >= 0; i--) {
+    if (available.includes(QUALITY_CHOICES[i])) return QUALITY_CHOICES[i]
+  }
+  return requested
+}
+
 const shortErr = (e: unknown) => {
   const s = e instanceof Error ? e.message : String(e)
   return s.length > 22 ? s.slice(0, 22) + '…' : s
@@ -1304,22 +1324,6 @@ const skipOwnPlatform = (): boolean => {
   }
 }
 
-/**
- * 在原平台之外，找同一首歌并取链。
- *
- * 这是这一版的核心：以前降级链只在**同一个平台**的音源之间换，
- * 遇到「网易云没这首 / 音源只支持酷狗」就必然失败，只能由用户去点「换源」。
- * 现在换来的是「平台」，用户不需要知道音源脚本、也不需要知道平台。
- *
- * **每个平台一条独立流水线**（2026-10 改）：`搜 → 打分 → 取链` 串在自己的 Promise 里，
- * 平台之间 `Promise.any` 竞速，谁先拿出能播的链接用谁。
- *
- * 曾经是「所有平台搜完（Promise.all）→ 挑最高分的 → 再一起取链」。
- * 那个写法看起来更「公平」，实际把**最慢的那次搜索**放到了关键路径上：
- * 网易云 300ms 就回来了，酷我卡到 2 秒，用户就得陪着等满 2 秒才开始取链。
- * 现在谁先搜完谁先取链，互不牵连。挑错的版本由落地校验（时长比对）兜着，
- * 不会再出现「明明搜到了却放的是另一首」。
- */
 /** 从 `online:kg:xxx` 里取平台 */
 function platformOfTrackId(id: string): PlatformSource | null {
   const m = /^online:([a-z]+):/.exec(id)
@@ -1466,8 +1470,9 @@ async function searchElsewhere(
   song: SearchSong,
   quality: string,
   skip: Set<PlatformSource>,
-  bail: () => void = () => {},
+  bail: () => void,
 ): Promise<CrossHit | CrossFail> {
+  const deadline = Date.now() + 7_000
   const target = { name: song.name, singer: song.singer, interval: song.interval }
   const head = `${song.name} ${song.singer[0] ?? ''}`.trim()
   const bare = bareTitle(song.name)
@@ -1497,6 +1502,7 @@ async function searchElsewhere(
   const settled = await Promise.allSettled(
     candidates.map(p => searchOne(p, target, keywords, bail)),
   )
+  bail()
 
   const errors: string[] = []
   const hits: Array<{ platform: PlatformSource; song: SearchSong; score: number }> = []
@@ -1513,31 +1519,53 @@ async function searchElsewhere(
     }
   }
 
-  /* 分数从高到低试；同分时按 FALLBACK_ORDER 的顺序（`sort` 稳定） */
+  /* 同分按平台顺序启动。首选慢时允许第二家并行，低分结果等高分候选失败再用。 */
   hits.sort((a, b) => b.score - a.score)
-  /*
-   * 只试前三条：后面的基本是「同名不同歌」，白花几秒不值得。
-   * 每条再给 5 秒预算、整体不超过 12 秒——兜底这条路已经比用户点的慢了，
-   * 再让它把三条都等满超时，就是「转圈半分钟然后说没音源」。
-   */
-  const t0 = Date.now()
-  for (const h of hits.slice(0, 3)) {
-    bail()
-    if (Date.now() - t0 > 12_000) break
+  const top = hits.slice(0, 3)
+  type Attempt = { index: number; hit?: CrossHit }
+  const pending = new Map<number, Promise<Attempt>>()
+  let next = 0
+  let best: CrossHit | undefined
+  const fetchHit = async (index: number, budgetMs: number): Promise<Attempt> => {
+    const h = top[index]
     try {
-      // 换平台后时长可能不同，校验要按**这条**的时长算
-      const r = await sourceManager.getMusicUrl(h.platform, h.song.raw, quality, {
+      const r = await sourceManager.getMusicUrl(h.platform, h.song.raw, startingQuality(h.song, quality), {
         expectDuration: h.song.interval || song.interval || 0,
         expectTitle: h.song.name,
-        budgetMs: 5_000,
+        budgetMs,
+        bail: () => {
+          bail()
+          if (best && best.score >= h.score) throw new LaneSkipped()
+        },
       })
-      return { platform: h.platform, matched: h.song, score: h.score, ...r }
+      return { index, hit: { platform: h.platform, matched: h.song, score: h.score, ...r } }
     } catch (e) {
-      if (e instanceof StaleResolve) throw e
-      errors.push(`${PLATFORM_NAMES[h.platform]}${shortErr(e)}`)
+      errors.unshift(`${PLATFORM_NAMES[h.platform]}${shortErr(e)}`)
+      return { index }
     }
   }
 
+  // 搜索和取链共用 7 秒。把剩余时间传到音源层，避免外层已超时，内层还在换平台。
+  while (pending.size || next < top.length) {
+    bail()
+    const left = deadline - Date.now()
+    if (left <= 0) break
+    if (!best && next < top.length && pending.size < 2) {
+      pending.set(next, fetchHit(next, Math.min(left, 5_000)))
+      next++
+    }
+    const waits: Array<Promise<Attempt | void>> = [...pending.values()]
+    if (!best && next < top.length && pending.size < 2) waits.push(sleep(Math.min(600, left / 3)))
+    const done = await Promise.race(waits)
+    bail()
+    if (!done) continue
+    pending.delete(done.index)
+    if (done.hit && (!best || done.hit.score > best.score)) best = done.hit
+    const score = best?.score
+    if (score !== undefined && ![...pending.keys()].some(i => top[i].score > score)) break
+  }
+  if (best) return best
+  if (top.length && Date.now() >= deadline) return { errors: ['兜底平台取播放地址超时'] }
   const merged = [...new Set(errors)]
   return { errors: merged.length ? merged : ['取链失败'] }
 }
@@ -1866,39 +1894,7 @@ export async function resolvePlayUrl(
   const requested = opts.quality ?? (await getPreferredQuality())
   bail()
 
-  /*
-   * 档位纠正：这首歌**实际没有**这一档时，落到它真有的最高档。
-   *
-   * 平台声明的档位（`song.qualities`）比音源声明准得多。走到这里还带着一个不存在的档位，
-   * 常见于两种情况：菜单是上一首渲染的、或者用户在设置里选了「无损」但这首只有 320k。
-   * 不纠正的话，降级链会白试一遍再往下掉，用户等的那两秒纯属浪费。
-   * 注意只纠正**本平台**这一轮；跨平台兜底那一轮用原始请求档位（那个平台可能真有）。
-   */
-  let ownQuality = requested
-  if (song.qualities?.length && !song.qualities.includes(ownQuality)) {
-    /*
-     * 平台说「这首歌没有这一档」时，还得再看一眼音源脚本。
-     *
-     * 平台声明来自搜索接口的 `HQFileHash` / `FORMATS` 这类字段，接口一降级
-     * （风控、老版本通道）这些字段就整体缺失，声明里只剩 128k；而脚本手里
-     * 有 hash，照样能取到 320k。以前这里只认平台声明，于是用户在设置里
-     * 选了超清也会被这里悄悄打回标准——「音质只显示标准」的另一半原因。
-     *
-     * 脚本声明了就先按用户的档位试一次：真取不到还有降级链，落到能取的那档
-     * 并提示一句，比连试都不试强。
-     */
-    const srcCanDo = sourceManager.qualitysFor(song.source).includes(ownQuality)
-    /*
-     * 但只信「平台明显没报全」的那种情况：声明里只有一档（典型就是只剩 128k），
-     * 说明接口字段整体缺失。平台报了两档以上时它的声明就是真值——
-     * 那时还塞高档进去，等于每首都白等一轮注定失败的取链。
-     */
-    const trustScript = song.qualities.length <= 1 && srcCanDo
-    if (!trustScript) {
-      const usable = QUALITY_CHOICES.filter(q => song.qualities!.includes(q))
-      if (usable.length) ownQuality = usable[usable.length - 1]
-    }
-  }
+  const ownQuality = startingQuality(song, requested)
 
   const key = urlKeyOf(track.id, requested)
   if (canReuse(opts)) {
@@ -1956,6 +1952,10 @@ export async function resolvePlayUrl(
    */
   const lanes: Array<Promise<LaneWin>> = []
   let settled = false
+  const checkActive = () => {
+    if (settled) throw new LaneSkipped()
+    bail()
+  }
 
   /* 到这一步还没被顶掉，才值得为它开泳道 */
   bail()
@@ -1988,15 +1988,17 @@ export async function resolvePlayUrl(
     lanes.push(asMain((async (): Promise<LaneWin> => {
       bail()
       try {
-        const r = await sourceManager.getMusicUrl(known.source, known.raw, requested, {
+        const r = await sourceManager.getMusicUrl(known.source, known.raw, startingQuality(known, requested), {
+          bail: checkActive,
           exclude: opts.exclude,
           expectDuration: known.interval || wantDur,
           expectTitle: known.name,
         })
         return { kind: 'known', r, platform: known.source, dur: known.interval || wantDur }
       } catch (e) {
-        // 兜底记录过期了：删掉，不影响别的泳道
-        subs.delete(track.id)
+        // 已被其他平台或下一首顶掉的请求不能清掉新记下的版本。
+        checkActive()
+        if (subs.get(track.id) === known) subs.delete(track.id)
         throw e
       }
     })()))
@@ -2007,6 +2009,7 @@ export async function resolvePlayUrl(
     lanes.push(asMain((async (): Promise<LaneWin> => {
       bail()
       const r = await sourceManager.getMusicUrl(song.source, song.raw, ownQuality, {
+        bail: checkActive,
         exclude: opts.exclude,
         sourceId: opts.sourceId,
         expectDuration: wantDur,
@@ -2019,24 +2022,10 @@ export async function resolvePlayUrl(
   /* 泳道 3：其它平台找同一首歌（延迟起跑；主泳道全灭则立刻上场） */
   lanes.push((async (): Promise<LaneWin> => {
     if (pendingMains > 0) await Promise.race([sleep(HEDGE_MS), mainsFailed])
-    // 已经有泳道出结果了：这轮搜索直接不发
-    if (settled) throw new LaneSkipped()
-    /* 延迟起跑的这 700ms 里用户可能已经切走了：那这轮搜索根本不用发 */
-    bail()
+    checkActive()
     const skipSet = new Set<PlatformSource>([song.source])
     if (opts.skipPlatform) skipSet.add(opts.skipPlatform)
-    /*
-     * 这条泳道自己也有总预算（9 秒）。
-     *
-     * 它内部是「5 个平台并行搜 → 排序 → 最多 3 条依次取链」，每一步都有超时，
-     * 乘起来可以到十几秒。而 `Promise.any` 要等**所有**泳道都失败才会报错，
-     * 于是用户就得陪着这条最长的路走完——实测 17 秒才弹「没有音源」。
-     * 到点就收，把失败时间压到 10 秒内：快速失败之后用户才愿意点「重试 / 换源」。
-     */
-    const alt = await Promise.race([
-      searchElsewhere(song, requested, skipSet, bail),
-      sleep(7_000).then((): CrossFail => ({ errors: ['兜底平台搜索超时'] })),
-    ])
+    const alt = await searchElsewhere(song, requested, skipSet, checkActive)
     if (!('platform' in alt)) {
       throw new Error(alt.errors.slice(0, 2).join('；') || '没有同名版本')
     }
@@ -2051,7 +2040,8 @@ export async function resolvePlayUrl(
     if (alt.score < EARLY_MIN && pendingMains > 0) {
       await Promise.race([mainsFailed, sleep(6_000)])
       if (settled) throw new LaneSkipped()
-    }    return { kind: 'alt', hit: alt, platform: alt.platform, dur: alt.matched.interval || wantDur }
+    }
+    return { kind: 'alt', hit: alt, platform: alt.platform, dur: alt.matched.interval || wantDur }
   })())
 
   let win: LaneWin
@@ -2086,7 +2076,8 @@ export async function resolvePlayUrl(
          */
         const left = 11_000 - (Date.now() - t0)
         if (left < 2_000) throw new Error('skip')
-        const soft = await sourceManager.getMusicUrl(song.source, song.raw, ownQuality, {
+        const retry = await sourceManager.getMusicUrl(song.source, song.raw, ownQuality, {
+          bail: checkActive,
           exclude: opts.exclude,
           sourceId: opts.sourceId,
           expectDuration: wantDur,
@@ -2094,11 +2085,13 @@ export async function resolvePlayUrl(
           allowUnverified: true,
           budgetMs: Math.min(6_000, left),
         })
-        if (soft.unverified) {
-          settled = true
-          return build(soft, song.source, { switched: false, fresh: false, duration: wantDur })
-        }
-      } catch {
+        // allowUnverified 允许软校验兜底，重试直接通过校验的地址同样有效。
+        bail()
+        settled = true
+        subs.delete(track.id)
+        return build(retry, song.source, { switched: false, fresh: false, duration: wantDur })
+      } catch (err) {
+        if (err instanceof StaleResolve) throw err
         /* 连宽松兜底都没有：按原来的原因报错 */
       }
     }
@@ -2106,6 +2099,7 @@ export async function resolvePlayUrl(
   }
   // 赢了就把闸门关上：还在路上的兜底搜索看到这个标记就不再发请求
   settled = true
+  bail()
 
   if (win.kind === 'alt') {
     /*

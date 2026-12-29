@@ -9,6 +9,7 @@ import { fmtTime, type LocalTrack } from '@shuyin/core'
 import { Cover } from './Cover'
 import { bridge } from '../lib/bridge'
 import { isIOS } from '../lib/shellMode'
+import { useExitPresence } from '../lib/useExitPresence'
 import { usePlayer } from '../lib/PlayerProvider'
 import { qualityLabel } from '../lib/online'
 import { IconClose, IconFolder, IconNext, IconPause, IconPlay } from './icons'
@@ -18,8 +19,6 @@ interface Props {
   onClose(): void
   onPlay(track: LocalTrack): void
   onQueueNext(track: LocalTrack): void
-  currentTime: number
-  onSeek(t: number): void
 }
 
 function fmtBytes(n: number): string {
@@ -36,14 +35,16 @@ const PLATFORM_LABEL: Record<string, string> = {
   kg: '酷狗',
 }
 
-export function TrackDetail({ track, onClose, onPlay, onQueueNext }: Props) {
+export function TrackDetail({ track: selected, onClose, onPlay, onQueueNext }: Props) {
   const p = usePlayer()
+  const { view: track, onTransitionEnd } = useExitPresence(!!selected, selected)
   const online = track?.id.startsWith('online:') ?? false
   const platform = online ? (track!.id.split(':')[1] ?? '') : ''
   const isCurrent = !!track && p.current?.id === track.id
 
   return (
-    <aside className={'detail-panel' + (track ? ' open' : '')} aria-hidden={!track} aria-label="歌曲详情">
+    <aside className={'detail-panel' + (selected ? ' open' : '')} aria-hidden={!selected}
+      inert={!selected} onTransitionEnd={onTransitionEnd} aria-label="歌曲详情">
       {track && (
         <>
           <div className="detail-head">

@@ -37,6 +37,9 @@ importers:
       '@tauri-apps/plugin-store':
         specifier: ^2.1.0
         version: 2.5.0
+      opencc-js:
+        specifier: ^1.4.2
+        version: 1.4.2
       qrcode-generator:
         specifier: ^2.0.4
         version: 2.0.4
@@ -847,6 +850,9 @@ packages:
   object-inspect@1.13.4:
     resolution: {integrity: sha512-W67iLl4J2EXEGTbfeHCffrjDfitvLANg0UlX3wFUUSTx92KXRFegMHUVgSqE+wvhAbi4WqjGg9czysTV2Epbew==}
     engines: {node: '>= 0.4'}
+
+  opencc-js@1.4.2:
+    resolution: {integrity: sha512-EdcspgdROiCCZDM+jZR6Pa670xW+EW2QhctPBQ8gRjg6lrx4IHEl+2s+kt5izk/TkxVRgdWuFgaGkaEdIUfdaw==}
 
   picocolors@1.1.1:
     resolution: {integrity: sha512-xceH2snhtb5M9liqDsmEw56le376mTZkEX/jEb/RxNFyegNul7eNslCXP9FDj/Lcu0X8KEyMceP2ntpaHrDEVA==}
@@ -1700,6 +1706,8 @@ snapshots:
 
   object-inspect@1.13.4:
     optional: true
+
+  opencc-js@1.4.2: {}
 
   picocolors@1.1.1: {}
 

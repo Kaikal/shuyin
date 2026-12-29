@@ -76,6 +76,14 @@ rquickjs = "0.9"
 # feature 不跨 target 合并，所以桌面拿到的仍是预生成绑定。
 [target.'cfg(target_os = "ios")'.dependencies]
 rquickjs = { version = "0.9", features = ["bindgen"] }
+# WebView 在后台停掉时，原生自己读缓存和取词，沿用前端的 OpenCC 方案。
+ferrous-opencc = "0.4"
+unicode-script = "0.5"
+
+[dev-dependencies]
+# 非 iOS 主机也能验证后台歌词处理。
+ferrous-opencc = "0.4"
+unicode-script = "0.5"
 
 # Windows 专属 API（注意：必须放在文件末尾——TOML 的 target 小节会吞掉
 # 其后所有依赖，之前就是被吞导致 macOS 构建缺插件权限）

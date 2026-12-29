@@ -14,6 +14,7 @@
  *     选项一半在屏幕外面（2026-11-21 用户反馈），各调用点自己猜 `up` / `alignEnd`
  *     猜不准，现在统一在这里量。
  */
+import { useExitPresence } from '../lib/useExitPresence'
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { IconCheck, IconChevronDown } from './icons'
 
@@ -64,22 +65,9 @@ export function ChipMenu({
   /** 避让结果：方向 + 高度上限。打开时量一次，关掉就回到调用点的初始猜测 */
   const [fit, setFit] = useState<Fit>({ up: !!up, end: !!alignEnd, maxH: POP_MAX })
 
-  /*
-   * 退场留白：列表是「小浮层」这一档，110ms 就够。
-   * 直接 `open && …` 的话点完选项面板是瞬间消失的，和进场那 120ms 不对称，
-   * 看着像「闪了一下」。
-   */
-  const [shown, setShown] = useState(false)
-  useEffect(() => {
-    if (open) { setShown(true); return }
-    const t = window.setTimeout(() => setShown(false), 130)
-    return () => window.clearTimeout(t)
-  }, [open])
-
-  /* 关掉后恢复初始猜测，下次打开重新量 */
-  useEffect(() => {
-    if (!open) setFit({ up: !!up, end: !!alignEnd, maxH: POP_MAX })
-  }, [open, up, alignEnd])
+  // 退出时保留实际翻转方向和限高，否则靠近窗口边缘的菜单会跳到另一侧。
+  const { view, onTransitionEnd } = useExitPresence(open, { fit, options, activeId })
+  const placement = view?.fit ?? fit
 
   /*
    * 打开那一刻量一次可用空间（useLayoutEffect：改状态发生在绘制前，不会闪）。
@@ -140,7 +128,7 @@ export function ChipMenu({
   }, [open])
 
   return (
-    <div className={'chip-menu' + (fit.end ? ' end' : '') + (fit.up ? ' up' : '')} ref={rootRef}>
+    <div className={'chip-menu' + (placement.end ? ' end' : '') + (placement.up ? ' up' : '')} ref={rootRef}>
       <button
         className={'imm-chip chip-menu-btn' + (open ? ' on' : '')}
         aria-haspopup="listbox"
@@ -155,17 +143,19 @@ export function ChipMenu({
         <IconChevronDown width={11} height={11} />
       </button>
 
-      {shown && (
+      {view && (
         <div
           className="chip-pop"
           role="listbox"
           aria-label={label}
           ref={popRef}
-          style={{ minWidth: width, maxHeight: fit.maxH }}
+          style={{ minWidth: width, maxHeight: placement.maxH }}
+          inert={!open}
+          onTransitionEnd={onTransitionEnd}
           data-closing={open ? undefined : 'true'}
         >
-          {options.map(o => {
-            const on = o.id === activeId
+          {view.options.map(o => {
+            const on = o.id === view.activeId
             return (
               <button
                 key={o.id}

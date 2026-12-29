@@ -7,7 +7,8 @@
  *
  * 交互：Esc 关闭、点遮罩关闭、打开时把焦点收进来、关闭后还给原来的元素。
  */
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef } from 'react'
+import { useExitPresence } from '../lib/useExitPresence'
 import { IconClose } from './icons'
 
 interface Props {
@@ -29,7 +30,10 @@ interface Props {
   dismissible?: boolean
 }
 
-export function Modal({ open, title, hint, onClose, children, footer, width = 460, dismissible = true }: Props) {
+export function Modal(props: Props) {
+  const { open, onClose } = props
+  const { view, onTransitionEnd } = useExitPresence(open, props)
+  const { title, hint, children, footer, width = 460, dismissible = true } = view ?? props
   const cardRef = useRef<HTMLDivElement>(null)
   /**
    * 最新一次的 onClose。调用方基本都是内联箭头函数，每次渲染都是新引用；
@@ -43,20 +47,6 @@ export function Modal({ open, title, hint, onClose, children, footer, width = 46
   /** `dismissible` 同理：Esc 监听只在 open 时挂一次，用 ref 读最新值 */
   const dismissRef = useRef(dismissible)
   dismissRef.current = dismissible
-
-  /**
-   * 退场留白：`open` 已经变 false 了还留它 200ms，让动画把卡片收回去。
-   *
-   * 以前这里是 `if (!open) return null`——弹窗一亮一灭都是硬切，
-   * 用户说的「弹窗没有动画，很僵硬」主要就是指关上这一下：
-   * 进场有 modal-rise，退场是瞬间消失，反而更刺眼。
-   */
-  const [shown, setShown] = useState(open)
-  useEffect(() => {
-    if (open) { setShown(true); return }
-    const t = window.setTimeout(() => setShown(false), 200)
-    return () => window.clearTimeout(t)
-  }, [open])
 
   useEffect(() => {
     if (!open) return
@@ -104,13 +94,15 @@ export function Modal({ open, title, hint, onClose, children, footer, width = 46
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
 
-  if (!shown) return null
+  if (!view) return null
 
   return (
     <div
       className="modal-scrim"
       role="presentation"
-      /* 退场这一帧只负责放动画：遮罩立刻不吃点击，否则关掉后 200ms 里点哪都没反应 */
+      inert={!open}
+      onTransitionEnd={onTransitionEnd}
+      /* 退场这一帧只负责放动画：遮罩立刻不吃点击，否则退场过程中点哪都没反应 */
       data-closing={open ? undefined : 'true'}
       aria-hidden={open ? undefined : true}
       onPointerDown={e => { if (open && dismissible && e.target === e.currentTarget) onClose() }}

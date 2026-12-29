@@ -10,6 +10,7 @@ import { Modal } from './Modal'
 
 export function ConfirmHost() {
   const [queue, setQueue] = useState<ConfirmRequest[]>([])
+  const [checkedId, setCheckedId] = useState<number | null>(null)
   useEffect(() => subscribeConfirm(setQueue), [])
 
   const cur = queue[0] ?? null
@@ -25,7 +26,8 @@ export function ConfirmHost() {
   const view = cur ?? last
   if (!view) return null
 
-  const close = (ok: boolean) => { if (cur) settleConfirm(cur.id, ok) }
+  const checked = checkedId === view.id
+  const close = (ok: boolean) => { if (cur) settleConfirm(cur.id, ok, checked) }
 
   return (
     <Modal
@@ -39,13 +41,20 @@ export function ConfirmHost() {
           <button className="ghost-btn" onClick={() => close(false)}>
             {view.cancelText || '取消'}
           </button>
-          <button className={view.danger ? 'primary-btn danger' : 'primary-btn'} onClick={() => close(true)}>
-            {view.confirmText || '确定'}
+          <button className={view.danger || checked ? 'primary-btn danger' : 'primary-btn'} onClick={() => close(true)}>
+            {checked ? '移除并删除文件' : view.confirmText || '确定'}
           </button>
         </>
       }
     >
       {view.message && <p className="confirm-msg">{view.message}</p>}
+      {!!view.fileCount && (
+        <label className="confirm-delete-files">
+          <input type="checkbox" checked={checked}
+            onChange={e => setCheckedId(e.target.checked ? view.id : null)} />
+          同时删除 {view.fileCount} 个本地文件（不可恢复）
+        </label>
+      )}
     </Modal>
   )
 }

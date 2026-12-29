@@ -24,7 +24,8 @@ export interface ConfirmOptions {
 
 export interface ConfirmRequest extends ConfirmOptions {
   id: number
-  resolve(ok: boolean): void
+  fileCount?: number
+  resolve(result: boolean | 'delete'): void
 }
 
 let queue: ConfirmRequest[] = []
@@ -34,10 +35,19 @@ let nextId = 1
 const emit = () => { for (const fn of subs) fn(queue) }
 
 /** 弹一个确认框，等用户点。点遮罩 / Esc / 取消都算 false */
-export function confirm(opts: ConfirmOptions | string): Promise<boolean> {
+export async function confirm(opts: ConfirmOptions | string): Promise<boolean> {
   const o: ConfirmOptions = typeof opts === 'string' ? { title: opts } : opts
-  return new Promise<boolean>(resolve => {
-    queue = [...queue, { ...o, id: nextId++, resolve }]
+  return (await ask(o)) === true
+}
+
+/** false 取消，true 仅移除，只有用户主动勾选并确认才会返回 delete。 */
+export function confirmRemoval(title: string, message: string, fileCount: number) {
+  return ask({ title, message, fileCount, confirmText: fileCount ? '仅移除' : '移除' })
+}
+
+function ask(opts: ConfirmOptions & { fileCount?: number }) {
+  return new Promise<boolean | 'delete'>(resolve => {
+    queue = [...queue, { ...opts, id: nextId++, resolve }]
     emit()
   })
 }
@@ -49,10 +59,10 @@ export function subscribeConfirm(fn: (q: ConfirmRequest[]) => void): () => void 
 }
 
 /** 收尾：把这一条从队列里拿掉并回结果（宿主组件调用） */
-export function settleConfirm(id: number, ok: boolean) {
+export function settleConfirm(id: number, ok: boolean, deleteFiles = false) {
   const req = queue.find(r => r.id === id)
   if (!req) return
   queue = queue.filter(r => r.id !== id)
   emit()
-  req.resolve(ok)
+  req.resolve(ok && deleteFiles && req.fileCount ? 'delete' : ok)
 }

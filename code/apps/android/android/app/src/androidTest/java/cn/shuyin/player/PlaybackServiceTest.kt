@@ -8,8 +8,12 @@ import android.test.InstrumentationTestCase
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.SocketException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.concurrent.thread
 
 /** 让真实的服务和 ExoPlayer 在没有 WebView 的情况下接歌，使用临时静音 PCM。 */
 class PlaybackServiceTest : InstrumentationTestCase() {
@@ -58,6 +62,65 @@ class PlaybackServiceTest : InstrumentationTestCase() {
         awaitState("resume new") { it.optBoolean("playing") && it.optInt("index") == 8 }
         awaitState("natural end") { it.optString("endReason") == "natural" }
         assertEquals(8, PlaybackService.snapshot.getInt("index"))
+    }
+
+    fun testSameIndexFromAnotherSourceDiscardsOldQueue() {
+        send(PlaybackService.ACT_PLAY_FILE, index = 7)
+        awaitState("start") { it.optInt("index") == 7 && it.optBoolean("playing") }
+        val stale = JSONArray()
+            .put(JSONObject().put("index", 4).put("path", wav.absolutePath + ".old"))
+            .put(JSONObject().put("index", 1).put("path", wav.absolutePath))
+        checkNotNull(PlaybackService.instance).setPrefetch(stale, 7)
+        send(PlaybackService.ACT_PLAY_FILE, index = 4)
+        awaitState("switch") { it.optInt("index") == 4 && it.optBoolean("playing") }
+        awaitState("natural end") { it.optString("endReason") == "natural" }
+        val state = PlaybackService.snapshot
+        assertEquals(4, state.getInt("index"))
+        assertEquals(0, state.getInt("pf"))
+        assertFalse(state.getBoolean("playing"))
+    }
+
+    fun testShuffleAfterManualSkipUsesStreamThenFile() {
+        // 只在模拟器回环地址提供临时静音 WAV，验证 ExoPlayer 的实际输入。
+        val server = ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))
+        val url = "http://127.0.0.1:${server.localPort}/track.wav"
+        val responder = thread(isDaemon = true) {
+            try {
+                while (!server.isClosed) server.accept().use { socket ->
+                    socket.soTimeout = 3000
+                    val request = socket.getInputStream().bufferedReader()
+                    while (!request.readLine().isNullOrEmpty()) { /* 读完请求头 */ }
+                    val out = socket.getOutputStream()
+                    out.write(("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n" +
+                        "Content-Length: ${wav.length()}\r\nConnection: close\r\n\r\n").toByteArray())
+                    wav.inputStream().use { it.copyTo(out) }
+                }
+            } catch (e: SocketException) {
+                if (!server.isClosed) throw e
+            }
+        }
+        try {
+            send(PlaybackService.ACT_PLAY_FILE, index = 7)
+            awaitState("start") { it.optInt("index") == 7 && it.optBoolean("playing") }
+            val items = JSONArray()
+                .put(JSONObject().put("index", 4).put("path", wav.absolutePath))
+                .put(JSONObject().put("index", 1).put("url", url))
+                .put(JSONObject().put("index", 6).put("path", wav.absolutePath))
+            checkNotNull(PlaybackService.instance).setPrefetch(items, 7)
+            send(PlaybackService.ACT_PLAY_FILE, index = 4)
+            awaitState("manual") { it.optInt("index") == 4 && it.optBoolean("playing") }
+            awaitState("stream") { it.optInt("index") == 1 && it.optBoolean("playing") }
+            assertEquals(url, PlaybackService.snapshot.getString("track_url"))
+            assertTrue(PlaybackService.snapshot.isNull("track_path"))
+            assertEquals(1, PlaybackService.snapshot.getInt("auto"))
+            awaitState("file") { it.optInt("index") == 6 && it.optBoolean("playing") }
+            assertTrue(PlaybackService.snapshot.isNull("track_url"))
+            assertEquals(wav.absolutePath, PlaybackService.snapshot.getString("track_path"))
+            assertEquals(0, PlaybackService.snapshot.getInt("pf"))
+        } finally {
+            server.close()
+            responder.join(3500)
+        }
     }
 
     fun testResumeAndAdvanceThenStopAtTrackEnd() {

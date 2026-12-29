@@ -611,19 +611,19 @@ html[data-fs='true'] .rz-host { display: none; }
   background: var(--sy-bg-elevated-a97);
   border: 1px solid var(--sy-surface-border);
   box-shadow: 0 18px 46px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-  animation: ctx-in var(--sy-dur-pop, 150ms) var(--sy-ease-soft);
+  opacity: 1;
+  transition: opacity var(--sy-dur-pop, 150ms) var(--sy-ease-soft),
+              transform var(--sy-dur-pop, 150ms) var(--sy-ease-soft);
 }
-@keyframes ctx-in { from { opacity: 0; transform: translateY(-4px) scale(0.98); } }
-/*
- * 退场（110ms）：菜单是「小浮层」这一档，比弹窗还短。
- * 关掉时整个元素会立刻被卸载，所以动画靠 `forwards` 停在终点，
- * 由组件延时 120ms 再真正移除。
- */
 .ctx-menu[data-closing='true'] {
-  animation: ctx-out 110ms var(--sy-ease-soft) forwards;
+  opacity: 0;
+  transform: translateY(-3px);
+  transition-duration: 110ms;
   pointer-events: none;
 }
-@keyframes ctx-out { to { opacity: 0; transform: translateY(-3px) scale(0.985); } }
+@starting-style {
+  .ctx-menu { opacity: 0; transform: translateY(-4px); }
+}
 .ctx-item {
   appearance: none;
   width: 100%;

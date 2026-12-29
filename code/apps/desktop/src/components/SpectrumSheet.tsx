@@ -9,7 +9,8 @@
  * 竖屏小屏上贴边光带既挡手又和唱片外圈重复，改成播放页内的三个位置
  * （封面外圈 / 页面底部 / 页面顶部，见 lib/spectrumPos 的 MOBILE_SPEC_POSITIONS）。
  */
-import { useEffect, useState } from 'react'
+import { useEffect } from 'react'
+import { useExitPresence } from '../lib/useExitPresence'
 import { IconCheck, IconClose } from './icons'
 import { SPECTRUM_STYLES, spectrumStyleName, useSpectrumStyle } from '../lib/spectrumStyle'
 import { MOBILE_SPEC_POSITIONS, mobileSpecPosName, useMobileSpecPos } from '../lib/spectrumPos'
@@ -19,14 +20,7 @@ export function SpectrumSheet({ open, onClose }: { open: boolean; onClose(): voi
   const [specStyle, setSpecStyle] = useSpectrumStyle()
   const [specPos, setSpecPos] = useMobileSpecPos()
   const [specOn, setSpecOn] = useSpectrumOn()
-  /* 关闭时先把动画放完再卸载：直接 return null 会「啪」一下消失 */
-  const [shown, setShown] = useState(open)
-
-  useEffect(() => {
-    if (open) { setShown(true); return }
-    const t = window.setTimeout(() => setShown(false), 200)
-    return () => window.clearTimeout(t)
-  }, [open])
+  const { view: shown, onTransitionEnd } = useExitPresence(open, true)
 
   useEffect(() => {
     if (!open) return
@@ -38,7 +32,8 @@ export function SpectrumSheet({ open, onClose }: { open: boolean; onClose(): voi
   if (!shown) return null
 
   return (
-    <div className={'sheet-scrim spx-scrim' + (open ? ' open' : '')} onClick={onClose}>
+    <div className={'sheet-scrim spx-scrim' + (open ? ' open' : '')} onClick={onClose}
+      inert={!open} onTransitionEnd={onTransitionEnd}>
       <div
         className={'sheet spx' + (open ? ' open' : '')}
         role="dialog"

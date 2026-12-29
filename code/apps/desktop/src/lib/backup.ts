@@ -48,6 +48,7 @@ const BACKUP_KEYS: string[] = [
   KEYS.hotkeysMedia,
   KEYS.hotkeysMap,
   KEYS.lyricAlign,
+  KEYS.lyricScript,
   KEYS.lyricsLook,
   KEYS.lyricsFont,
   KEYS.lyricsWidth,

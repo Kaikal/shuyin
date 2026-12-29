@@ -333,17 +333,11 @@ html[data-reduced-motion='true'] .imm[data-out='true'] { animation-duration: 140
   padding: 6px;
   border-radius: 14px;
   border: 1px solid var(--sy-surface-border);
-  background: var(--sy-chip-bg-hover);
-  backdrop-filter: blur(18px);
+  background: var(--sy-bg-elevated);
   box-shadow: 0 18px 40px rgba(0, 0, 0, 0.42);
   display: flex;
   flex-direction: column;
   gap: 2px;
-  animation: chip-pop-in 120ms var(--sy-ease-soft);
-}
-.imm-setpanel[data-closing='true'] {
-  animation: chip-pop-out 110ms var(--sy-ease-soft) forwards;
-  pointer-events: none;
 }
 /* 行：面板里复用 ChipMenu，把芯片压成整行的样子 */
 .imm-setpanel .chip-menu { display: block; }
@@ -387,44 +381,36 @@ html[data-reduced-motion='true'] .imm[data-out='true'] { animation-duration: 140
   padding: 6px;
   border-radius: 14px;
   border: 1px solid var(--sy-surface-border);
-  background: var(--sy-chip-bg-hover);
-  backdrop-filter: blur(18px);
+  background: var(--sy-bg-elevated);
   box-shadow: 0 18px 40px rgba(0, 0, 0, 0.42);
   display: flex;
   flex-direction: column;
   gap: 2px;
   max-height: 320px;
   overflow-y: auto;
-  animation: chip-pop-in 120ms var(--sy-ease-soft);
-}
-@keyframes chip-pop-in {
-  from { opacity: 0; transform: translateY(-4px); }
-  to { opacity: 1; transform: none; }
 }
 .chip-menu.end .chip-pop { left: auto; right: 0; }
 /* 芯片贴近页面底部时向上展开，否则弹出层会被裁在屏幕外 */
 .chip-menu.up .chip-pop {
   top: auto;
   bottom: calc(100% + 8px);
-  animation: chip-pop-up 120ms var(--sy-ease-soft);
+  --pop-shift: 4px;
 }
-@keyframes chip-pop-up {
-  from { opacity: 0; transform: translateY(4px); }
-  to { opacity: 1; transform: none; }
+.chip-pop, .imm-setpanel {
+  opacity: 1;
+  transition: opacity 120ms var(--sy-ease-soft), transform 120ms var(--sy-ease-soft);
 }
-/* 退场：只缩不留痕，110ms 收干净（`up` 那份由下面统一覆盖方向） */
-.chip-pop[data-closing='true'] {
-  animation: chip-pop-out 110ms var(--sy-ease-soft) forwards;
+.chip-pop[data-closing='true'], .imm-setpanel[data-closing='true'] {
+  opacity: 0;
+  transform: translateY(var(--pop-shift, -4px));
+  transition-duration: 110ms;
   pointer-events: none;
 }
-.chip-menu.up .chip-pop[data-closing='true'] {
-  animation-name: chip-pop-out-up;
-}
-@keyframes chip-pop-out {
-  to { opacity: 0; transform: translateY(-3px); }
-}
-@keyframes chip-pop-out-up {
-  to { opacity: 0; transform: translateY(3px); }
+@starting-style {
+  .chip-pop, .imm-setpanel {
+    opacity: 0;
+    transform: translateY(var(--pop-shift, -4px));
+  }
 }
 
 /* ---------- 播放页工具带（播放按钮下面那一排） ---------- */
@@ -1256,8 +1242,8 @@ html:not([data-reduced-motion='true']) .imm[data-open='true'] .imm-cover[data-pl
 
 /* ---------- 长句：不再缩字号，唱到就横向滚 ----------
  * 超宽的行在行内裁掉（不做省略号，那等于永远看不见后半句），
- * 等这一句成为当前句时，文字块按 `--wrap-x` 从 0 平移到「末尾刚好露出来」。
- * `--wrap-x` 由 LyricsView 按播放进度实时算，暂停 / 拖动 / 跳转都跟着走。
+ * 等这一句成为当前句时，文字块从 0 平移到「末尾刚好露出来」。
+ * 横移量由 LyricsView 按播放进度实时算，暂停 / 拖动 / 跳转都跟着走。
  *
  * 规则不再挂 `.imm-lyric`（播放页右栏）：全屏歌词（`.imm-solo-lyrics`）用的是
  * 同一套 `.lyrics[data-wrap='true']`，挂前缀就等于「有 DOM 没样式」。
@@ -1276,7 +1262,6 @@ html:not([data-reduced-motion='true']) .imm[data-open='true'] .imm-cover[data-pl
   overflow: visible;
   text-overflow: clip;
   will-change: transform;
-  transform: translateX(var(--wrap-x, 0px));
 }
 /* 这一句真的溢出时，无论用户选了哪种对齐，都从行首开始排——
    否则居中/居右会让它左右同时被裁，开唱瞬间连第一个字都看不见 */
@@ -1823,7 +1808,7 @@ html.lyrics-mode #root { height: 100%; }
    * 等于在人家屏幕上贴了一张不透明的纸，看文档、看视频全被挡住。
    * 只有鼠标进来（.dl:hover）才浮出卡片底板，方便看清「可操作的范围」。
    * 锁定态更进一步：即使悬停也保持全透明（锁定 = 鼠标穿透，本来也 hover 不到）。
-   * 文字可读性交给 drop-shadow 描边（见 .dl-line），不靠底板。
+   * 文字可读性交给 text-shadow 描边（见 .dl-line），不靠底板。
    */
   background: transparent;
   border: 1px solid transparent;
@@ -1958,14 +1943,6 @@ html.lyrics-mode #root { height: 100%; }
 .dl-sub { transform-origin: right center; }
 .dl-lines[data-flip='true'] .dl-sub { transform-origin: left center; }
 
-/* --q = 这一行唱到哪儿（0~1）。注册过才能吃 transition，
-   没注册的自定义属性只会一格一格地跳，KTV 的扫过感就没了。 */
-@property --q {
-  syntax: '<number>';
-  inherits: false;
-  initial-value: 0;
-}
-
 .dl-line {
   font-family: var(--sy-font-cn);
   font-size: 32px;
@@ -1983,64 +1960,29 @@ html.lyrics-mode #root { height: 100%; }
   /* 上排左对齐：与下排的右对齐错开，形成对角。
      不居中——居中会让「歌词缩在中间」，用户要看的是从左往右铺满的一行。 */
   text-align: left;
-  /*
-   * KTV 染色：整行就是一个渐变，--q 左边是已唱色、右边是未唱的白。
-   * background-clip: text 让颜色只落在字上，两个色标之间留 2% 羽化，
-   * 看起来是「唱过去」，而不是「一格格变色」。
-   */
-  background-image: linear-gradient(
-    90deg,
-    var(--dl-hl, #ffc94d) 0%,
-    var(--dl-hl, #ffc94d) calc(var(--q) * 100% - 0.6%),
-    rgba(255, 255, 255, 0.97) calc(var(--q) * 100% + 2%)
-  );
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  -webkit-text-fill-color: transparent;
-  /*
-   * 桌面背景不可控，可读性还得靠描边。但 background-clip:text 之后 text-shadow 救不了
-   * （字是透明的，阴影会糊成一团），改用 drop-shadow 沿字形描：
-   * 两层暗边保证压得住任何壁纸，最后一层同色辉光让高亮部分「亮」起来。
-   */
-  filter:
-    drop-shadow(0 0 1.5px rgba(0, 0, 0, 0.98))
-    drop-shadow(0 2px 3px rgba(0, 0, 0, 0.92))
-    drop-shadow(0 0 14px rgba(0, 0, 0, 0.55))
-    drop-shadow(0 0 24px var(--sy-accent-a22));
-  /* 33ms 一格的位置 + 45ms 的过渡：眼睛看到的是连续扫过。
-     过渡时长就是稳态滞后量，JS 那边用 Q_LAG 提前 45ms 抵消，改这里要同步改它。 */
-  transition: --q 45ms linear;
-  /*
-   * 换句：**从次行的字号长起来**，全程不透明。
-   *
-   * 以前这里是 `dl-roll-a`：`opacity: 0 → 1` + `translateY(15px)`。
-   * 可 `key` 每换一句就变，元素是整个重新挂载的，于是新旧两行同时变成全透明、
-   * 再一起淡入——看上去就是「换句时歌词消失了一下」（用户反馈，2026-10）。
-   * 现在不用透明度，只把 font-size 从 `--dl-from`（本位的 82%）动到本位，
-   * 视觉上就是下一句「轻轻涨了一下」，中间不会有空窗。
-   * 幅度（0.82）和时长（180ms）都刻意收小：桌面歌词是常驻置顶窗口，
-   * 每句都做一次明显的缩放会一直打断视线（用户反馈「太抢眼了」）。
-   * 动画只碰 font-size，不碰 letter-spacing——字距一起动会让整行看起来在「撑开」。
-   */
+  /* 静态底字承担描边，染色不再逐帧计算渐变和多层 drop-shadow。 */
+  position: relative;
+  color: rgba(255, 255, 255, 0.97);
+  text-shadow: 0 0 2px #000, 0 2px 3px rgba(0, 0, 0, 0.92), 0 0 14px rgba(0, 0, 0, 0.55);
+  transform-origin: left center;
   animation: dl-grow 180ms var(--sy-ease-soft);
 }
+.dl-lines[data-flip='true'] .dl-line { transform-origin: right center; }
+.dl-fill {
+  position: absolute;
+  inset: 0;
+  color: var(--dl-hl, #ffc94d);
+  text-shadow: none;
+  clip-path: inset(0 100% 0 0);
+  will-change: clip-path;
+  pointer-events: none;
+}
+/* scale 与长句横移独立，换句期间文字宽度不变。 */
 @keyframes dl-grow {
-  from { font-size: var(--dl-from, 24px); }
+  from { scale: 0.9; }
+  to { scale: 1; }
 }
 
-/*
- * 桌面歌词的裁切层 + 长句跑马灯。
- *
- * 结构：`.dl-clip` 固定成窗口宽度并裁切，文字块在里面保持自然宽度。
- * 这样两件事同时成立：超出的部分看不见（不顶出窗口），而「超了多少」量得出来。
- *
- * 当前句（`data-ov='true'`）按演唱进度横移：`--dl-x` 从 0 推到 -溢出量，
- * 唱完正好把最后一个字送到右边缘。位移写在 `.dl-line` 上，和它的
- * `dl-grow`（只动 font-size）互不干扰。
- *
- * 溢出时无论哪一排在上，都从**行首**起排：靠右对齐 + 往左推会一开始就看不见第一句的头。
- */
 .dl-clip {
   display: flex;
   width: 100%;
@@ -2051,9 +1993,7 @@ html.lyrics-mode #root { height: 100%; }
 /* 这条要压过上面按 flip 定的靠边规则（同特异性、写在后面），
    否则左上那句溢出时从行尾起排，开唱瞬间连头一个字都看不见 */
 .dl-lines .dl-clip[data-ov='true'] { justify-content: flex-start; }
-.dl-clip[data-ov='true'] .dl-line {
-  transform: translateX(var(--dl-x, 0px));
-}
+.dl-clip[data-ov='true'] .dl-line { will-change: transform; }
 
 .dl-sub {
   font-family: var(--sy-font-cn);

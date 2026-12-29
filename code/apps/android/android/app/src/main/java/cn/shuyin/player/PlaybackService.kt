@@ -400,7 +400,7 @@ class PlaybackService : Service() {
      *
      * 表是 FIFO，曲终只认队头。用户连点几次「下一首」之后队列已经跑到第 8 首，
      * 表还停在从第 5 首算的 `[6,7,8,9]`——队头一取，唱的就是**前面**那首。
-     * 所以曲终先对起点：对不上就整表作废，交回前端（`endedFlag`）。
+     * 曲终先核对起点，再按下标和实际来源找当前曲，找不到才交回前端。
      * （iOS 侧同样的坑，见 `player.rs` 的 `take_next_prefetch`。）
      * `Int.MIN_VALUE` = 前端没给起点（老版本 / 补收），按老规矩信任这张表。
      */
@@ -1440,22 +1440,23 @@ class PlaybackService : Service() {
         LockScreen.trace("setPrefetch n=${items.length()} base=$base")
     }
 
-    /**
-     * 曲终从预告表取下一首：**起点对不上就整表作废**。
-     *
-     * 对不上 = 用户动过队列（连点下一首 / 点了别的歌），队头已经不是「下一首」了，
-     * 宁可交回前端（`endedFlag`），也不能唱一首前面的歌。
-     */
+    /** 手动切到预告中的歌曲后，按实际播放顺序消费到当前曲。随机下标没有大小关系。 */
     private fun takePrefetch(): Prefetch? {
         synchronized(prefetch) {
             /* MIN_VALUE = 前端没给起点（老版本 / 服务没起来时的补收）：照旧信任这张表 */
             if (prefetchBase != Int.MIN_VALUE && prefetchBase != index) {
-                val dropped = prefetch.size
-                prefetch.clear()
-                if (dropped > 0) {
-                    LockScreen.trace("prefetch 作废 base=$prefetchBase cur=$index drop=$dropped")
+                // 换队列时下标可能相同，必须同时匹配播放器实际使用的文件或直链。
+                val current = prefetch.indexOfFirst {
+                    it.index == index && it.url == trackUrl && it.path == trackPath &&
+                        (it.url != null || it.path != null)
                 }
-                return null
+                if (current < 0) {
+                    prefetch.clear()
+                    prefetchBase = Int.MIN_VALUE
+                    return null
+                }
+                repeat(current + 1) { prefetch.removeFirst() }
+                prefetchBase = index
             }
             val p = prefetch.pollFirst() ?: return null
             /* 吃掉一项：起点跟着往前挪一首 */

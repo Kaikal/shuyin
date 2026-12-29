@@ -1,8 +1,55 @@
+import type { QueueState } from '@shuyin/core'
+
+/** 随机播放的下标可升可降，优先采纳正在播放的实际下标。 */
+export function playbackIndex(shuffle: boolean, playing: boolean, relay: number, auto: number, index: number) {
+  if (relay >= 0) return relay
+  if (shuffle) return playing && index >= 0 ? index : auto >= 0 ? auto : index
+  return Math.max(auto, index)
+}
+
+export function cacheLabel(source: string) {
+  // 缓存索引存的是「平台/音源」，音源名本身也可能带斜杠。
+  const name = source.slice(source.indexOf('/') + 1).trim()
+  return name ? `${name} · 缓存` : '本地缓存'
+}
+
+/** 原生可能先宣布接歌目标，随后才切换播放器。旧曲的路径不能用于新曲。 */
+export function playbackSource(frame: {
+  index?: number
+  trackUrl?: string | null
+  track_url?: string | null
+  trackPath?: string | null
+  track_path?: string | null
+}, index: number) {
+  if (frame.index !== index) return null
+  const url = frame.trackUrl || frame.track_url
+  if (url) return { src: url, cached: false }
+  const path = frame.trackPath || frame.track_path
+  return path ? { src: path, cached: !/^https?:/i.test(path) } : null
+}
+
+/** 事件和轮询共用同一条曲末追平规则。换歌时上一首的尾帧可能仍在，须核对时长。 */
+export function tailCatchUpIndex(
+  q: QueueState,
+  p: { index?: number; playing?: boolean; position?: number; duration?: number },
+): number | null {
+  const at = p.index ?? -1
+  if (!Number.isInteger(at) || at < 0 || at === q.index || at >= q.queue.length || p.playing) return null
+  if (at < q.index && q.repeat !== 'shuffle') return null
+  const dur = p.duration ?? 0
+  const expected = q.queue[at]?.duration
+  if (!(dur > 0) || (p.position ?? 0) < dur - 3 || !(expected > 0)) return null
+  return Math.abs(expected - dur) <= 5 ? at : null
+}
+
 /** Android 正常曲终、没有原生下一首时会释放焦点，此时 want 也会变成 false。 */
 export function canAdvance(
-  frame: { want?: boolean; endReason?: 'natural' | 'sleep' },
+  frame: { index?: number; want?: boolean; endReason?: 'natural' | 'sleep' },
   cancelled: boolean,
+  pendingIndex: number | null = null,
 ): boolean {
+  // 切歌尚未确认时，旧曲的结束帧不能打断新加载，哪怕两首歌的时长一样。
+  if (pendingIndex != null && frame.index !== pendingIndex) return false
   return !cancelled && frame.endReason !== 'sleep' &&
     (frame.want !== false || frame.endReason === 'natural')
 }

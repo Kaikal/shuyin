@@ -173,6 +173,17 @@ html.theme-anim .themed {
     box-shadow 200ms var(--sy-ease-soft) !important;
 }
 
+/* 旧版 WebView 没有 @starting-style，首次挂载用一次淡入，退场仍走 transition。 */
+@supports not (transition-behavior: allow-discrete) {
+  @keyframes overlay-enter { from { opacity: 0; } }
+  .modal-scrim:not([data-closing]), .sheet-scrim.open {
+    animation: overlay-enter 200ms var(--sy-ease-soft);
+  }
+  .ctx-menu:not([data-closing]), .chip-pop:not([data-closing]), .imm-setpanel:not([data-closing]) {
+    animation: overlay-enter 120ms var(--sy-ease-soft);
+  }
+}
+
 /* 减弱动效：过渡 / 一次性进场动画压到 100ms（等于「别慢慢演，直接到位」） */
 html[data-reduced-motion='true'] *,
 html[data-reduced-motion='true'] *::before,
@@ -613,6 +624,16 @@ html[data-reduced-motion='true'] .skeleton { animation: none; opacity: 0.55; }
 /* ---------------- 确认框（替代 window.confirm） ---------------- */
 
 /* 正文允许换行：原来 window.confirm 里的 \n 要照样断行，否则挤成一坨读不下去 */
+.confirm-delete-files {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 14px;
+  font-size: 13px;
+  color: var(--sy-text-1);
+  cursor: pointer;
+}
+.confirm-delete-files input { width: 16px; height: 16px; flex: none; accent-color: var(--sy-error); }
 .confirm-msg {
   margin: 0;
   font: 400 12.5px/1.75 var(--sy-font-cn);

@@ -19,6 +19,19 @@ use tauri::Manager;
 #[cfg(target_os = "ios")]
 use crate::player::Player;
 
+mod lyric_script;
+pub use lyric_script::LyricScript;
+
+#[cfg(target_os = "ios")]
+static LYRIC_SCRIPT: std::sync::Mutex<LyricScript> =
+    std::sync::Mutex::new(LyricScript::Simplified);
+
+#[cfg(target_os = "ios")]
+fn display_lyrics(lines: &mut [String]) {
+    let script = LYRIC_SCRIPT.lock().map(|s| *s).unwrap_or_default();
+    script.apply(lines);
+}
+
 /// 全局 AppHandle：Swift 侧的 C 回调没有上下文可传，只能从这里取。
 static APP: OnceLock<AppHandle> = OnceLock::new();
 
@@ -166,6 +179,9 @@ pub struct LyricLine {
     pub t: f64,
     #[serde(default)]
     pub x: String,
+    /// 仅当前端改过字形时附带。后台再次接回同一首歌时从原文开始。
+    #[serde(default)]
+    pub original: Option<String>,
 }
 
 /// 前端把整首歌词的时间轴交过来（换歌时还会先发一条空表清场）。
@@ -173,20 +189,32 @@ pub struct LyricLine {
 /// `title` / `artist` 是这份词**属于哪首**——必须带。前端在后台会被冻住，
 /// 锁屏自动接歌时没人再推表，原生只能靠这个归属键判断「表还是不是这首的」。
 #[tauri::command]
-pub fn lyric_timeline(lines: Vec<LyricLine>, title: Option<String>, artist: Option<String>) {
+pub fn lyric_timeline(
+    lines: Vec<LyricLine>,
+    title: Option<String>,
+    artist: Option<String>,
+    script: Option<LyricScript>,
+) {
     #[cfg(not(target_os = "ios"))]
     {
-        let _ = (lines, title, artist);
+        let _ = (lines, title, artist, script);
     }
     #[cfg(target_os = "ios")]
     {
+        if let Some(mode) = script {
+            if let Ok(mut current) = LYRIC_SCRIPT.lock() {
+                *current = mode;
+            }
+        }
         let mut ts = Vec::with_capacity(lines.len());
         let mut xs = Vec::with_capacity(lines.len());
+        let mut originals = Vec::with_capacity(lines.len());
         for l in lines {
             if l.x.is_empty() {
                 continue;
             }
             ts.push(l.t);
+            originals.push(l.original.unwrap_or_else(|| l.x.clone()));
             xs.push(l.x);
         }
         if ts.is_empty() {
@@ -206,7 +234,7 @@ pub fn lyric_timeline(lines: Vec<LyricLine>, title: Option<String>, artist: Opti
             return;
         }
         if let Ok(mut g) = LYRICS.lock() {
-            *g = (ts.clone(), xs.clone());
+            *g = (ts.clone(), xs);
         }
         if let (Some(t), Some(a)) = (title, artist) {
             let key = (t.trim().to_string(), a.trim().to_string());
@@ -215,7 +243,7 @@ pub fn lyric_timeline(lines: Vec<LyricLine>, title: Option<String>, artist: Opti
             }
             if let Ok(mut c) = LYRIC_CACHE.get_or_init(Default::default).lock() {
                 /* 一首歌的词就几 KB，整库全留也不心疼；真有超大歌单再考虑设上限 */
-                c.insert(key, (ts, xs));
+                c.insert(key, (ts, originals));
             }
             /*
              * 留痕：卡上歌词「推不过去」时，这行和 `lyrics: bind miss` 一对照
@@ -628,8 +656,10 @@ pub fn bind_lyrics(title: &str, artist: &str, track_id: &str) -> bool {
         pick_by_title(c.iter(), &key.0).cloned()
     });
     let has = hit.is_some();
+    let (ts, mut xs) = hit.unwrap_or_default();
+    display_lyrics(&mut xs);
     if let Ok(mut g) = LYRICS.lock() {
-        *g = hit.unwrap_or_default();
+        *g = (ts, xs);
     }
     if let Ok(mut g) = LYRIC_FOR.lock() {
         *g = Some(key);
@@ -706,7 +736,9 @@ pub fn spawn_fetch_lyrics(title: String, artist: String, dur: f64, track_id: Str
         if let Ok(mut t) = LYRIC_TRIED.get_or_init(Default::default).lock() {
             t.remove(&key);
         }
-        /* 拉的时候可能已经换歌了：只有表还归这首才落地 */
+        let mut xs = found.xs.clone();
+        display_lyrics(&mut xs);
+        /* 拉取或转换期间可能已经换歌了：只有表还归这首才落地 */
         let still = LYRIC_FOR
             .lock()
             .map(|g| g.as_ref() == Some(&key))
@@ -724,7 +756,7 @@ pub fn spawn_fetch_lyrics(title: String, artist: String, dur: f64, track_id: Str
             false
         };
         if let Ok(mut g) = LYRICS.lock() {
-            *g = (found.ts.clone(), found.xs.clone());
+            *g = (found.ts.clone(), xs);
         }
         if let Ok(mut c) = LYRIC_CACHE.get_or_init(Default::default).lock() {
             c.insert(key, (found.ts, found.xs));

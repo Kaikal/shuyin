@@ -9,11 +9,11 @@
  *     压暗又失去「壁纸」的通透，所以这里自己一套色板（--md-*）。
  *   · 背景取的是**封面**，不是主题色：壁纸要跟着这张专辑变。
  *     封面过 canvas 取一次主色（`accentOf`），提到 0.4 以上饱和度再铺成两团光。
- *   · 歌词逐字上色用两层文字 + `clip-path`：`background-clip:text` 的百分比
- *     没法过渡，clip-path 可以，250ms linear 正好接上 Rust 每 250ms 推的进度。
+ *   · 歌词逐帧裁切高亮层，和主窗口共用播放时钟。
  *   · 控件 4 秒不动鼠标就淡出；双击背景回主窗口，Esc 收起（与播放页一致）。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { indexAt, paintLyric, useLyricClock, useLyricFrames } from '../lib/smoothClock'
 import { fmtTime } from '@shuyin/core'
 import { musicDesk, type DeskData } from '../lib/musicDesk'
 import { IconClose, IconNext, IconPause, IconPlay, IconPrev } from './icons'
@@ -88,7 +88,7 @@ function accentOf(url: string): Promise<{ a: string; b: string } | null> {
  */
 export function MusicDeskWindow({ lock = false }: { lock?: boolean }) {
   const [data, setData] = useState<DeskData | null>(null)
-  const [live, setLive] = useState({ playing: false, position: 0, duration: 0 })
+  const [live, setLive] = useState<{ playing: boolean; position: number; duration: number } | null>(null)
   const [clock, setClock] = useState(() => new Date())
   /** 壁纸形态没有「模式」可选：封面 + 歌词 + 底部频谱，时钟只留给音乐锁屏 */
   const [accent, setAccent] = useState<{ a: string; b: string } | null>(null)
@@ -97,9 +97,7 @@ export function MusicDeskWindow({ lock = false }: { lock?: boolean }) {
   /** 控件是否浮出来（鼠标 4 秒不动就收起，壁纸不该一直挂着按钮） */
   const [chrome, setChrome] = useState(true)
   const hideTimer = useRef<number | null>(null)
-  const posRef = useRef(0)
-
-  posRef.current = live.position
+  const fillRef = useRef<HTMLSpanElement>(null)
 
   /* 窗口 → 数据 */
   useEffect(() => musicDesk.onData(setData), [])
@@ -192,26 +190,21 @@ export function MusicDeskWindow({ lock = false }: { lock?: boolean }) {
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
-  const playing = live.playing || Boolean(data?.playing)
-  const duration = live.duration || data?.duration || 0
-  const position = Math.min(live.position || 0, duration || Number.MAX_SAFE_INTEGER)
+  const playing = live?.playing ?? Boolean(data?.playing)
+  const duration = live?.duration || data?.duration || 0
+  const position = Math.min(live?.position || 0, duration || Number.MAX_SAFE_INTEGER)
   const pct = duration > 0 ? Math.min(1, Math.max(0, position / duration)) : 0
 
-  /** 当前歌词行：按 position 找最后一条 time <= position 的 */
-  const { cur, next, fill, idx } = useMemo(() => {
-    const lines = data?.lines ?? []
-    if (!lines.length) return { cur: null, next: null, fill: 0, idx: -1 }
-    let i = -1
-    for (let k = 0; k < lines.length; k++) {
-      if (lines[k].time <= position + 0.12) i = k
-      else break
-    }
-    if (i < 0) return { cur: lines[0], next: lines[1] ?? null, fill: 0, idx: 0 }
-    const start = lines[i].time
-    const end = lines[i + 1]?.time ?? Math.max(start + 4, duration || start + 4)
-    const p = end > start ? (position - start) / (end - start) : 1
-    return { cur: lines[i], next: lines[i + 1] ?? null, fill: Math.min(1, Math.max(0, p)), idx: i }
-  }, [data?.lines, position, duration])
+  const lines = data?.lines ?? []
+  const { clock: playback, time } = useLyricClock(position, !!live?.playing)
+  const idx = Math.max(0, indexAt(lines, time, 0.12))
+  const cur = lines[idx]
+  const next = lines[idx + 1]
+  useLyricFrames(playback, !!cur, t => {
+    if (Math.max(0, indexAt(lines, t, 0.12)) !== idx) return true
+    const end = next?.time ?? Math.max(cur.time + 4, duration)
+    paintLyric(fillRef.current, end > cur.time ? (t - cur.time) / (end - cur.time) : 1)
+  })
 
   const hh = String(clock.getHours()).padStart(2, '0')
   const mm = String(clock.getMinutes()).padStart(2, '0')
@@ -236,7 +229,6 @@ export function MusicDeskWindow({ lock = false }: { lock?: boolean }) {
   const interactive = lockMode
 
   /* 歌词桌面的可视窗口：当前行居中偏下一点（眼睛看中央那句更自然），上下各两行 */
-  const lines = data?.lines ?? []
   const lyrWin = useMemo(() => {
     if (idx < 0) return []
     const start = Math.max(0, idx - 2)
@@ -301,7 +293,7 @@ export function MusicDeskWindow({ lock = false }: { lock?: boolean }) {
                           <span className="md-k-dim">{line.text}</span>
                           <span
                             className="md-k-hi"
-                            style={{ clipPath: `inset(0 ${(1 - fill) * 100}% 0 0)` }}
+                            ref={fillRef} aria-hidden="true"
                           >
                             {line.text}
                           </span>
@@ -330,7 +322,7 @@ export function MusicDeskWindow({ lock = false }: { lock?: boolean }) {
                         <span className="md-lyr-dim">{cur.text}</span>
                         <span
                           className="md-lyr-hi"
-                          style={{ clipPath: `inset(0 ${(1 - fill) * 100}% 0 0)` }}
+                          ref={fillRef} aria-hidden="true"
                         >
                           {cur.text}
                         </span>

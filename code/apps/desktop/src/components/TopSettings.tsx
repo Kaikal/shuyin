@@ -16,19 +16,13 @@
  *   · 关闭带 110ms 退场动画（`data-closing`），和 ChipMenu 的下拉一个节奏
  */
 import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useExitPresence } from '../lib/useExitPresence'
 import { IconCog } from './icons'
 
 export function TopSettings({ title, tip, children }: { title?: string; tip?: string; children: ReactNode }) {
   const [open, setOpen] = useState(false)
-  /* 退场留白：同 ChipMenu——直接 `open && …` 是瞬间消失，和进场动画不对称 */
-  const [shown, setShown] = useState(false)
   const rootRef = useRef<HTMLDivElement>(null)
-
-  useEffect(() => {
-    if (open) { setShown(true); return }
-    const t = window.setTimeout(() => setShown(false), 130)
-    return () => window.clearTimeout(t)
-  }, [open])
+  const { view, onTransitionEnd } = useExitPresence(open, children)
 
   useEffect(() => {
     if (!open) return
@@ -63,14 +57,16 @@ export function TopSettings({ title, tip, children }: { title?: string; tip?: st
       >
         <IconCog width={16} height={16} />
       </button>
-      {shown && (
+      {view != null && (
         <div
           className="imm-setpanel"
           role="menu"
           aria-label={title ?? '调节'}
+          inert={!open}
+          onTransitionEnd={onTransitionEnd}
           data-closing={open ? undefined : 'true'}
         >
-          {children}
+          {view}
         </div>
       )}
     </div>

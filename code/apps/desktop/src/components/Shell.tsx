@@ -4,14 +4,16 @@
  * 播放条第二行显示当前歌词行（无歌词回落为「歌手 · 专辑」）。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { fmtTime, nextIndex, prevIndex, type LocalTrack } from '@shuyin/core'
-import { usePlayer } from '../lib/PlayerProvider'
+import { fmtTime, nextIndex, prevIndex, type LocalTrack, type LyricsDoc } from '@shuyin/core'
+import { usePlayer, usePlayerProgress } from '../lib/PlayerProvider'
 import { confirm } from '../lib/confirm'
 import { isOnlineTrack, qualityChoicesFor, qualityLabel, effectiveSong } from '../lib/online'
 import { ChipMenu } from './ChipMenu'
 import { useTheme } from '../lib/ThemeProvider'
 import { useShell } from '../lib/shellMode'
 import { lyricAt, loadLyrics } from '../lib/lyrics'
+import type { LyricScript } from '../lib/lyricScript'
+import { useRenderedLyrics } from '../lib/useLyricDisplay'
 import { Cover } from './Cover'
 import { ActionSheet } from './ActionSheet'
 import { openShare } from './ShareSheet'
@@ -39,30 +41,24 @@ import {
  * `loadLyrics` 自带 Map 缓存和 inflight 去重（见 lib/lyrics.ts），
  * 来回滑同一首不会重复读盘/联网；空结果只记 60s，之后还允许再查。
  */
-function usePeekLyric(track: LocalTrack | null): string | null {
-  const [line, setLine] = useState<string | null>(null)
-  const idRef = useRef<string | null>(null)
+function usePeekLyric(track: LocalTrack | null, script: LyricScript): string | null {
+  const [raw, setRaw] = useState<LyricsDoc | null>(null)
   const id = track?.id ?? null
 
   useEffect(() => {
-    if (idRef.current === id) return
-    idRef.current = id
-    if (!id || !track) { setLine(null); return }
+    setRaw(null)
+    if (!id || !track) return
     let alive = true
-    setLine(null)
     void loadLyrics(track)
-      .then(doc => {
-        if (!alive) return
-        const l = doc.lines.find(x => x.text.trim())
-        setLine(l ? l.text.trim() : null)   // 没歌词就空着，不编造占位文案
-      })
+      .then(doc => { if (alive) setRaw(doc) })
       .catch(() => { /* 读不到就当没有 */ })
     return () => { alive = false }
     /* 只认 id：track 每次渲染都是新对象，挂在对象上会无限重取 */
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id])
 
-  return line
+  const doc = useRenderedLyrics(raw, script)
+  return doc?.lines.find(l => l.text.trim())?.text.trim() ?? null
 }
 
 export function PlayBar({ onOpenQueue, queueOpen, onOpenNow, onOpenDetail, onOpenLyrics, lyricsOn }: {
@@ -80,11 +76,12 @@ export function PlayBar({ onOpenQueue, queueOpen, onOpenNow, onOpenDetail, onOpe
   const repeat = p.queueState.repeat
   const RepeatIcon = repeat === 'one' ? IconRepeat : repeat === 'shuffle' ? IconShuffle : IconRepeatAll
 
-  const lyricLine = useMemo(() => lyricAt(p.lyrics, p.snapshot.position)?.text ?? null, [p.lyrics, p.snapshot.position])
+  const { position } = usePlayerProgress()
+  const lyricLine = useMemo(() => lyricAt(p.lyrics, position)?.text ?? null, [p.lyrics, position])
 
   /* 封面进度环（手机）：时长优先用真解码时长，在线曲在 prepare 前用平台的时长顶着 */
   const dur = p.snapshot.duration || t?.duration || 0
-  const ringRatio = dur > 0 ? Math.min(1, Math.max(0, p.snapshot.position / dur)) : 0
+  const ringRatio = dur > 0 ? Math.min(1, Math.max(0, position / dur)) : 0
 
   /*
    * 进度环跟随封面的**圆角矩形**（用户：「专辑图片是方形，但进度条是圆形」）：
@@ -140,7 +137,7 @@ export function PlayBar({ onOpenQueue, queueOpen, onOpenNow, onOpenDetail, onOpe
     ? qs.queue[(peekDir === 'prev' ? prevI : nextI)!] ?? null
     : null
   /** 预览的那首歌的第一句歌词；拿不到就是 null（第二行留白） */
-  const peekLine = usePeekLyric(peekTrack)
+  const peekLine = usePeekLyric(peekTrack, p.lyricScript)
 
   /** 把预览层摆到「刚好接在当前内容后面」的位置：next 从右边来，prev 从左边来 */
   const barPeek = (dx: number | null) => {
@@ -524,6 +521,7 @@ function VolumeControl() {
 
 export function ProgressControl({ tall = false }: { tall?: boolean }) {
   const p = usePlayer()
+  const { position, buffered } = usePlayerProgress()
   const trackEl = useRef<HTMLDivElement>(null)
   /**
    * 时间气泡的开关。
@@ -559,7 +557,7 @@ export function ProgressControl({ tall = false }: { tall?: boolean }) {
    */
   const [dragPos, setDragPos] = useState<number | null>(null)
   const dur = p.snapshot.duration || (p.current?.duration ?? 0)
-  const shown = dragPos ?? p.snapshot.position
+  const shown = dragPos ?? position
 
   const ratioFromEvent = (e: React.PointerEvent) => {
     const el = trackEl.current!
@@ -580,8 +578,8 @@ export function ProgressControl({ tall = false }: { tall?: boolean }) {
         role="slider" aria-label="播放进度" aria-valuemin={0} aria-valuemax={dur} aria-valuenow={shown}
         tabIndex={0}
         onKeyDown={e => {
-          if (e.key === 'ArrowRight') p.seek(Math.min(dur, p.snapshot.position + 5))
-          if (e.key === 'ArrowLeft') p.seek(Math.max(0, p.snapshot.position - 5))
+          if (e.key === 'ArrowRight') p.seek(Math.min(dur, position + 5))
+          if (e.key === 'ArrowLeft') p.seek(Math.max(0, position - 5))
         }}
         onPointerDown={e => {
           lastPointer.current = e.pointerType === 'mouse' ? 'mouse' : 'touch'
@@ -622,7 +620,7 @@ export function ProgressControl({ tall = false }: { tall?: boolean }) {
         {/* 已缓冲的第二层（只有在线曲目非 0）：比播放进度淡一档，让用户知道歌已经拉到哪儿了 */}
         <div
           className="fill-buf"
-          style={{ width: (dur && p.snapshot.buffered > 0 ? Math.max(shown / dur, p.snapshot.buffered / dur) : 0) * 100 + '%' }}
+          style={{ width: (dur && buffered > 0 ? Math.max(shown / dur, buffered / dur) : 0) * 100 + '%' }}
         />
         <div className="fill" style={{ width: (dur ? shown / dur : 0) * 100 + '%' }} />
         {/*
@@ -731,7 +729,8 @@ export function Sidebar({ page, onNavigate, trackCount, onOpenNow, onOpenLibrary
             className={'sb-item ' + (page === it.id ? 'active' : '')}
             aria-current={page === it.id ? 'page' : undefined}
             onClick={() => onNavigate(it.id)}
-            data-tip={it.label}
+            aria-label={it.label}
+            data-tip={collapsed && shell === 'desk' ? it.label : undefined}
           >
             {it.icon}
             <span className="sb-label">{it.label}</span>
@@ -1281,11 +1280,7 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
   /*
    * 队列行**整棵子树缓存起来**。
    *
-   * 播放进度快照每 0.5 秒提交一次（见 PlayerProvider 的 `commitSnapshot`），
-   * 而 `usePlayer()` 返回的是同一个 context——抽屉开着的时候，下面几百行会跟着
-   * 一起重渲染。桌面上只是浪费，手机上（WKWebView）每次都是几十毫秒的主线程
-   * 占用，正好和拖动抢帧：用户 2026-11-29 反馈「拖动播放列表排序很卡」。
-   *
+   * 播放进度已独立订阅，抽屉本身的开关和拖动也不需要重建每一行。
    * 行里用到的动作全部是稳定引用（上面那几个 useCallback），所以这份元素树在
    * 「队列 / 当前曲 / 收藏 / 手机态 / 排序态」不变时**原样复用**，React 直接
    * 跳过整个子树的协调（元素引用相同就 bail out）。

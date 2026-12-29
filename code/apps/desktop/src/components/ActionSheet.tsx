@@ -10,7 +10,8 @@
  * 动效按规格：面板 translateY(24→0) + 淡入 200ms，遮罩同步淡入；
  * 减弱动效时只做 100ms 淡入（见 handoff.css）。
  */
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, type ReactNode } from 'react'
+import { useExitPresence } from '../lib/useExitPresence'
 import { IconCheck, IconChevronDown, IconClose } from './icons'
 import { pushBackLayer } from '../lib/native/android'
 
@@ -63,17 +64,9 @@ interface Props {
   onClose(): void
 }
 
-export function ActionSheet({ open, title, sub, cover, actions = [], rows = [], onClose }: Props) {
-  const [shown, setShown] = useState(open)
-
-  /* 关闭时先把动画放完再卸载：直接 return null 会「啪」一下消失 */
-  useEffect(() => {
-    if (open) setShown(true)
-    else {
-      const t = window.setTimeout(() => setShown(false), 200)
-      return () => window.clearTimeout(t)
-    }
-  }, [open])
+export function ActionSheet(props: Props) {
+  const { open, onClose } = props
+  const { view, onTransitionEnd } = useExitPresence(open, props)
 
   useEffect(() => {
     if (!open) return
@@ -93,30 +86,60 @@ export function ActionSheet({ open, title, sub, cover, actions = [], rows = [], 
     return pushBackLayer(() => { onClose(); return true })
   }, [open, onClose])
 
-  const startY = useRef<number | null>(null)
-  const [dy, setDy] = useState(0)
+  const panel = useRef<HTMLDivElement>(null)
+  const drag = useRef<{ id: number; y: number; dy: number } | null>(null)
+  useLayoutEffect(() => {
+    drag.current = null
+    const el = panel.current
+    if (!el) return
+    delete el.dataset.dragging
+    if (open) el.style.removeProperty('--sheet-dy')
+  }, [open])
 
-  if (!shown) return null
+  const release = (el: HTMLDivElement, pointerId: number, cancelled: boolean) => {
+    const d = drag.current
+    if (!d || d.id !== pointerId) return
+    drag.current = null
+    delete el.dataset.dragging
+    // 从手指松开的位置继续下移，避免先弹回 24px 才消失。
+    if (!cancelled && d.dy > 80) onClose()
+    else el.style.removeProperty('--sheet-dy')
+  }
 
+  if (!view) return null
+  const { title, sub, cover, actions = [], rows = [] } = view
   return (
-    <div className={'sheet-scrim' + (open ? ' open' : '')} onClick={onClose}>
+    <div className={'sheet-scrim' + (open ? ' open' : '')} onClick={onClose}
+      inert={!open} onTransitionEnd={onTransitionEnd}>
       <div
+        ref={panel}
         className={'sheet' + (open ? ' open' : '')}
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        style={dy ? { transform: `translateY(${dy}px)` } : undefined}
         onClick={e => e.stopPropagation()}
-        onPointerDown={e => { startY.current = e.clientY }}
-        onPointerMove={e => {
-          if (startY.current == null) return
-          const d = e.clientY - startY.current
-          if (d > 0) setDy(d)
+        onPointerDown={e => {
+          if (!e.isPrimary || e.button !== 0 || e.currentTarget.scrollTop > 0) return
+          drag.current = { id: e.pointerId, y: e.clientY, dy: 0 }
         }}
-        onPointerUp={() => {
-          if (dy > 80) onClose()
-          setDy(0)
-          startY.current = null
+        onPointerMove={e => {
+          const d = drag.current
+          if (!d || d.id !== e.pointerId) return
+          const dy = Math.max(0, e.clientY - d.y)
+          const el = e.currentTarget
+          if (!el.dataset.dragging) {
+            if (dy < 6) return
+            // 某些 WebView 可能在滚动接管时已释放指针。
+            try { el.setPointerCapture(e.pointerId) } catch { /* 仍可处理面板范围内的拖动 */ }
+            el.dataset.dragging = 'true'
+          }
+          d.dy = dy
+          el.style.setProperty('--sheet-dy', `${dy}px`)
+        }}
+        onPointerUp={e => release(e.currentTarget, e.pointerId, false)}
+        onPointerCancel={e => release(e.currentTarget, e.pointerId, true)}
+        onLostPointerCapture={e => {
+          if (e.target === e.currentTarget) release(e.currentTarget, e.pointerId, true)
         }}
       >
         {/* 这里**不放抓手**：这个面板的高度是固定的，「抓手」会让人以为能拖高，

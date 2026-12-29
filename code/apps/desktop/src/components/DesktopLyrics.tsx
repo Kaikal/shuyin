@@ -7,7 +7,7 @@
  * 所以进度条和播放/暂停按钮用 2，歌词文本用 1，主窗口收进托盘也不会卡住。
  *
  * 逐字高亮：LRC 只给整行时间，字之间按字数均分（主窗口算好 lineStart / lineEnd 推过来）。
- * 300ms 一次的位置广播太粗，这里本地按时间插值，60ms 一格，字跟着唱。
+ * 与播放页共用插值时钟，按显示刷新节奏绘制当前句。
  *
  * 交互：
  *   - 按住歌词拖动位置（超过 4px 才算拖，单击不会误触发）
@@ -21,25 +21,11 @@ import { LYRIC_COLORS, lyricColorName, type LyricsColorId } from '../lib/lyricsC
 import {
   LYRIC_FONT_MAX, LYRIC_GROW, clampFont, clampWidth, lyricWindowHeight, setLyricsLayout, useLyricsLayout,
 } from '../lib/lyricsLayout'
-import { indexAt, lineSpan } from '../lib/smoothClock'
+import { indexAt, lineSpan, paintLyric, useLyricClock, useLyricFrames } from '../lib/smoothClock'
 import { bridge } from '../lib/bridge'
 import { fillToWidth, trackToFill } from '../lib/textFit'
 import { installGlobalDiagnostics } from '../lib/diag'
 import { IconCheck, IconClose, IconLock, IconNext, IconPause, IconPlay, IconPrev, IconUnlock } from './icons'
-
-/**
- * 字号不再固定：短句放大到铺满窗宽，长句缩到刚好放得下（酷狗桌面歌词就是这个手感）。
- * 只按字数缩、不折行——折行会破坏「上下一排」的结构。
- */
-const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v)
-
-/**
- * 染色的「时间提前量」（秒）。等于 `.dl-line` 上 `--q` 过渡的时长。
- *
- * CSS 过渡的稳态滞后量就是过渡时长本身，不抵消的话颜色永远比声音晚一截
- * （用户反馈的「染色有延迟」）。改 CSS 里的过渡时长要同步改这里。
- */
-const Q_LAG = 0.045
 
 /** 卡片内左右可用宽度：窗口 7px 透明边 ×2 + 左右各留 21px 呼吸位 */
 const AVAIL_INSET = 56
@@ -71,7 +57,6 @@ export function DesktopLyricsWindow() {
   const [playWant, setPlayWant] = useState<{ v: boolean; until: number } | null>(null)
   /** 本地换色后的即时颜色（主窗口 400ms 后会用存档值对齐） */
   const [hlLocal, setHlLocal] = useState<string | null>(null)
-  const [, setTick] = useState(0)
   const rootRef = useRef<HTMLDivElement>(null)
   const hideTimer = useRef(0)
   const showTimer = useRef(0)
@@ -84,8 +69,6 @@ export function DesktopLyricsWindow() {
   /** 右边缘改宽的起点（起始指针 + 起始宽度 + 上一次落定的宽度） */
   const edgeDrag = useRef<{ x: number; w: number; last: number } | null>(null)
   const lastResize = useRef(0)
-  /** 位置插值基准：最后一次广播的进度 + 到达时刻 */
-  const clock = useRef({ pos: 0, at: 0, playing: false })
   const layoutRef = useRef(layout)
   layoutRef.current = layout
 
@@ -99,7 +82,6 @@ export function DesktopLyricsWindow() {
       setLive(s)
       /* 真值跟意图一致 → 撤锁；相反就先留着（命令可能还在路上，见 playWant 注释） */
       setPlayWant(w => (w && s.playing === w.v ? null : w))
-      clock.current = { pos: s.position, at: performance.now(), playing: s.playing }
     })
     const offLock = desktopLyrics.onLock(l => { setLocked(l); if (l) flashHint() })
     // 整份歌词：换歌 / 歌词加载完时推一次
@@ -132,11 +114,6 @@ export function DesktopLyricsWindow() {
     )
     return () => window.clearTimeout(id)
   }, [playWant])
-  useEffect(() => {
-    if (!playing) return
-    const id = window.setInterval(() => setTick(t => (t + 1) % 100000), 33)
-    return () => window.clearInterval(id)
-  }, [playing])
 
   /*
    * 浏览器预览用：桌面歌词窗口在 vite dev 里没有 Rust 事件通道，本来是整块空白，
@@ -161,13 +138,8 @@ export function DesktopLyricsWindow() {
     const start = performance.now()
     /** 起始时间可调（?t=19.3），方便把染色定格在句中看效果 */
     const from = Number(new URLSearchParams(location.search).get('t') || 10.4) || 10.4
-    let last = -1
     const id = window.setInterval(() => {
       const p = from + (performance.now() - start) / 1000
-      const sec = Math.floor(p)
-      if (sec === last) return
-      last = sec
-      clock.current = { pos: p, at: performance.now(), playing: true }
       setLive({ playing: true, position: p, duration: 240 })
     }, 200)
     return () => window.clearInterval(id)
@@ -344,13 +316,7 @@ export function DesktopLyricsWindow() {
   }
 
   /* ---------- 歌词行 + KTV 染色 ---------- */
-  /*
-   * 位置：Rust 每 250ms 广播一次，这里用「最后一次广播 + 流逝时间」自己往前走，
-   * 60ms 刷新一格。不能直接按广播推进——250ms 一台阶，字会一顿一顿地亮。
-   */
-  const now = performance.now()
-  const clk = clock.current
-  const pos = clk.playing && playing ? clk.pos + (now - clk.at) / 1000 : clk.pos
+  const { clock, time: pos } = useLyricClock(live?.position ?? 0, playing && !!live?.playing)
 
   /*
    * 行由本窗口自己查（主窗口只在换歌时推一次整份歌词）：
@@ -383,18 +349,19 @@ export function DesktopLyricsWindow() {
    *   · 这一句到下一句隔了 10 秒以上（间奏），且已经进入最后 8 秒
    * 而且**只在最后 8 秒内**出现，不是整段前奏从头数到尾。
    */
-  const countdown = (() => {
+  const countdownAt = (t: number) => {
     const lines = doc?.lines
     if (!lines || !lines.length) return null
-    const i = indexAt(lines, pos)
+    const i = indexAt(lines, t)
     const nextT = i < 0 ? lines[0]?.time : lines[i + 1]?.time
     if (nextT == null) return null
-    const d = nextT - pos
+    const d = nextT - t
     if (d <= 0.2 || d > 8) return null
     if (i < 0) return d
     // 长间奏才数；正常换句那 3~5 秒直接显示下一句歌词
     return nextT - lines[i].time >= 10 ? d : null
-  })()
+  }
+  const countdown = countdownAt(pos)
 
   /*
    * 倒数用「点」而不是「♪ 3s」：这是用户在参考图里明确要的样子——
@@ -417,14 +384,6 @@ export function DesktopLyricsWindow() {
   const hasLyrics = !!local || !!data?.hasLyrics
   const lineStart = local ? local.cur.time : (data?.lineStart ?? 0)
   const span = Math.max(0.6, local ? local.span : (data?.lineEnd ?? 0) - (data?.lineStart ?? 0))
-  /**
-   * 0~1：这一行唱到哪儿了。KTV 染色就是靠它把整行从左往右「推」过去。
-   *
-   * 加上 Q_LAG 是为了抵消 CSS 的过渡滞后：`.dl-line` 上有 45ms 的 `--q` 线性过渡，
-   * 它的稳态滞后正好是一个过渡时长，于是颜色总比声音晚 45ms（用户反馈「染色有延迟」）。
-   * 把算进度用的位置往前送同样的时间，眼睛看到的就和耳朵对上了。改 CSS 要同步改这里。
-   */
-  const ratio = hasLyrics ? clamp01((pos + Q_LAG - lineStart) / span) : 0
 
   /*
    * 字号按「可用宽度 ÷ 视觉字宽」算：短句会放大（最多 LYRIC_GROW 倍基准），
@@ -446,21 +405,8 @@ export function DesktopLyricsWindow() {
   const subSize = Math.min(mainSize * 0.78, fillToWidth(sub, mainSize * 0.68, avail, { maxGrow: 1.15, minRatio: 0.32 }))
   const subTracking = trackToFill(sub, subSize, avail, 0.34)
 
-  /*
-   * 长句跑马灯（当前句）。
-   *
-   * 以前这里的策略是「缩字号硬塞」：`fillToWidth` 的 minRatio 是 0.6，缩到底还有
-   * 一句 30 多字放不下，就被 `.dl-line` 的 `overflow: hidden` 直接裁掉——用户原话
-   * 「超出去的歌词就看不见了」。桌面歌词是常驻看的，裁掉半句等于漏词。
-   *
-   * 现在和播放页同一套：字号不动，**唱到哪个字就横向推到哪个字**（位移量 `--dl-x`，
-   * 0 → -溢出量）。歌词窗口窄（默认 620），主行字号 32，一句 20 字就是 640px——
-   * 这属于常见情况，不是极端长句。
-   *
-   * 溢出量实测 DOM（`.dl-line` 在这套样式里是 `width: max-content`，量到的是自然宽度），
-   * 不按字数估：`visualWidth` 对拉丁字母偏小，估少了最后几个字永远滚不出来。
-   * 换句时字号有 180ms 的 `dl-grow` 动画（起点是本位的九成），立刻量会偏小，240ms 后补量一次。
-   */
+  /** 横移、染色都基于同一时刻，仅在换行和倒计时跨秒时更新 JSX。 */
+  const fillRef = useRef<HTMLSpanElement>(null)
   const lineRef = useRef<HTMLDivElement>(null)
   const [ov, setOv] = useState(0)
   /**
@@ -489,21 +435,14 @@ export function DesktopLyricsWindow() {
     const ro = new ResizeObserver(measure)
     ro.observe(clip)
     ro.observe(el)
-    /* 换句时字号有 180ms 的 grow 动画（起点是本位的九成），立刻量到的宽度偏小 */
-    const t = window.setTimeout(measure, 240)
-    return () => { ro.disconnect(); window.clearTimeout(t) }
-  }, [line, mainSize, tracking, measure])
-  /** 横移量：唱到 100% 时末尾刚好露出来 */
-  const wrapX = ov > 0 ? -ov * ratio : 0
-  /*
-   * 换句动画的起点字号。
-   *
-   * 换句不再让大字淡入（那会让整个窗口先空一下），而是让字号从略小涨到本位，
-   * 视觉上是「这一句升上来」而不是「换了一行」。
-   * 起点只取本位的 **0.9**：次行现在本来就有主行的七成多，再从它的真实尺寸起步
-   * 会变成一次明显的缩放，桌面歌词是常驻置顶窗口，每句都缩放会一直打断视线。
-   */
-  const growFrom = Math.min(mainSize, Math.max(subSize, mainSize * 0.9))
+    return () => ro.disconnect()
+  }, [line, flip, mainSize, tracking, measure])
+
+  useLyricFrames(clock, hasLyrics || !!doc?.lines.length, t => {
+    if (doc && indexAt(doc.lines, t) !== (local?.i ?? -1)) return true
+    if (Math.ceil(countdownAt(t) ?? 0) !== Math.ceil(countdown ?? 0)) return true
+    paintLyric(fillRef.current, hasLyrics ? (t - lineStart) / span : 0, lineRef.current, ov)
+  })
 
   return (
     <div
@@ -542,7 +481,7 @@ export function DesktopLyricsWindow() {
             间奏时下排显示「开唱倒计时」。交错的对角排版保留。 */}
         <div className="dl-lines" data-flip={flip ? 'true' : 'false'}>
           {/* 裁切层：文字块量到的是自然宽度（`width: max-content`），超出窗口的部分
-              由这一层裁掉，当前句再按演唱进度横移（`--dl-x`）。不包这层的话，
+              由这一层裁掉，当前句再按演唱进度横移。不包这层的话，
               `overflow: hidden` 只能挂在 `.dl-line` 自己身上，而它一旦被压到
               100% 宽就量不出「到底超了多少」。 */}
           <div className="dl-clip" data-ov={ov > 0 ? 'true' : 'false'}>
@@ -554,16 +493,11 @@ export function DesktopLyricsWindow() {
                 fontSize: mainSize,
                 letterSpacing: tracking ? tracking + 'px' : undefined,
                 marginRight: tracking ? -tracking : undefined,
-                /* 唱到哪儿：0~1，CSS 用它切渐变（@property 注册过，可以平滑过渡） */
-                ['--q' as never]: Math.round(ratio * 1000) / 1000,
                 ['--dl-hl' as never]: hl,
-                /* 换句动画的起点：本位的九成（幅度小才不抢眼，见 growFrom 注释） */
-                ['--dl-from' as never]: growFrom.toFixed(1) + 'px',
-                /* 长句横移：唱完这一句正好把最后一个字推到窗口右边缘 */
-                ['--dl-x' as never]: wrapX.toFixed(1) + 'px',
               }}
             >
               {line}
+              <span ref={fillRef} className="dl-fill" aria-hidden="true">{line}</span>
             </div>
           </div>
           <div className="dl-clip">

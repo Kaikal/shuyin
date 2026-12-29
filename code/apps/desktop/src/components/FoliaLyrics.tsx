@@ -12,8 +12,7 @@
  * 三态 waiting → active → passed，active 用弹性曲线弹出（spring 观感）。
  *
  * 流畅度（v0.1.9 专门修过一轮）：
- *   · 位置快照 250ms 一跳，直接拿它推进状态会「一顿一顿」——这里用 useSmoothTime
- *     插值到 16Hz，字亮起的时刻才和歌对得上
+ *   · 逐帧判断边界，只在换字或换句时更新组件。
  *   · waiting 态不再用 filter: blur（WebView2 在软件渲染下逐字虚化非常贵），
  *     改成纯 opacity + transform，合成器只做位移和透明度
  *   · 前后句的 JSX 用 useMemo 锁住，只有换句时才重建
@@ -23,13 +22,14 @@ import type { LyricsDoc } from '@shuyin/core'
 import { IconRefresh } from './icons'
 import { LyricSearchForm } from './LyricSearchForm'
 import { lyricsLookDef, useLyricsLook } from '../lib/lyricsLook'
-import { indexAt, lineSpan, useSmoothTime } from '../lib/smoothClock'
+import { indexAt, lineSpan, useLyricClock, useLyricFrames } from '../lib/smoothClock'
 import { visualWidth } from '../lib/textFit'
 
 interface Props {
   doc: LyricsDoc | null
   loading: boolean
   currentTime: number
+  playing: boolean
   /** 0~1，驱动背景光晕漂移 */
   progress?: number
   onSeek?(t: number): void
@@ -39,7 +39,7 @@ interface Props {
   trackTitle?: string
   trackArtist?: string
   /**
-   * 这块歌词现在看不看得见（默认 true）：看不见就别开 16Hz 的平滑时钟。
+   * 这块歌词现在看不看得见（默认 true）：看不见就停止逐帧更新。
    * 不叫 active：组件里 `active` 已经是「当前句下标」。
    */
   live?: boolean
@@ -104,7 +104,7 @@ function rand(seed: number): number {
   return x - Math.floor(x)
 }
 
-export function FoliaLyrics({ doc, loading, currentTime, progress = 0, onSeek, onSearchOnline, trackTitle, trackArtist, live = true, flat = false }: Props) {
+export function FoliaLyrics({ doc, loading, currentTime, playing, progress = 0, onSeek, onSearchOnline, trackTitle, trackArtist, live = true, flat = false }: Props) {
   const [lookId] = useLyricsLook()
   const look = lyricsLookDef(lookId)
   const boxRef = useRef<HTMLDivElement>(null)
@@ -118,7 +118,7 @@ export function FoliaLyrics({ doc, loading, currentTime, progress = 0, onSeek, o
   const wheelAcc = useRef(0)
 
   /* 250ms 的台阶插值成连续时间：字亮起的时机跟着歌走，而不是跟着快照走 */
-  const now = useSmoothTime(currentTime, 16, live)
+  const { clock: playback, time: now } = useLyricClock(currentTime, playing)
 
   useEffect(() => {
     const el = boxRef.current
@@ -191,19 +191,17 @@ export function FoliaLyrics({ doc, loading, currentTime, progress = 0, onSeek, o
   const units = useMemo(() => splitUnits(curText), [curText])
 
   /** 唱到第几个字：LRC 只有整行时间，按字数均分 */
-  let activeUnit = -1
-  if (cur && cur.time >= 0 && units.length) {
-    const total = Array.from(curText).length
-    const nx = lines[viewIndex + 1]
-    const span = lineSpan(total, cur.time, nx ? nx.time : 0, 0)
-    if (viewIndex === active) {
-      const ratio = Math.min(1, Math.max(0, (now - cur.time) / span))
-      activeUnit = Math.min(units.length - 1, Math.floor(ratio * total))
-    } else {
-      // 翻到了别的句子：按播放位置判「这句已经唱完」还是「还没唱到」
-      activeUnit = now >= cur.time + span ? units.length : -1
-    }
+  const total = Array.from(curText).length
+  const span = cur && cur.time >= 0 ? lineSpan(total, cur.time, lines[viewIndex + 1]?.time ?? 0, 0) : 0
+  const unitAt = (t: number) => {
+    if (!span || !cur || !units.length) return -1
+    if (viewIndex !== active) return t >= cur.time + span ? units.length : -1
+    const ratio = Math.min(1, Math.max(0, (t - cur.time) / span))
+    return Math.min(units.length - 1, Math.floor(ratio * total))
   }
+  const activeUnit = unitAt(now)
+  useLyricFrames(playback, live && !loading && !!lines.length, t =>
+    indexAt(lines, t) !== active || unitAt(t) !== activeUnit)
 
   /*
    * 一句放不下就整体收字号；长句收得更多，短句贴到 ~90% 宽。

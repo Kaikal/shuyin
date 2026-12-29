@@ -322,7 +322,7 @@ html:not([data-shell='phone']) .page-slot[data-active='true'] > .page:not([hidde
   color: var(--sy-text-2);
   opacity: 0.4;
   cursor: default;
-  transition: opacity 200ms var(--sy-ease-soft), color 200ms var(--sy-ease-soft), font-size 200ms var(--sy-ease-soft);
+  transition: opacity 200ms var(--sy-ease-soft), color 200ms var(--sy-ease-soft);
   border-radius: 8px;
 }
 .lyric-line > span:first-child {
@@ -403,7 +403,7 @@ html:not([data-shell='phone']) .page-slot[data-active='true'] > .page:not([hidde
   letter-spacing: 0.03em;
   color: var(--sy-text-1);
   opacity: 0.3;
-  transition: opacity 260ms var(--sy-ease-soft), color 260ms var(--sy-ease-soft), font-size 260ms var(--sy-ease-soft);
+  transition: opacity 260ms var(--sy-ease-soft), color 260ms var(--sy-ease-soft);
 }
 .lyrics.immersive .lyric-line > .lyric-text {
   max-width: 100%;
@@ -430,55 +430,30 @@ html:not([data-shell='phone']) .page-slot[data-active='true'] > .page:not([hidde
 }
 .lyrics.immersive .lyrics-empty .t { font-size: 15px; }
 
-/* KTV 染色（当前句）：整行从左往右被主题色「唱」过去。
-   逐字换色做不到这个——它会一格一格跳，而且边界是硬的。
-   --kara 必须在 @property 里注册过才吃 transition，否则照样是台阶。
-
-   **实现 v3（clip-path 揭示）：**
-   以前是 background-clip:text 渐变 + drop-shadow 辉光，--kara 每帧插值 →
-   渐变文字**每一帧都整行重绘**（低端 GPU 上就是「染色一卡一卡」，2026-11-21
-   平板 gfxinfo 实测 12% 掉帧、Slow issue draw commands 全在这）。
-   v2 曾用双层滑入（fill translateX + 外层 overflow:hidden 裁切），但 wrap
-   跑马灯模式下当前句的文字盒必须 overflow:visible（位移就挂在它身上），
-   滑入层整层漏出来和底层叠印 = 「当前句文字重影」。
-   v3：fill 永远和底层逐字对齐不位移，用 clip-path:inset 把右侧未唱部分
-   裁掉——不需要任何裁切祖先，和 wrap 完全兼容；裁切在合成器上做，
-   文字光栅仍然只做一次。
-
-   **过渡挂在 .lyric-text.kara 自己身上，不挂 .lyrics 根节点。**
-   挂根节点时这个值是「继承」的：上一句唱到 1.0，换行那一刻新句继承到的也是 1.0，
-   过渡把它拉回 0 的这 40ms 里，新句会先亮一片再退掉（用户反馈的「先染几个字又回退」）。
-   挂在自己身上，新行没有继承值，天然从 0 起，也不会影响别的行。 */
-@property --kara {
-  syntax: '<number>';
-  inherits: true;
-  initial-value: 0;
-}
-
+/* 两层文字保持重合，只裁切上层。长句的横移作用于两层共同的文字盒。 */
 .lyric-text.kara {
   position: relative;
-  transition: --kara 40ms linear;
-  /* 没唱到的部分暗一档——KTV 逻辑：亮的是已经唱过去的，暗的是还没到的 */
   color: var(--sy-text-1-a56);
 }
-/* **不要**给 .lyric-text.kara 写 overflow:hidden。
-   wrap（跑马灯）模式下当前句的文字要撑出整行、按 --wrap-x 平移，
-   位移就挂在 .lyric-text 的 transform 上——overflow:hidden 会把移出
-   自己盒子的字裁掉，跑马灯直接只剩第一个字。裁切不在外层做：
-   .kara-fill 自己用 clip-path 揭示，天然不需要任何裁切祖先。 */
+/* 换句时按最终字号一次排版，只缩放文字。手机行字号固定，无需缩放。 */
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-shell='phone']):not([data-reduced-motion='true']) .lyric-text.kara {
+    animation: lyric-emphasis 210ms var(--sy-ease-soft);
+  }
+}
+@keyframes lyric-emphasis {
+  from { scale: 0.87; }
+  to { scale: 1; }
+}
+.lyrics:not(.immersive):not([data-align='center']) .lyric-text { transform-origin: left center; }
+.lyrics:not(.immersive)[data-align='right'] .lyric-text { transform-origin: right center; }
+.lyrics[data-ov='true'] .lyric-line.active .lyric-text { transform-origin: left center; }
 .lyric-text.kara .kara-fill {
   position: absolute;
-  left: 0;
-  top: 0;
-  width: 100%;
+  inset: 0;
   color: var(--sy-accent-soft);
-  /* fill 永远和底层文字逐字对齐（**不位移**），用 clip-path 把右侧
-     「没唱到的部分」裁掉：kara=0 → inset(0 100% 0 0) 全裁（全暗），
-     kara=1 → inset(0 0 0 0) 全露（全亮）。以前是 translateX 滑入 +
-     外层 overflow 裁切——wrap 模式外层必须 visible（跑马灯），滑入层
-     整层漏出来和底层叠印 = 「当前句文字重影」（2026-11-21 平板实拍）。
-     clip-path 裁切在合成器上做，文字光栅仍然只做一次。 */
-  clip-path: inset(0 calc((1 - var(--kara, 0)) * 100%) 0 0);
+  clip-path: inset(0 100% 0 0);
+  will-change: clip-path;
   pointer-events: none;
   text-shadow: none;
 }
@@ -1458,30 +1433,18 @@ html:not([data-shell='phone']) .page-slot[data-active='true'] > .page:not([hidde
   place-items: center;
   padding: 32px;
   background: var(--sy-bg-base-a64);
-  animation: modal-fade var(--sy-dur-modal, 220ms) var(--sy-ease-soft);
+  opacity: 1;
+  transition: opacity var(--sy-dur-modal, 220ms) var(--sy-ease-soft);
 }
-/*
- * 退场：遮罩淡出、卡片往下沉一点点再消失（160ms，比进场略快）。
- * 只动 opacity 和 8px 位移——弹窗卡片本身带阴影，缩放会让阴影重新算一遍。
- */
+/* 遮罩和卡片只淡出一次。中途反向开关时从当前透明度、位置继续。 */
 .modal-scrim[data-closing='true'] {
   pointer-events: none;
-  animation: modal-fade-out 160ms var(--sy-ease-soft) forwards;
+  opacity: 0;
+  transition-duration: 160ms;
 }
 .modal-scrim[data-closing='true'] .modal-card {
-  animation: modal-rise-out 160ms var(--sy-ease-panel) forwards;
-}
-@keyframes modal-fade {
-  from { opacity: 0; }
-  to { opacity: 1; }
-}
-@keyframes modal-fade-out {
-  from { opacity: 1; }
-  to { opacity: 0; }
-}
-@keyframes modal-rise-out {
-  from { opacity: 1; transform: none; }
-  to { opacity: 0; transform: translateY(8px); }
+  transform: translateY(8px);
+  transition-duration: 160ms;
 }
 
 .modal-card {
@@ -1497,11 +1460,15 @@ html:not([data-shell='phone']) .page-slot[data-active='true'] > .page:not([hidde
   background: var(--sy-bg-elevated);
   box-shadow: 0 30px 80px rgba(0, 0, 0, 0.55);
   overflow: hidden;
-  animation: modal-rise var(--sy-dur-modal, 220ms) var(--sy-ease-panel);
+  transition: transform var(--sy-dur-modal, 220ms) var(--sy-ease-panel);
 }
-@keyframes modal-rise {
-  from { opacity: 0; transform: translateY(10px) scale(0.985); }
-  to { opacity: 1; transform: none; }
+@starting-style {
+  .modal-scrim { opacity: 0; }
+  .modal-card { transform: translateY(10px); }
+}
+html[data-reduced-motion='true'] .modal-card { transform: none !important; }
+@media (prefers-reduced-motion: reduce) {
+  .modal-card { transform: none !important; }
 }
 
 .modal-head {
@@ -1589,7 +1556,18 @@ html:not([data-shell='phone']) .page-slot[data-active='true'] > .page:not([hidde
 }
 .dlp-dir-hint { flex: none; margin-left: auto; color: var(--sy-text-4); }
 
-.dlp-list { display: flex; flex-direction: column; gap: 2px; padding-bottom: 24px; }
+.dlp-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior-y: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-bottom: 24px;
+}
+.dlp-list > * { flex: none; }
 .dlp-group {
   margin: 12px 0 6px;
   font-size: 11px;

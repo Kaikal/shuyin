@@ -168,6 +168,7 @@ export const KEYS = {
   wasPlaying: 'player.wasPlaying',    // 退出时是否在播（配合「自动续播」开关）
   autoResume: 'player.autoResume',    // 启动时自动接着播放
   repeat: 'queue.repeat',             // sequence | one | shuffle
+  shuffleOrder: 'queue.shuffleOrder',
   queueIds: 'queue.ids',              // 队列曲目 id 顺序
   /**
    * 队列曲目的完整快照（LocalTrack[]）。
@@ -187,6 +188,7 @@ export const KEYS = {
   swipeHint: 'ui.swipeHint',          // 手机播放页「左右滑动切换」提示是否已经看过（看一次就不再打扰）
   lyricsLook: 'ui.lyricsLook',        // 沉浸式歌词观感（流光 / 浮名 / 群唱）
   lyricAlign: 'ui.lyricAlign',        // 播放页右栏歌词对齐（left | center | right）
+  lyricScript: 'ui.lyricScript',      // 中文歌词显示为简体、繁体或原文
   spectrumStyle: 'spectrum.style',     // 频谱样式（柱状 / 电平表 / 音浪 …）
   spectrumPos: 'spectrum.pos',         // 频谱摆放位置（播放条 / 四边 / 封面环绕）
   /** 手机播放页的频谱位置（封面外圈 / 页面底部 / 页面顶部）——和桌面那套位置语义不同，分开存 */

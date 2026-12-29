@@ -237,16 +237,23 @@ export function playTracks(
   }
 }
 
-/** next/previous：根据循环模式推进指针；返回 null 表示队列播完（停止） */
-export function nextIndex(s: QueueState, auto: boolean): number | null {
+/** 仅复用与当前队列完全匹配的随机顺序。旧存档没有顺序时，从当前歌曲重新洗牌。 */
+export function restoreShuffleOrder(queue: LocalTrack[], currentId: string | null, saved: string[] | null): string[] {
+  const ids = new Set(queue.map(t => t.id))
+  if (Array.isArray(saved) && saved.length === queue.length && saved.every(id => ids.delete(id))) return saved
+  return shuffleOrder(queue, currentId)
+}
+
+/** 手动切歌与曲终预加载必须沿同一份随机顺序回绕。 */
+export function nextIndex(s: QueueState, _auto: boolean): number | null {
   const n = s.queue.length
   if (n === 0) return null
   if (s.repeat === 'shuffle') {
-    if (n === 1) return auto ? 0 : 0
+    if (n === 1) return 0
     const cur = s.queue[s.index]?.id ?? null
     const pos = cur ? s.order.indexOf(cur) : -1
     if (pos === -1) return null
-    if (pos === n - 1) return auto ? indexOfId(s, s.order[0]) : null
+    if (pos === n - 1) return indexOfId(s, s.order[0])
     return indexOfId(s, s.order[pos + 1])
   }
   if (s.index >= n - 1) {
@@ -309,6 +316,24 @@ export function advance(s: QueueState): QueueState & { event: PlayerEvent } | nu
   const i = nextIndex(s, true)
   if (i == null) return null
   return { ...s, index: i, event: { type: 'track-changed', queue: s.queue, index: i } }
+}
+
+/** 按实际曲终顺序预告。随机模式沿用已有顺序，单曲循环允许重复填充。 */
+export function upcomingTracks(s: QueueState, limit: number) {
+  const plan: { index: number; track: LocalTrack }[] = []
+  if (!currentTrack(s)) return plan
+  const seen = new Set<number>()
+  let cursor = s
+  while (plan.length < limit) {
+    const next = advance(cursor)
+    if (!next || (s.repeat !== 'one' && seen.has(next.index))) break
+    const track = currentTrack(next)
+    if (!track) break
+    plan.push({ index: next.index, track })
+    seen.add(next.index)
+    cursor = next
+  }
+  return plan
 }
 
 /** 切换循环模式；进入 shuffle 时重建随机顺序 */
@@ -406,7 +431,11 @@ export function enqueue(s: QueueState, track: LocalTrack, position: 'end' | 'nex
   const queue = position === 'end'
     ? [...s.queue, track]
     : [...s.queue.slice(0, s.index + 1), track, ...s.queue.slice(s.index + 1)]
-  const order = s.repeat !== 'shuffle' ? queue.map(t => t.id) : [...s.order, track.id]
+  const order = s.repeat !== 'shuffle' ? queue.map(t => t.id) : [...s.order]
+  if (s.repeat === 'shuffle') {
+    const at = position === 'next' ? order.indexOf(s.queue[s.index]?.id) : -1
+    order.splice(at < 0 ? order.length : at + 1, 0, track.id)
+  }
   return { ...s, queue, order: order.length === queue.length ? order : queue.map(t => t.id) }
 }
 

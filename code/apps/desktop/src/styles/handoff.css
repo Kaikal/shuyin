@@ -1938,11 +1938,12 @@ html[data-shell='phone'] .settings-page .tc-del { width: 16px; height: 16px; top
   z-index: 130;
   display: flex;
   align-items: flex-end;
-  background: rgba(0, 0, 0, 0);
-  transition: background 200ms var(--sy-ease-soft);
+  background: rgba(0, 0, 0, 0.5);
+  opacity: 0;
+  transition: opacity 200ms var(--sy-ease-soft);
   pointer-events: none;
 }
-.sheet-scrim.open { background: rgba(0, 0, 0, 0.5); pointer-events: auto; }
+.sheet-scrim.open { opacity: 1; pointer-events: auto; }
 
 .sheet {
   width: 100%;
@@ -1954,12 +1955,18 @@ html[data-shell='phone'] .settings-page .tc-del { width: 16px; height: 16px; top
   border-radius: var(--hd-r-sheet) var(--hd-r-sheet) 0 0;
   background: var(--hd-bg-sheet);
   box-shadow: 0 -8px 30px rgba(0, 0, 0, 0.6);
-  transform: translateY(24px);
-  opacity: 0;
-  transition: transform 200ms cubic-bezier(0.2, 0, 0, 1), opacity 200ms cubic-bezier(0.2, 0, 0, 1);
+  transform: translateY(calc(var(--sheet-dy, 0px) + 24px));
+  transition: transform 200ms cubic-bezier(0.2, 0, 0, 1);
   touch-action: pan-y;
+  overscroll-behavior: contain;
 }
-.sheet.open { transform: translateY(0); opacity: 1; }
+.sheet.open { transform: translateY(var(--sheet-dy, 0px)); }
+.sheet[data-dragging='true'] { transition: none; }
+.sheet-scrim .sheet:not(.spx) .sheet-head { touch-action: pan-x; }
+@starting-style {
+  .sheet-scrim.open { opacity: 0; }
+  .sheet.open { transform: translateY(24px); }
+}
 
 .sheet-grip {
   display: block;
@@ -2090,7 +2097,7 @@ html[data-shell='desk'] .sheet-scrim {
   justify-content: center;
   padding: 24px;
 }
-html[data-shell='desk'] .sheet-scrim.open { background: rgba(0, 0, 0, 0.58); }
+html[data-shell='desk'] .sheet-scrim { background: rgba(0, 0, 0, 0.58); }
 html[data-shell='desk'] .sheet {
   width: min(420px, 100%);
   max-height: 80vh;
@@ -2131,6 +2138,9 @@ html[data-shell='desk'] .sheet-sw[data-on='1'] { background: var(--sy-accent); }
 
 /* 减弱动效：只淡入，不位移 */
 html[data-reduced-motion='true'] .sheet { transform: none; }
+@media (prefers-reduced-motion: reduce) {
+  .sheet.open, .sheet { transform: none; }
+}
 
 /*
  * 手机 · 设置分类条。
@@ -4546,16 +4556,8 @@ html[data-shell='phone'] .imm-mp-lyricbody .lyrics.immersive .lyric-line.active 
   opacity: 1;
   text-shadow: none;
 }
-/*
- * KTV 染色（当前句）在手机上是坏的：基础样式用 `color-mix()` 拼未唱段的颜色，
- * WebView 104 不认 color-mix → 整条 `background-image` 作废，而文字又被设成
- * `color: transparent`，于是**当前句整行消失**（看着像漏了一句）。
- * 这里用写死的 rgba 重写渐变，唱过的部分是强调色、没唱的是 40% 白，
- * 逐字推进的效果保留。
- */
+/* 手机沿用正文色和主题高亮色，裁切逻辑与桌面一致。 */
 html[data-shell='phone'] .imm-mp-lyricbody .lyrics .lyric-text.kara {
-  /* 染色已改成双层滑入（见 pages.css 的 .lyric-text.kara），这里只换配色：
-     唱过 = 强调色，没唱 = 正文色。旧的渐变方案整行每帧重绘，低端机上掉帧 */
   color: var(--hd-text-1);
 }
 html[data-shell='phone'] .imm-mp-lyricbody .lyrics .lyric-text.kara .kara-fill {
@@ -4564,7 +4566,7 @@ html[data-shell='phone'] .imm-mp-lyricbody .lyrics .lyric-text.kara .kara-fill {
 html[data-shell='phone'] .imm-mp-lyricbody .lyrics.immersive .lyric-line:hover { opacity: 1; }
 html[data-shell='phone'] .imm-mp-lyricbody .lyrics.immersive .lyric-line.active:hover { opacity: 1; }
 
-/* 长句：不缩字号，超出就裁；唱到这一句时文字块按 --wrap-x 横向推到末尾露出来 */
+/* 长句：不缩字号，超出就裁；唱到这一句时文字块横向推到末尾露出来 */
 html[data-shell='phone'] .imm-mp-lyricbody .lyrics[data-wrap='true'] .lyric-line { overflow: hidden; }
 html[data-shell='phone'] .imm-mp-lyricbody .lyrics[data-wrap='true'] .lyric-line > .lyric-text {
   max-width: 100%;
@@ -4578,7 +4580,6 @@ html[data-shell='phone'] .imm-mp-lyricbody .lyrics[data-wrap='true'] .lyric-line
   overflow: visible;
   text-overflow: clip;
   will-change: transform;
-  transform: translateX(var(--wrap-x, 0px));
 }
 /* 居中 + 长句会互相打架：居中的行比盒子宽时，左右同时被裁，
    而横推只能往左走 → 左边的字永远露不出来。当前句一旦超出，就临时靠左，

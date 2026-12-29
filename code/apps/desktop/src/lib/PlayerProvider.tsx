@@ -9,13 +9,15 @@ import {
 } from 'react'
 import {
   advance, clearQueue, currentTrack, cycleRepeat, enqueue, initialQueueState,
-  playTracks, removeFromQueue, reorderQueue, skipNext, skipPrev,
+  playTracks, removeFromQueue, reorderQueue, restoreShuffleOrder, skipNext, skipPrev, upcomingTracks,
   type LocalTrack, type LyricsDoc, type QueueState, type RepeatMode,
 } from '@shuyin/core'
 import { bridge, isAndroid, type PlayerStateSnapshot, type ScanProgressPayload, type ScanScope } from './bridge'
 import { toast } from './toast'
 import { lastKnownPlayerState } from './native/android'
 import { forceOnlineLyrics, loadLyrics, lyricAt } from './lyrics'
+import type { LyricScript } from './lyricScript'
+import { useLyricDisplay } from './useLyricDisplay'
 import { KEYS, SCAN_VERSION, settings } from './settings'
 import { NoPlayableSourceError, type PlatformSource } from '@shuyin/lx-provider'
 import { favRecOf, useFavs } from './favTracks'
@@ -23,16 +25,16 @@ import { mergeNativePending, recordHistory } from './history'
 import {
   builtinSource, coverForTrack, effectiveSong, ensureRegistry, forgetResolved, forgetSubstitute, getPreferredQuality, isCacheCopyTrack, isNetworkFailure, isOnlineTrack, nativeChainItem,
   nativeCookies, nativeScripts, NoSourceError, noteQualityWorks, onlineLyric, pinSongs,
-  qualityDropMatters, resolvePlayUrl, songOf, sourceManager, trackOfId,
-  usableQualities,
+  qualityDropMatters, resolvedSource, resolvePlayUrl, songOf, sourceManager, trackOfId,
+  usableQualities, type ResolvedPlay,
 } from './online'
 import { cachedAudio, cachedAudioQuality, cachedAudioSource, dropCachedAudio, hasCachedAudio, noteNetworkWeak, warmCache } from './audioCache'
 import { normalizeCoverUrl } from './coverHost'
 import { cachedCoverPath, cachedLyric, rememberCover, rememberLyric, mediaCacheVersion } from './mediaCache'
 import { isIOS } from './shellMode'
-import { installIdleTracking, userActive, waitIdle } from './idle'
+import { installIdleTracking, waitIdle } from './idle'
 import { diag } from './diag'
-import { canAdvance, canAutoSkipLoadFailure, earlyEnd, publishPrefetch } from './playbackPolicy'
+import { cacheLabel, canAdvance, canAutoSkipLoadFailure, earlyEnd, playbackIndex, playbackSource, publishPrefetch, tailCatchUpIndex } from './playbackPolicy'
 import { parseLrc, plainLyricLines } from '@shuyin/core'
 
 async function savedScanDirs(scope: ScanScope): Promise<string[]> {
@@ -66,37 +68,6 @@ function queueFingerprint(q: QueueState): string {
 }
 
 /**
- * 「原生停在曲末、但下标比界面靠后」时，认出这一帧说的是**哪一首放完了**。
- *
- * 后台 WebView 被系统冻住期间，原生一路 auto / relay 自己往下接，前端完全没跟上。
- * 醒来那一刻原生往往正停在某首的曲末（relay 现场取链、`playing=false`、进度=时长），
- * 帧里的 `index` 就是刚放完那首，而界面还停在几首之前。这种帧不能当「过期残值」丢掉：
- * 一丢，`ended` 分支会因为「下标对不上」装死，`silent-end` 又拿**界面那个旧下标**
- * 去算下一首，于是一口气往回跳好几首（2026-12-03 app(4).log：原生停在 23「满分」
- * 曲末，界面还在 18「公子向北走」，silent-end 把队列从 18 推到 19「别人」）。
- *
- * 但还有另一种长得一样的帧必须继续丢：原生 relay 已经把 `index` 推到**新歌**、
- * 位置却还是上一首的尾巴（2026-12-02「牡丹亭一秒没播」）。这时候按 at 往下接
- * 就会再跳一首。区分靠 `duration`——它是这段音频的真身：和 `queue[at]` 的元数据
- * 对得上，说明这帧说的就是 at 自己；对不上，那就是上一首的尾巴，别碰。
- */
-function tailCatchUpIndex(
-  q: QueueState,
-  p: { index?: unknown; playing?: unknown; position?: unknown; duration?: unknown },
-): number | null {
-  const at = typeof p.index === 'number' ? p.index : -1
-  if (at <= q.index || at >= q.queue.length) return null
-  if (p.playing === true) return null
-  const dur = typeof p.duration === 'number' ? p.duration : 0
-  const pos = typeof p.position === 'number' ? p.position : 0
-  if (!(dur > 0) || pos < dur - 3) return null
-  const t = q.queue[at]
-  if (!t || !(t.duration > 0)) return null
-  if (Math.abs(t.duration - dur) > 5) return null
-  return at
-}
-
-/**
  * 定时关闭的状态（安卓原生是唯一真相，见 apps/android/.../SleepTimer.kt）。
  *
  * `remain` 是**剩余秒数**，不是时间戳：原生每秒对一次墙钟，前端拿到的就是
@@ -112,7 +83,9 @@ export interface SleepState {
 interface PlayerCtx {
   queueState: QueueState
   current: LocalTrack | null
-  snapshot: PlayerSnapshot
+  snapshot: Pick<PlayerSnapshot, 'playing' | 'duration' | 'volume'>
+  /** 仅供事件回调即时读取，渲染进度请用 usePlayerProgress。 */
+  getPosition(): number
   scanning: boolean
   scanProgress: ScanProgressPayload | null
   library: LocalTrack[]
@@ -199,6 +172,9 @@ interface PlayerCtx {
   stopPlayback(): void
   /** 当前曲目的歌词（本地 lrc/内嵌 → 在线兜底），全应用共用一份 */
   lyrics: LyricsDoc | null
+  originalLyrics: LyricsDoc | null
+  lyricScript: LyricScript
+  setLyricScript(script: LyricScript): void
   lyricsLoading: boolean
   /** 重新取歌词；force=true 时强制走在线搜索；`q` 是用户手动填的歌名 / 歌手 */
   reloadLyrics(force?: boolean, q?: { title?: string; artist?: string }): void
@@ -268,6 +244,7 @@ const cleanLibrary = (list: LocalTrack[]): LocalTrack[] =>
   list.some(t => isCacheCopyTrack(t)) ? list.filter(t => !isCacheCopyTrack(t)) : list
 
 const Ctx = createContext<PlayerCtx | null>(null)
+const ProgressCtx = createContext<PlayerSnapshot | null>(null)
 
 /**
  * 原生那一帧状态里「这次 resume 有没有落脚点」需要看的几个字段。
@@ -316,7 +293,7 @@ function hasNativeSource(live: LiveProbe | null): boolean {
  */
 function nativeSrcOf(live: LiveProbe | null): string {
   if (!live) return ''
-  return live.trackUrl || live.trackPath || live.track_url || live.track_path || ''
+  return live.trackUrl || live.track_url || live.trackPath || live.track_path || ''
 }
 
 /**
@@ -444,6 +421,13 @@ export function usePlayer(): PlayerCtx {
   return c
 }
 
+/** 只有播放条、进度条和播放页订阅位置。五个常驻页面无需每半秒重绘。 */
+export function usePlayerProgress() {
+  const snapshot = useContext(ProgressCtx)
+  if (!snapshot) throw new Error('usePlayerProgress must be used within PlayerProvider')
+  return snapshot
+}
+
 export function PlayerProvider({ children }: { children: ReactNode }) {
   const [queueState, setQueueState] = useState<QueueState>(initialQueueState)
   const [snapshot, setSnapshot] = useState<PlayerSnapshot>({ playing: false, position: 0, duration: 0, volume: 0.8, buffered: 0 })
@@ -491,8 +475,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    *   · `trackError` 只描述**当前这一首**，5 秒后自动切下一首，不需要按钮。
    */
   const [trackError, setTrackError] = useState<string | null>(null)
-  const [lyrics, setLyrics] = useState<LyricsDoc | null>(null)
-  const [lyricsLoading, setLyricsLoading] = useState(false)
+  const [rawLyrics, setRawLyrics] = useState<{ id: string; doc: LyricsDoc } | null>(null)
+  const [fetchingLyrics, setLyricsLoading] = useState(false)
   /**
    * 加载态：只在**用户能感知到等待**的时候亮（延迟 220ms 再显示，
    * 本地文件几十毫秒就出声，没必要闪一下转圈）。
@@ -692,6 +676,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    * 同一家换个音源脚本，多半还是同一段 30 秒试听。
    */
   const lastPlatform = useRef<PlatformSource | null>(null)
+
   /** 因为「只有试听」而跳过的平台（按曲目记：换歌清零，见 startLoad） */
   const trialSkip = useRef<{ key: string; platform: PlatformSource | null }>({ key: '', platform: null })
   /** 试听重试次数（按曲目记）。跳两次还都是试听就停手，把话说清楚 */
@@ -871,6 +856,43 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    * 时清空。
    */
   const nativeSrc = useRef<{ key: string; src: string } | null>(null)
+  // 预取只解析直链。等播放器确认正在使用这条直链，再安排整曲缓存。
+  const pendingCache = useRef<{ id: string; play: ResolvedPlay; replace: boolean } | null>(null)
+
+  const showSource = useCallback((track: LocalTrack, play: ResolvedPlay | null, replace = false) => {
+    lastSourceId.current = play?.sourceId ?? null
+    lastPlatform.current = play?.platform ?? null
+    setOnlineSource(play ? play.sourceName + (play.unverified ? ' · 未校验' : '') : null)
+    setOnlineQuality(play?.quality ?? null)
+    setOnlineVia(play?.switched ? play.platformName : null)
+    setOnlineActual(play?.switched && play.matchedSinger && play.matchedSinger !== track.artist
+      ? { name: play.matchedName || track.title, singer: play.matchedSinger }
+      : null)
+    if (play) {
+      lastGoodQualityRef.current = play.quality
+      noteQualityWorks(track.id, play.quality)
+    }
+    pendingCache.current = play ? { id: track.id, play, replace } : null
+  }, [])
+
+  // 原生接歌、前台接管、恢复会话均可能绕过 startLoad。
+  const adoptSource = useCallback((track: LocalTrack, index: number, live: LiveProbe) => {
+    const source = playbackSource(live, index)
+    const online = isOnlineTrack(track)
+    const key = trackKey(track)
+    nativeSrc.current = source ? { key, src: source.src } : null
+    setOnlineNotice(null)
+    showSource(track, online && source && !source.cached ? resolvedSource(track.id, source.src) : null)
+    if (!online || !source?.cached) return
+    setOnlineSource(cacheLabel(cachedAudioSource(track.id)))
+    const seq = onlineSeq.current
+    void cachedAudioQuality(track.id).then(quality => {
+      if (seq !== onlineSeq.current || nativeSrc.current?.key !== key || nativeSrc.current.src !== source.src) return
+      setOnlineSource(cacheLabel(cachedAudioSource(track.id)))
+      setOnlineQuality(quality)
+      if (quality) lastGoodQualityRef.current = quality
+    })
+  }, [showSource])
   /**
    * 原生手里装着的是不是**这首歌**（而不只是「同一个下标」）。
    *
@@ -920,7 +942,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    * 就是用户 2026-11-24 报的：歌在响、锁屏卡片也对，**App 里的封面标题停在
    * 上一首**——因为只有事件流那条路会对齐下标，而它没在跑。
    */
-  const syncNativeIndexRef = useRef<(st: { auto?: unknown; relayed?: unknown; index?: unknown; playing?: unknown; position?: unknown; duration?: unknown }) => void>(() => {})
+  const syncNativeIndexRef = useRef<(st: LiveProbe & { auto?: number; relayed?: number; position?: number; duration?: number }) => void>(() => {})
   /**
    * 「我刚刚点的那一下」——播放态的操作意图。
    *
@@ -960,7 +982,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    * 暂停后明明没有新信息，它也照样一秒四次地转。
    *
    * 现在只在真的变了的时候提交：播放态 / 时长 / 音量 / 缓冲，或位置跨过半秒。
-   * 时间标签本来就是秒级显示，进度条 250ms 与 500ms 的步进肉眼分不出来。
+   * 暂停时保留原生的最终位置，避免乐观暂停把歌词定在上一个半秒。
    */
   /**
    * 事件流报上来的播放态要不要采信（见上方 `playWant` 的说明）。
@@ -982,7 +1004,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       Math.abs(prev.duration - next.duration) < 0.01 &&
       Math.abs(prev.volume - next.volume) < 0.005 &&
       Math.abs((prev.buffered ?? 0) - (next.buffered ?? 0)) < 0.5 &&
-      Math.round(prev.position * 2) === Math.round(next.position * 2)
+      (next.playing ? Math.round(prev.position * 2) === Math.round(next.position * 2)
+        : Math.abs(prev.position - next.position) < 0.01)
     if (same) return
     snapRef.current = next
     setSnapshot(next)
@@ -1054,6 +1077,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      * 否则 900ms 那个「按住上一首」的定时器分不清自己是不是已经被顶掉了。
      */
     const seq = ++onlineSeq.current
+    showSource(track, null)
+    setOnlineNotice(null)
     loadIndex.current = index
     /* 点名：这一首没被原生认账之前，谁都不许把下标对齐回旧歌（见 pendingIndex） */
     pendingIndex.current = index
@@ -1095,6 +1120,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       typeof opts?.startAt === 'function' ? Math.max(0, opts.startAt()) : Math.max(0, opts?.startAt ?? 0)
 
     if (!online) {
+      setOnlineBusy(false)
       /* 本地曲目交给原生直接读文件，这一下就算「已加载」 */
       loadedRef.current = key
       nativeSrc.current = { key, src: track.path }
@@ -1183,11 +1209,6 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     if (excluded.current.key !== key) excluded.current = { key, ids: [] }
 
     setOnlineBusy(true)
-    setOnlineSource(null)
-    setOnlineQuality(null)
-    setOnlineVia(null)
-    setOnlineActual(null)
-    setOnlineNotice(null)
     /*
      * **在线取链前先把目标同步交给原生**（2026-12-25「切歌单播放，立马锁屏」）：
      *
@@ -1234,7 +1255,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           + ` src=${cachedAudioSource(track.id) || '?'}`,
         )
         setOnlineBusy(false)
-        setOnlineSource('本地缓存')
+        setOnlineSource(cacheLabel(cachedAudioSource(track.id)))
         pullFail.current = 0
         retryTries.current = { key: '', n: 0 }
         setLastError(null)
@@ -1245,7 +1266,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
          * 档位以缓存索引里记的为准（没有就按用户当前偏好兜底）。
          */
         void cachedAudioQuality(track.id)
-          .then(q => qualityPickRef.current.get(track.id) ?? q ?? getPreferredQuality())
+          .then(q => q ?? qualityPickRef.current.get(track.id) ?? getPreferredQuality())
           .then(q => {
             if (seq !== onlineSeq.current) return
             setOnlineQuality(q)
@@ -1297,40 +1318,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           /* 上一首的失败提示不能赖在新歌上：取链成功就撤掉 */
           setLastError(null)
           setTrackError(null)
-          lastSourceId.current = r.sourceId
-          lastPlatform.current = r.platform
-          /* 未校验的地址要标出来：用户听出「有点不对劲」时，界面上得有据可查 */
-          setOnlineSource(r.unverified ? `${r.sourceName} · 未校验` : r.sourceName)
-          // 存原始 key（320k / flac …）：音质下拉的 option value 用它，存中文标签会对不上
-          setOnlineQuality(r.quality)
-          /* 「这档真的取到过」是菜单最硬的依据（平台声明经常缺档，脚本声明普遍虚高） */
-          lastGoodQualityRef.current = r.quality
-          noteQualityWorks(track.id, r.quality)
-          setOnlineVia(r.switched ? r.platformName : null)
-          /*
-           * 兜底到的音频，歌手可能不是原曲目的人（翻唱 / 重制）。
-           * 只有**真的不一样**时才上报，界面据此把「歌手」换成真正在唱的那个——
-           * 用户反馈过「歌手和名字和实际播放的音频不是同一个」，这是那一半的修法。
-           */
-          setOnlineActual(
-            r.switched && r.matchedSinger && r.matchedSinger !== track.artist
-              ? { name: r.matchedName || track.title, singer: r.matchedSinger }
-              : null,
-          )
-          /*
-           * 选源凭证：**出现「放出来的不是这首歌」时，这是唯一的证据**。
-           *
-           * 2026-12-03 用户报「鼓楼原版有人声，播出来是纯音乐」——回看日志只有
-           * `trace load ep=57 idx=58 why=next`，既没有平台、也没有歌名/歌手/时长，
-           * 连「是不是同一首」都无从判断。跨平台兜底和本平台取链是两条路：
-           * 前者有 `scoreMatch` 把关（伴奏 -45、版本不符 -70），后者**平台给什么
-           * 就是什么**，唯一能核对的只有「时长对不对得上」。
-           *
-           * 所以这里把出链那条音频的原始信息原样记下来：
-           *   · `got=` / `by=` 只在**和队列里的元数据不一致**时出现——这是最可疑的形状；
-           *   · `dur` 和曲目时长差得多，说明是另一条录音（翻唱/现场/剪辑）；
-           *   · `host` 用来分是不是某个音源脚本自己给的直链。
-           */
+          showSource(track, r, opts?.bypassCache)
           void bridge.trace(
             `pick idx=${index} "${track.title ?? ''}" <- ${r.platformName}/${r.sourceName}`
             + ` q=${r.quality} req=${r.requestedQuality ?? '?'} dur=${Math.round(r.duration || 0)}`
@@ -1375,22 +1363,6 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             if (nativeSrc.current?.key === key) nativeSrc.current = null
             salvageRef.current?.(`playurl:${String(e).slice(0, 40)}`)
           })
-          /*
-           * 出链成功就顺手在后台存一份，下次秒开。15 秒后才起手：前十几秒的带宽
-           * 全留给「当前这首的缓冲」（用户听到的是「一卡一卡」）。
-           *
-           * 音质切换那一轮（`bypassCache`）要先把旧档位的缓存丢掉再存：
-           * 同一首只按 id 存一份，不清的话 warmCache 看到已有条目直接跳过，
-           * 缓存永远停在切换前的档位。**成功之后才丢**——离线时取不到链走不到这里，
-           * 旧的缓存还是唯一的可播资源，不能先删。
-           */
-          const srcTag = `${r.platformName}/${r.sourceName}`
-          if (opts?.bypassCache) {
-            /* 先删后存：warmCache 的去重检查是同步的，得等索引里没有这条再调它 */
-            void dropCachedAudio(track.id).then(() => warmCache(track.id, r.url, 15000, r.quality, srcTag))
-          } else {
-            warmCache(track.id, r.url, 15000, undefined, srcTag)
-          }
         })
         .catch(async e => {
           if (seq !== onlineSeq.current) return
@@ -1579,7 +1551,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           }
         })
     })
-  }, [startLoading, stopLoading, commitSnapshot])
+  }, [startLoading, stopLoading, commitSnapshot, showSource])
 
   /**
    * 原生在后台已经把这首接上了（或按 pending 跳过失败曲接到下一首）：
@@ -1607,7 +1579,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const r = valid(st.relayed)
     const a = valid(st.auto)
     const nat = valid(st.index)
-    const idx = r >= 0 ? r : Math.max(a, nat)
+    const idx = playbackIndex(q.repeat === 'shuffle', st.playing === true, r, a, nat)
     if (idx >= 0) {
       const t = q.queue[idx]
       if (t) {
@@ -1616,6 +1588,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         curLoad.current = { track: t, index: idx }
         loadExpect.current = t.duration || 0
         curOnlineRef.current = isOnlineTrack(t)
+        adoptSource(t, idx, st)
         if (q.index !== idx) {
           queueRef.current = { ...q, index: idx }
           setQueueState(s => (s.index === idx ? s : { ...s, index: idx }))
@@ -1637,7 +1610,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       `fg-native adopt idx=${idx} playing=${playing ? 1 : 0} relayed=${st.relayed ?? -1}`
       + ` auto=${st.auto ?? -1} why=${why}`,
     )
-  }, [stopLoading, commitSnapshot])
+  }, [stopLoading, commitSnapshot, adoptSource])
 
   /**
    * 冻结残值 / 回前台的统一收口：
@@ -1663,7 +1636,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const r = valid(st.relayed)
     const a = valid(st.auto)
     const nat = valid(st.index)
-    const nIdx = r >= 0 ? r : Math.max(a, nat)
+    const nIdx = playbackIndex(q.repeat === 'shuffle', st.playing === true, r, a, nat)
     const pend = typeof st.pending === 'number' && st.pending >= 0 && st.pending < n ? st.pending : -1
     const wantT = pendingIndex.current ?? frozen?.index ?? curLoad.current?.index ?? q.index
     /* 1. 原生已经在出声：采纳（但排除「pending 还没交出去、响的还是旧歌」） */
@@ -1833,6 +1806,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       const qids = await settings.get<string[]>(KEYS.queueIds)
       const qSnap = await settings.get<LocalTrack[]>(KEYS.queueTracks)
       const savedRepeat = await settings.get<RepeatMode>(KEYS.repeat)
+      const savedOrder = savedRepeat === 'shuffle' ? await settings.get<string[]>(KEYS.shuffleOrder) : null
       const ids = qids?.length ? qids : (qSnap ?? []).map(t => t.id)
       if (ids.length) {
         const all = existing.length ? existing : await bridge.getTracks()
@@ -1885,7 +1859,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
            */
           const live = await bridge.playerState().catch(() => null)
           const liveReady = bridge.isNative && !!live && live.index >= 0
-            && (live.duration > 0 || !!live.trackPath)
+            && (live.duration > 0 || hasNativeSource(live))
           const liveIdx = live && live.index >= 0 && live.index < tracks.length ? live.index : idx
           const snap = liveReady ? null : await bridge.resumeState().catch(() => null)
           const snapFresh = !!snap && Number.isFinite(snap.at) && Date.now() - snap.at < 30 * 60_000
@@ -1908,12 +1882,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           }
           if (idx >= 0) lastPlayedIndex.current = idx // 阻止 effect 自动开播
           const repeat: RepeatMode = savedRepeat === 'one' || savedRepeat === 'shuffle' ? savedRepeat : 'sequence'
+          const order = repeat === 'shuffle'
+            ? restoreShuffleOrder(tracks, tracks[idx]?.id ?? null, savedOrder)
+            : tracks.map(t => t.id)
           setQueueState(q => ({
             ...q,
             queue: tracks,
             index: idx >= 0 ? idx : -1,
             repeat,
-            order: tracks.map(t => t.id),
+            order,
           }))
 
           if (idx >= 0) {
@@ -1953,10 +1930,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
               restored.current = true
               resumePos.current = 0
               loadedRef.current = trackKey(lt)
-              {
-                const heldSrc = nativeSrcOf(live as LiveProbe)
-                nativeSrc.current = heldSrc ? { key: trackKey(lt), src: heldSrc } : null
-              }
+              adoptSource(lt, liveIdx, live)
               loadExpect.current = lt.duration || live.duration || 0
               curLoad.current = { track: lt, index: liveIdx }
               lastPlayedIndex.current = liveIdx
@@ -2069,10 +2043,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
        *
        * 不一致的后果用户已经报过两次：「点了播放没反应」（命令落到空处），
        * 「点了暂停一会儿又自己播」（原生没有播放器时把命令退回前端 = 一记切换）。
-       * `trackPath` 为空就是「原生手上没东西」的铁证，据此把 `loadedRef` 清掉，
+       * 原生既没有文件也没有在线地址时，把 `loadedRef` 清掉，
        * 下一次点播放就会老老实实走 `startLoad` 重新加载。
        */
-      if (!st.trackPath) loadedRef.current = ''
+      if (!hasNativeSource(st)) loadedRef.current = ''
       // 已从存档恢复：Rust 那边的加载命令还在通道里排队，此刻读到的 0:00 不能回写 UI
       if (!restored.current) {
         setSnapshot(s => ({ ...s, playing: st.playing, position: st.position, duration: st.duration }))
@@ -2209,7 +2183,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           const fidx = (p as { index?: number }).index
           if (pi != null && (fidx === pi || p.error)) pendingIndex.current = null
         }
-        syncNativeIndexRef.current(p as { auto?: unknown; relayed?: unknown })
+        syncNativeIndexRef.current(p)
         if (curOnlineRef.current && p.duration > 5) {
           const expect = loadExpect.current
           const here = curLoad.current
@@ -2307,23 +2281,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
               posGate.current = { index: -1, until: 0 }
             }
           }
-          /*
-           * **手指还在屏幕上就别推位置了。**
-           *
-           * `snapshot` 是**整个应用**共用的上下文：位置一变，`Ctx.Provider` 的 value
-           * 就是新对象，于是播放条、页头、搜索页、歌单详情里那几百行全都重渲染一遍。
-           * 平时 250ms 一帧无所谓，可用户正在滑一个长歌单时，每 250ms 插一次全树
-           * diff，渲染线程一排队，手指感受到的就是**一格一格地卡**（用户 2026-11-15：
-           * 「歌单里面快速滑动感觉会一卡一卡的」）。
-           *
-           * 位置只喂进度条，而进度条这会儿不在视野里（在滑列表），跳过它完全看不出来；
-           * 播放态 / 时长 / 缓冲这些「变了要马上反映」的字段照旧提交。
-           */
-          if (userActive(400)) {
-            commitSnapshot({ ...snapRef.current, playing: settlePlaying(p.playing), duration: durShown, volume: p.volume, buffered: p.buffered ?? 0 })
-          } else {
-            commitSnapshot({ ...snapRef.current, playing: settlePlaying(p.playing), position: pos, duration: durShown, volume: p.volume, buffered: p.buffered ?? 0 })
-          }
+          // 进度已单独订阅。滑动列表、操作菜单时也要校时，否则持续操作会让歌词停住。
+          commitSnapshot({ ...snapRef.current, playing: settlePlaying(p.playing), position: pos, duration: durShown, volume: p.volume, buffered: p.buffered ?? 0 })
         } else {
           commitSnapshot({ ...snapRef.current, playing: settlePlaying(p.playing), duration: durShown, volume: p.volume, buffered: p.buffered ?? 0 })
         }
@@ -2449,7 +2408,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           failRetry.current = null
           return
         }
-        if (p.ended && canAdvance(p, autoCancel.current)) {
+        const pendingEndIndex = pendingIndex.current ?? (loadingRef.current ? loadIndex.current : null)
+        if (p.ended && canAdvance(p, autoCancel.current, pendingEndIndex)) {
           silentEnd.current = { key: '', at: 0, seen: false }
           /*
            * **先确认这一帧的 ended 说的是「当前这首」。**
@@ -2748,7 +2708,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             st.playing === false &&
             atEnd &&
             !loadingRef.current &&
-            canAdvance(st, autoCancel.current) &&
+            canAdvance(st, autoCancel.current, pendingIndex.current) &&
             !playWant.current
           if (!idle) {
             if (s.at !== 0) silentEnd.current = { key: s.key, at: 0, seen: s.seen }
@@ -2757,12 +2717,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           } else if (Date.now() - s.at > 4000) {
             silentEnd.current = { key: '', at: 0, seen: false }
             const q = queueRef.current
-            /*
-             * 界面下标可能是冻结期间的旧账：原生在曲末报的那一首比界面靠后时，
-             * 「下一首」要从原生那首往后数，否则就是一口气往回跳。
-             */
+            // 从原生实际播完的歌曲继续，随机模式下原生下标也可能更小。
             const up = tailCatchUpIndex(q, st)
-            const base = up != null && up > q.index ? { ...q, index: up } : q
+            if (up == null && st.index >= 0 && st.index !== q.index) return
+            const base = up != null ? { ...q, index: up } : q
             const nx = advance(base)
             void bridge.trace(
               `silent-end idx=${base.index} pos=${st.position.toFixed(1)}/${st.duration.toFixed(1)} -> ${nx ? nx.index : 'none'}`,
@@ -2869,6 +2827,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
   /* 歌词：跟随当前曲目加载（本地优先，miss 后在线），全应用共享 */
   const currentId = currentTrack(queueState)?.id ?? null
+  const originalLyrics = rawLyrics?.id === currentId ? rawLyrics.doc : null
+  const { lyrics, lyricScript, setLyricScript } = useLyricDisplay(originalLyrics)
+  const lyricsLoading = fetchingLyrics || (!!originalLyrics && !lyrics)
   const curCover = currentTrack(queueState)?.cover ?? null
   curOnlineRef.current = isOnlineTrack(currentTrack(queueState))
 
@@ -3079,7 +3040,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    *
    * 顺序用 `advance` 模拟，所以随机播放 / 单曲循环跟真放时一致：
    *   · 单曲循环 → 同一首预告 N 份（原生放完重开这条链，不再等 JS）
-   *   · 走到队列末尾 → `advance` 返回 null，表就短一截
+   *   · 列表循环和随机播放最多预告一轮
    */
   const buildPrefetch = useCallback(async (base: QueueState, opts?: { force?: boolean }) => {
     // 仅移动端依赖原生在 WebView 挂起期间接续播放。
@@ -3091,18 +3052,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     pfBusy.current = true
     pfRunningKey.current = key
     try {
-      const plan: { index: number; track: LocalTrack }[] = []
-      let walk = base
-      for (let k = 0; k < PREFETCH_N; k++) {
-        const n = advance(walk)
-        if (!n) break
-        walk = n
-        const t = walk.queue[walk.index]
-        if (!t) break
-        /* 单曲循环就是要同一首反复放；其他模式下撞到重复下标说明绕回环了 */
-        if (walk.repeat !== 'one' && plan.some(x => x.index === walk.index)) break
-        plan.push({ index: walk.index, track: t })
-      }
+      const plan = upcomingTracks(base, PREFETCH_N)
       /*
        * 歌词单独走一份**更长**的计划。
        *
@@ -3114,19 +3064,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
        * 2026-12-09 的日志里 183 次心跳有 86 次卡上没有词：直接原因是
        * 「预推只覆盖 6 首，之后 JS 冻着没人补」。
        */
-      const lyricPlan: { index: number; track: LocalTrack }[] = []
-      {
-        let w = base
-        for (let k = 0; k < LYRIC_PREFETCH_N; k++) {
-          const n = advance(w)
-          if (!n) break
-          w = n
-          const t = w.queue[w.index]
-          if (!t) break
-          if (lyricPlan.some(x => x.index === w.index)) break
-          lyricPlan.push({ index: w.index, track: t })
-        }
-      }
+      const lyricPlan = upcomingTracks(base, base.repeat === 'one' ? 1 : LYRIC_PREFETCH_N)
       /*
        * **同一份计划刚递交过就别再取链。**
        *
@@ -3207,13 +3145,17 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           ).catch(() => null)
           if (!current()) return null
           if (hit) return { ...head, path: hit }
-          const r = await resolvePlayUrl(t, { cancel: () => !current() })
+          const r = await resolvePlayUrl(t, { quality: qualityPickRef.current.get(t.id), cancel: () => !current() })
           return { ...head, url: r.url, duration: r.duration || head.duration }
         } catch {
           if (current()) void bridge.trace(`pf 取链失败 idx=${index}`)
           return null
         }
-      }, (items, previous) => bridge.invoke('next_prefetch', { items, base: base.index, previous }))
+      }, (items, previous) => {
+        // 原生在第一批就替换旧表。中途切回上一首时不能沿用旧表的去重标记。
+        if (previous === 0) pfSentSig.current = ''
+        return bridge.invoke('next_prefetch', { items, base: base.index, previous })
+      })
       if (!current()) return
       void bridge.trace(`pf plan base=${base.index} n=${plan.length} send=${sent}`)
       pfGap.current = sent > 0 ? 12_000 : 60_000
@@ -3346,32 +3288,37 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      */
     const rIdx = r >= 0 && r < q.queue.length ? r : -1
     const natIdx = nat >= 0 && nat < q.queue.length ? nat : -1
-    const auto = rIdx >= 0 ? rIdx : Math.max(a, natIdx)
+    const auto = playbackIndex(q.repeat === 'shuffle', st.playing === true, rIdx,
+      a >= 0 && a < q.queue.length ? a : -1, natIdx)
     if (auto < 0) return
-    if (q.index === auto) return
-    /*
-     * **原生没在出声时，不许把界面往「更靠前」的下标拽。**
-     *
-     * `atTail` 只挡「停播 + 进度已到末尾」那一种残值。换歌失败 / 取链中还有一种：
-     * 原生挂着**上一首**、`playing=false`、进度停在中间（154/203）——这时 `nat`
-     * 是上一首的下标，采纳就把界面拽回去，用户点「下一首」于是又算回刚才失败的那首
-     * （2026-12-03 app.log：idx 4→3→4 反复加载「阿勒泰的故事」）。
-     *
-     * 后向对齐（原生 loop 绕回 0）只在原生真的在播时才成立，不受这条影响。
-     * 例外：`relayed` 明确点名了目标（`rIdx >= 0`），按它对齐。
-     */
-    if (st.playing !== true && rIdx < 0 && auto < q.index) return
     const t = q.queue[auto]
-    /* 队列刚被换掉、原生手里的下标越界：等下一次对齐，不要瞎写 index */
     if (!t) return
+    // 暂停/取链中的旧帧不能倒退队列。随机接歌明确给出 auto 时，允许下标变小。
+    if (st.playing !== true && rIdx < 0 && auto < q.index && !(q.repeat === 'shuffle' && a === auto)) return
+    const src = nativeSrcOf(st)
+    if (q.index !== auto) {
+      onlineSeq.current++
+      adoptSource(t, auto, st)
+    } else if (st.index === auto && src && (!nativeSrc.current ||
+        ((auto === a || auto === r) && src !== nativeSrc.current.src))) {
+      // 接歌目标有时先于新音频到达。下标已经对齐时，仍需更新随后到达的来源。
+      adoptSource(t, auto, st)
+    }
+
+    const pending = pendingCache.current
+    if (pending && pending.id === t.id && st.playing && st.index === auto && pending.play.url === src) {
+      pendingCache.current = null
+      const { id, play, replace } = pending
+      const save = () => warmCache(id, play.url, 15000, play.quality, `${play.platformName}/${play.sourceName}`)
+      // 换源或换音质需先移除旧版本，取链或起播失败时则保留原文件。
+      if (replace) void dropCachedAudio(id).then(save)
+      else void save()
+    }
+    if (q.index === auto) return
     playWant.current = null
     stopLoading()
     curLoad.current = { track: t, index: auto }
     loadedRef.current = trackKey(t)
-    {
-      const stSrc = nativeSrcOf(st as unknown as LiveProbe)
-      if (stSrc) nativeSrc.current = { key: trackKey(t), src: stSrc }
-    }
     loadExpect.current = t.duration || 0
     curOnlineRef.current = isOnlineTrack(t)
     lastPlayedIndex.current = auto
@@ -3416,8 +3363,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      * 2026-12-04 用户报「音频和歌曲信息对不上」：切到 1314 首新歌单后，
      * 这一轮 `buildPrefetch` 被 iOS 冻死（`pf 换歌打断 … 旧=0` 隔了 20 分钟才出现），
      * 原生一直攥着上一张歌单 `base=15` 的表，曲终照着它接 → 声音是旧歌单第 16 首，
-     * 界面按新队列显示第 16 首。现在两头都堵：原生那边 `base > cur` 一律作废，
-     * 这边在「队列内容变了」的第一时间把表清空（同步 IPC，冻结前一定落得下）。
+     * 界面按新队列显示第 16 首。队列变化时立即清表，原生遇到起点变化时还会
+     * 核对实际播放的文件或直链，避免沿用另一张歌单里的相同下标。
      *
      * 指纹**不含 index**：切一首歌不会换队列，表还能用；只有歌单/顺序/删除真的变了
      * 才清，免得每换一首就白扔一批已经取到的直链。
@@ -3476,7 +3423,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const pushChainNow = useCallback(async () => {
       try {
         await builtinSource.ready()
-        const quality = onlineQuality ?? (await getPreferredQuality())
+        const quality = await getPreferredQuality()
         const q = queueRef.current
         /*
          * 走一遍「从当前这首开始的一整张歌单」。
@@ -3512,7 +3459,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                 ? { index, id: track.id, platform: '', quality: '', raw: null, duration: track.duration ?? 0, title: track.title ?? '', artist: track.artist ?? '', album: track.album ?? '', cover: track.cover ?? '', fav, path: track.path }
                 : null
             }
-            return nativeChainItem(track, index, quality, fav)
+            return nativeChainItem(track, index, qualityPickRef.current.get(track.id) ?? quality, fav)
           })
           .filter(Boolean) as unknown as Array<Record<string, unknown>>
         if (!items.length) return
@@ -3544,7 +3491,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         /* 原料凑不齐不影响正常播放：原生接不上会退回老路 */
         void bridge.trace(`chain push 出错 ${(e as Error)?.message ?? String(e)}`)
       }
-  }, [onlineQuality, advance])
+  }, [])
 
   /**
    * 把原生的「取链原料」清空。
@@ -3694,71 +3641,25 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     return () => document.removeEventListener('visibilitychange', onVis)
   }, [])
 
-  /* ---------------- 把手边这几首提前落盘（停着的时候最该干这事） ---------------- */
-  const warmSeq = useRef(0)
-  /**
-   * 预缓存「接下来会放的几首」。
-   *
-   * 用户的原话：「歌曲暂停以后，好像后面的就不会加载了，按道理加载应该在他
-   * 暂停的时候更应该抓紧时间加载」。他说的对：
-   *
-   *   · 正在放的时候，带宽要留给**当前这首**（`warmCache` 那 6 秒延迟就是这个
-   *     道理）——再多开几条下载，用户听到的是「卡一下、声音断了」；
-   *   · 暂停的时候声音停了、带宽全闲、网络刚热起来，这是唯一「多下几首也不会
-   *     被骂」的窗口。等再点播放，下一首已经在本机了，切歌就是秒切。
-   *
-   * 所以两档：暂停 → 连下 3 首、1.2 秒后起手；播放中 → 只补 1 首、12 秒后起手。
-   * 只做在线曲（本地文件不需要缓存），失败静默（真放的时候会重新取链）。
-   */
+  /** 桌面预取下一首的音源链接。移动端的 buildPrefetch 同时把链接交给原生。
+   * 只在真正播放后才填充整曲缓存，避免把首次播放标成缓存命中。 */
   useEffect(() => {
-    if (!bridge.isNative) return
-    if (!currentTrack(queueState)) return
-    const seq = ++warmSeq.current
-    /*
-     * **只补下一首，播放和暂停都一样。**
-     *
-     * 这里以前是「暂停时连下 8 首、播放中补 1 首」，理由是「暂停时带宽闲着，
-     * 多下几首下次切歌就秒切」。真机上的代价是：8 首整曲串行下载要跑几十秒，
-     * 用户随手按了播放，**正在下载的那一首不会让路**（`warmCache` 只是一次
-     * 阻塞式 download，中途不可取消），于是正在听的这首开始卡、缓冲走走停停。
-     * 用户 2026-11-15 的原话：「预加载太多了，导致卡顿，顶多预加载下一首」。
-     *
-     * 现在的分工：
-     *   · 当前这首 —— 出链成功就顺手落盘（见 startLoad 里的 `warmCache`，延迟 6 秒）；
-     *   · 下一首   —— 这里补，播放中 12 秒后起手、暂停时 1.2 秒后起手；
-     *   · 再往后   —— 一朵都不碰，真放到它时再取一次链（现在有预告表 2 首兜底）。
-     */
-    const ahead = 1
-    const delay = snapshot.playing ? 12000 : 1200
-    const seen = new Set<string>()
+    if (!bridge.isDesktop || !currentTrack(queueState)) return
+    const track = upcomingTracks(queueState, 1)[0]?.track
+    if (!track || !isOnlineTrack(track) || track.id === currentTrack(queueState)?.id) return
+    let cancelled = false
     const timer = window.setTimeout(() => {
       void (async () => {
-        let walk = queueState
-        for (let k = 0; k < ahead; k++) {
-          const n = advance(walk)
-          if (!n) break
-          walk = n
-          if (seq !== warmSeq.current) return
-          const nt = walk.queue[walk.index]
-          /* 单曲循环会连着给同一首，去过重再说 */
-          if (!nt || !isOnlineTrack(nt) || seen.has(nt.id)) continue
-          seen.add(nt.id)
-          try {
-            /* 已经有缓存的别再去要一次直链：既慢又快被平台限流 */
-            if (await hasCachedAudio(nt.id)) continue
-            if (seq !== warmSeq.current) return
-            /* 同预告表：用户还在滑/切歌时别插队（一次取链就是三条请求的连锁） */
-            await waitIdle(700)
-            if (seq !== warmSeq.current) return
-            const r = await resolvePlayUrl(nt, { cancel: () => seq !== warmSeq.current })
-            /* await：串行落盘，避免暂停期间开一堆下载（恢复播放时抢带宽） */
-            await warmCache(nt.id, r.url, 0, undefined, `${r.platformName}/${r.sourceName}`)
-            if (seq !== warmSeq.current) return
-          } catch { /* 取不到就算了，等真放到它的时候再取一次 */ }
-        }
-      })()
-    }, delay)
-    return () => window.clearTimeout(timer)
+        if (await hasCachedAudio(track.id) || cancelled) return
+        await waitIdle(700)
+        if (cancelled) return
+        await resolvePlayUrl(track, {
+          quality: qualityPickRef.current.get(track.id),
+          cancel: () => cancelled,
+        })
+      })().catch(() => { /* 实际切歌时仍会重试 */ })
+    }, snapshot.playing ? 12000 : 1200)
+    return () => { cancelled = true; window.clearTimeout(timer) }
   }, [queueState.index, queueState.queue, queueState.repeat, queueState.order, snapshot.playing])
 
   /* 元数据里这几个字段都要进依赖：冷启动时封面是**后来补**的（见下面的封面补全），
@@ -3874,7 +3775,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    * 现在把整张表交给原生，让它拿 `currentPosition` 自己算，误差只剩一拍（≤250ms）。
    * 一张表几十行、换歌才发一次，代价可以忽略。
    */
-  const lastTimeline = useRef('')
+  const lastTimeline = useRef<LyricsDoc | null>(null)
   useEffect(() => {
     /*
      * iOS 也推：桌面歌词（画中画）那一句以前靠前端每句推一次，App 一进后台 JS
@@ -3882,10 +3783,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      */
     if (!isAndroid && !isIOS) return
     /* 切歌立刻清空：新歌开头几秒不该还唱着上一首的歌词 */
-    lastTimeline.current = ''
+    lastTimeline.current = null
     /* 显式带上空归属：三个参数永远齐全，省得各端对「缺字段」的处理不一致 */
-    void bridge.invoke('lyric_timeline', { lines: [], title: '', artist: '' }).catch(() => {})
-  }, [currentId, isAndroid, isIOS])
+    void bridge.invoke('lyric_timeline', { lines: [], title: '', artist: '', script: lyricScript }).catch(() => {})
+  }, [currentId, lyricScript, isAndroid, isIOS])
   useEffect(() => {
     if (!isAndroid && !isIOS) return
     const lines = lyrics?.lines ?? []
@@ -3908,20 +3809,21 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      * 宁可这次不推（表还是上一首的，下一拍会重推），也不要把归属写坏。
      */
     if (!t || !t.title.trim()) return
-    const head = lines[0]
-    const tail = lines[lines.length - 1]
-    /* id 也进签名：两首歌行数/首尾句恰好一样时，不能因为签名相同就漏推 */
-    const sig = `${t?.id ?? ''}|${lines.length}|${head?.time ?? ''}|${head?.text ?? ''}|${tail?.time ?? ''}`
-    if (sig === lastTimeline.current) return
-    lastTimeline.current = sig
+    // 首句相同的两版歌词也要重新推送。文档只在取词或切换字形时改变。
+    if (lyrics === lastTimeline.current) return
+    lastTimeline.current = lyrics
     void bridge.invoke('lyric_timeline', {
-      lines: lines.map(l => ({ t: l.time, x: l.text ?? '' })),
+      lines: lines.map((l, i) => {
+        const raw = isIOS ? originalLyrics?.lines[i]?.text : undefined
+        return { t: l.time, x: l.text, original: raw !== l.text ? raw : undefined }
+      }),
+      script: lyricScript,
       title: t?.title ?? '',
       artist: t?.artist ?? '',
     }).catch(() => { /* 推不过去只是退回老路（前端推当前句），不影响播放 */ })
     /* 真机上没有 logcat 可看：留个记号，排查「锁屏歌词不动」时一眼就知道表有没有送到 */
     try { localStorage.setItem('__tl', `${lines.length}|${Date.now()}`) } catch { /* 隐私模式写不进去 */ }
-  }, [lyrics, queueState, isAndroid, isIOS])
+  }, [lyrics, originalLyrics, lyricScript, queueState, isAndroid, isIOS])
   useEffect(() => {
     if (!isAndroid) return
     const lines = lyrics?.lines ?? []
@@ -3965,10 +3867,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, [lyrics, snapshot.position, snapshot.playing, currentId])
 
   useEffect(() => {
-    if (!currentId) { setLyrics(null); setLyricsLoading(false); return }
+    if (!currentId) { setRawLyrics(null); setLyricsLoading(false); return }
     let alive = true
     const t = currentTrack(queueState)
-    if (!t) { setLyrics(null); setLyricsLoading(false); return }
+    if (!t) { setRawLyrics(null); setLyricsLoading(false); return }
+    const setLyrics = (doc: LyricsDoc | null) => setRawLyrics(doc ? { id: currentId, doc } : null)
     setLyricsLoading(true)
     // 在线歌词可能长时间不返回：兜一个上限，别让界面永远停在「正在读取歌词…」
     const guard = window.setTimeout(() => { if (alive) setLyricsLoading(false) }, 6000)
@@ -4041,16 +3944,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    */
   useEffect(() => {
     if (!currentId) return
-    const q = queueState.queue
-    const i = q.findIndex(x => x.id === currentId)
-    const urls = [q[i]?.cover, q[i + 1]?.cover].filter(Boolean) as string[]
+    const next = advance(queueState)
+    const urls = new Set([currentTrack(queueState)?.cover, next && currentTrack(next)?.cover])
     for (const url of urls) {
+      if (!url) continue
       const img = new Image()
       img.decoding = 'async'
       img.src = url
       void img.decode?.().catch(() => { /* 解不了就算了，别抛 */ })
     }
-  }, [currentId, queueState.queue.length])
+  }, [currentId, queueState.queue, queueState.index, queueState.repeat, queueState.order])
 
   /*
    * 封面补全：老队列快照里的在线曲目 `cover` 是 null（当年落盘没存这个字段，
@@ -4127,8 +4030,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         ? lyricsFor(t, true)
         : force ? forceOnlineLyrics(t) : loadLyrics(t, { retry: true })
     void job
-      .then(d => { setLyrics(d); setLyricsLoading(false) })
-      .catch(() => { setLyrics(null); setLyricsLoading(false) })
+      .then(doc => {
+        if (currentTrack(queueRef.current)?.id !== t.id) return
+        setRawLyrics({ id: t.id, doc })
+        setLyricsLoading(false)
+      })
+      .catch(() => {
+        if (currentTrack(queueRef.current)?.id !== t.id) return
+        setRawLyrics(null)
+        setLyricsLoading(false)
+      })
   }, [queueState])
 
   /**
@@ -4137,6 +4048,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    * 序列化一遍写进存储，几百首的队列会明显卡一下。
    */
   const queueSig = useRef('')
+  useEffect(() => {
+    if (ready && queueState.repeat === 'shuffle') void settings.set(KEYS.shuffleOrder, queueState.order)
+  }, [ready, queueState.repeat, queueState.order])
 
   useEffect(() => {
     // 恢复完成前不回写：首帧的空队列会把上次的曲单冲掉
@@ -4254,6 +4168,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     autoCancel.current = true
     bumpEpoch()
     onlineSeq.current += 1
+    pendingCache.current = null
     window.clearTimeout(skipTimer.current)
     skipTimer.current = 0
     window.clearTimeout(resumeGuard.current)
@@ -4386,20 +4301,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const i = live.index
     const q = queueRef.current
     if (i < 0 || i >= q.queue.length || i === q.index) return
-    /*
-     * **只采纳「原生比界面更靠后」的下标。**
-     *
-     * 原生会自己把队列往后走（曲终接下一首 / 窗口收起时后台接歌），这条对账就是
-     * 为它准备的：前端落后了，按 next/prev 之前先追上去。
-     *
-     * 反过来，「原生比界面还靠前」几乎全是旧账——换歌取链失败 / 正在加载时，
-     * 原生仍挂着**上一首**的下标（`playing` 也可能还是 true：旧歌还在响）。
-     * 一旦采纳，队列就被拽回去。2026-12-03 app.log 的形状：
-     *   点「下一首」→ idx=4 阿勒泰取链失败（原生停在 idx=3 情不自控）
-     *   → 3 秒后自动跳 / 用户再点下一首 → 这里把 idx 从 4拽回 3
-     *   → 「下一首」永远算出 4 → 反复加载同一首阿勒泰，用户看到「点了没反应」。
-     */
-    if (i <= q.index) return
+    // 随机模式只依据实际播放或明确接歌信号，普通列表仍拦截换歌失败后的旧下标。
+    if (q.repeat === 'shuffle') {
+      if (!live.playing && live.auto !== i && live.relayed !== i) return
+    } else if (i < q.index) return
     queueRef.current = { ...q, index: i }
     /* 同步写 `lastPlayedIndex`：否则下面那条「队列变化就加载」的 effect 会去加载它 */
     lastPlayedIndex.current = i
@@ -4596,7 +4501,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    * 再加一点余量的时长。到时原生还没报 `playing`，就说明这台播放器救不回来
    * （放完 / 被 stop 过 / 解码器废了），直接走完整加载把它重建一遍 —— 位置不丢。
    */
-  const armResumeGuard = (track: LocalTrack, index: number) => {
+  const armResumeGuard = useCallback((track: LocalTrack, index: number) => {
     window.clearTimeout(resumeGuard.current)
     const at = snapRef.current.position
     let tries = 0
@@ -4662,7 +4567,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       startLoad(track, index, { startAt: at, autoplay: true, why: 'resume-dead' })
     }
     resumeGuard.current = window.setTimeout(check, 900)
-  }
+  }, [startLoad])
 
   const togglePlay = useCallback(() => {
     /*
@@ -4859,7 +4764,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       failRetry.current = null
       void bridge.pause(ep, 'toggle:pause')
     }
-  }, [snapshot.duration, queueState, bumpEpoch, resumeIntent, stopLoading, nativeHolds])
+  }, [snapshot.duration, queueState, bumpEpoch, resumeIntent, stopLoading, nativeHolds, armResumeGuard])
 
   /**
    * 明确「我要听」——媒体键 play / 锁屏卡 play 走这里，与 togglePlay 分开。
@@ -5303,8 +5208,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     })
   }, [])
 
+  const { playing, duration, volume } = snapshot
   const value = useMemo<PlayerCtx>(() => ({
-    queueState, current: currentTrack(queueState), snapshot, scanning, scanProgress,
+    queueState, current: currentTrack(queueState), snapshot: { playing, duration, volume }, scanning, scanProgress,
+    getPosition: () => snapRef.current.position,
     online: isOnlineTrack(currentTrack(queueState)),
     loading,
     onlineBusy,
@@ -5324,9 +5231,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     setScrubbing: (b: boolean) => { scrubRef.current = b },
     addToQueue, addManyToQueue, reorder, remove, removeTracks, clear, refreshLibrary, scan, rescan, removeTrack,
     lastError, clearError, stopPlayback, lyrics, lyricsLoading, reloadLyrics,
+    originalLyrics, lyricScript, setLyricScript,
     trackError,
     sleep, setSleep, audioGuard, setAudioGuard,
-  }), [queueState, snapshot, scanning, scanProgress, library, libraryVersion, lastScanAt, lastRoots,
+  }), [queueState, playing, duration, volume, scanning, scanProgress, library, libraryVersion, lastScanAt, lastRoots,
     lastSkipped, lastTruncated, scanScope, ready, loading,
     onlineBusy, onlineSource, onlineQuality, onlineVia, onlineActual, onlineNotice,
     switchSource, changeQuality, retryCurrent,
@@ -5335,7 +5243,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     addToQueue, addManyToQueue, reorder, remove,
     removeTracks, clear,
     refreshLibrary, scan, rescan, removeTrack, lastError, trackError, clearError, stopPlayback, lyrics, lyricsLoading, reloadLyrics,
+    originalLyrics, lyricScript, setLyricScript,
     sleep, setSleep, audioGuard, setAudioGuard])
 
-  return <Ctx.Provider value={value}>{children}</Ctx.Provider>
+  return (
+    <Ctx.Provider value={value}>
+      <ProgressCtx.Provider value={snapshot}>{children}</ProgressCtx.Provider>
+    </Ctx.Provider>
+  )
 }

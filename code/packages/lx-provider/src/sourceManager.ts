@@ -562,7 +562,9 @@ export class SourceManager {
     opts: {
       exclude?: string[]; sourceId?: string; expectDuration?: number; expectTitle?: string
       allowUnverified?: boolean
-      /** 整条降级链的总时长上限（默认 9s）。失败要快，别让用户陪着等超时 */
+      /** 已切歌或其他平台已成功时抛出，停止后续请求并原样传给调用方。 */
+      bail?: () => void
+      /** 整条降级链的总时长上限（默认 7s）。 */
       budgetMs?: number
     } = {},
   ): Promise<{ url: string; sourceId: string; sourceName: string; quality: string; unverified?: boolean }> {
@@ -572,8 +574,13 @@ export class SourceManager {
      * `getReadySourcesFor` 是空的，链子一条都没有，抛出去就是满屏失败提示；
      * 等两秒用户自己点播放，脚本装完了，又能播。只在这种情况下等装载。
      */
+    let budget = opts.budgetMs ?? 7_000
     if (!this.getReadySourcesFor(platform).length && (this.anyLoading() || this.pendingLoad)) {
-      await this.waitLoaded()
+      const start = Date.now()
+      await this.waitLoaded(Math.min(LOAD_WAIT_MS, budget))
+      budget -= Date.now() - start
+      opts.bail?.()
+      if (budget <= 0) throw new Error('等待音源加载超时')
     }
     const chain = this.chainFor(platform).filter(s => !opts.exclude?.includes(s.id))
     /* 隐藏兜底排在所有用户音源之后；没导入/全停用时 hiddenFallback() 返回 null */
@@ -608,7 +615,20 @@ export class SourceManager {
        * 没有就老老实实报错。**失败要快**，这跟「成功要快」一样重要——用户只有
        * 在快速失败之后才愿意点「换源 / 重试」。
        */
-      const budget = opts.budgetMs ?? 7_000
+      // 已经发出的脚本请求可能晚于预算返回。每次再发请求前都要检查，避免继续降档。
+      const active = (): boolean => {
+        if (done) return false
+        try {
+          opts.bail?.()
+          return true
+        } catch (e) {
+          done = true
+          if (timer) clearTimeout(timer)
+          clearTimeout(hardTimer)
+          reject(e)
+          return false
+        }
+      }
       /*
        * 体检记账用的「这首歌是谁」。只要**同一次播放里稳定**就够：
        * 标题有就用标题（搜索兜底那条路一定带），没有就退到原始对象的头部。
@@ -619,7 +639,7 @@ export class SourceManager {
         return `${opts.expectTitle ?? ''}|${raw}`
       })()
       const hardTimer = setTimeout(() => {
-        if (done) return
+        if (!active()) return
         done = true
         if (timer) clearTimeout(timer)
         if (opts.allowUnverified && soft) {
@@ -646,12 +666,12 @@ export class SourceManager {
        * 它卡住了，后面的正好赶上——两头的等待都不浪费。
        */
       const launchNext = (): void => {
-        if (done || started >= tries.length) return
+        if (!active() || started >= tries.length) return
         const src = tries[started++]
         pending++
-        this.trySource(platform, src, musicInfo, quality, opts.expectDuration, opts.expectTitle).then(
+        this.trySource(platform, src, musicInfo, quality, active, opts.expectDuration, opts.expectTitle).then(
           hit => {
-            if (done) return
+            if (!hit || !active()) return
             done = true
             if (timer) clearTimeout(timer)
             // 记住「这个平台用哪个源成功过」，下次它排最前；隐藏兜底不记名
@@ -662,6 +682,7 @@ export class SourceManager {
             finish(() => resolve(hit))
           },
           (e: unknown) => {
+            if (!active()) return
             const emsg = e instanceof Error ? e.message : String(e)
             attempts.push({
               sourceId: src.id,
@@ -723,9 +744,10 @@ export class SourceManager {
     src: LoadedSource,
     musicInfo: unknown,
     quality: string,
+    active: () => boolean,
     expectDuration?: number,
     expectTitle?: string,
-  ): Promise<{ url: string; sourceId: string; sourceName: string; quality: string }> {
+  ): Promise<{ url: string; sourceId: string; sourceName: string; quality: string } | undefined> {
     const sup = src.supports.find(x => x.source === platform)
     const wanted = pickQuality(sup?.qualitys ?? [], quality)
     const ladder = qualitiesToTry(sup?.qualitys ?? [], wanted)
@@ -742,9 +764,11 @@ export class SourceManager {
       filePath: src.filePath,
     })
     for (const q of ladder) {
+      if (!active()) return
       let url = ''
       try {
         url = await loaded.requestMusicUrl(platform, info, q, this.timeoutMs)
+        if (!active()) return
         if (!/^https?:\/\//i.test(url)) throw new Error(`返回了非法的播放地址：${String(url).slice(0, 60)}`)
         // 出链成功不代表能播：落地验一次，坏的当这一档失败，继续降档/换源
         if (this.verify) {

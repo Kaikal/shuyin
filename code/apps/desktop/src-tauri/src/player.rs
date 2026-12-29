@@ -1141,8 +1141,7 @@ pub struct Shared {
     /// 用户听到的就是「自动切到**前面**那首去了」（2026-11-24 反馈）。
     /// 表里每一项都带 `index`，但光看 index 判断不出「这是不是接着这首的下一首」
     /// （随机播放的顺序由前端算，原生猜不出来）。所以记下起点：
-    /// 队头属于这次起点的表才可信，起点对不上（用户动过队列）就整表作废，
-    /// 交给 relay 按原料链往下接。
+    /// 起点对不上时，必须在表里找到下标和音频来源都匹配的当前曲，才能继续用后面的条目。
     pub pf_base: AtomicUsize,
     /// seek 进行中。
     ///
@@ -3634,7 +3633,9 @@ impl Player {
         if previous > 0 {
             if sh.pf_base.load(Ordering::SeqCst) != base || q.len() != previous
                 || items.len() <= previous
-                || !q.iter().zip(&items).all(|(a, b)| a.index == b.index && a.id == b.id)
+                || !q.iter().zip(&items).all(|(a, b)| {
+                    a.index == b.index && a.id == b.id && a.path == b.path && a.url == b.url
+                })
             {
                 return;
             }
@@ -4321,86 +4322,30 @@ pub fn log(line: &str) {
     log_line(line);
 }
 
-/// 曲终从预告表里取下一首（**表还算数时才取**）。
-///
-/// 表是按「递表那一刻的下标往后」排的，而它是 FIFO：原生曲终只认队头。
-/// `pf_base` 对不上「正在放的下标」只有一种正确处理：**摘掉所有 ≤ cur 的
-/// 过期项，队头必须是严格靠后的那一首**。
-///
-/// 以前这里判的是「表里有没有 `cur+1`」，没有再看「队头是不是 `cur`」——
-/// 后者被当成「下一首」直接吃，就是**「一首放完又重放了一次」的根因**
-/// （2026-12-03 app.log：窗口 `[3,4,5,6]` 吃到只剩 `[6]`，`cur` 走到 6、
-/// `base` 还停在 5，队头 == cur 被当下一首，一拍两散连放两遍）。
-/// 表里剩下的是「已经播过的那一首」，不是下一首。
-///
-/// 清完空了（表用尽 / 只剩当前曲）就返回 `None`，交给 relay 现场取链——
-/// 那才是「下一首」该来的地方。
-///
-/// 单曲循环不受影响：那时前端递的表每一项都是 `cur`、`pf_base == cur`，
-/// 不进这段清理，队头照原语义吃。
+/// 按预告顺序取下一首。单曲循环的起点始终等于当前下标，允许重复。
 fn take_next_prefetch(sh: &Shared) -> Option<PrefetchItem> {
     let cur = sh.index.load(Ordering::SeqCst);
     let mut q = sh.prefetch.lock().ok()?;
     let base = sh.pf_base.load(Ordering::SeqCst);
-    /*
-     * **`base > cur` 只有一个含义：下标往回走了 —— 换队列（新队列从 0 起）
-     * 或者用户点了前面那首。这张表属于「另一条时间线」，整张作废。**
-     *
-     * 这一条是 2026-12-04 用户报「音频和歌曲信息对不上」的根因修复。
-     * 当时的现场（`app-2026-12-04.log`）：
-     *
-     *   `pf plan base=15/41 -> [16,17,18,19,20,21]`   ← 41 首的旧歌单
-     *   `trace load ep=7 idx=0 why=list`              ← 用户切到 1314 首的新歌单
-     *   `end idx=0 ...` → 原生曲终接歌
-     *   `card idx=16 "伪装"`                           ← 播的是**旧歌单**第 16 首
-     *
-     * 前端那一轮预取表在切队列后被 iOS 冻死（`pf 换歌打断 … 旧=0` 直到 20 分钟
-     * 后才出现），原生手里只有旧表。而下面的「按 `> cur` 清」对 `base=15, cur=0`
-     * 是**无效**的：旧表每一项都 > 0，全被保留，队头 `16` 被当成本队列的下一首。
-     * 声音是旧歌单的，界面按新队列显示 → 用户看到的「信息对不上」。
-     *
-     * 判据为什么成立：表只能往**后**用（`base` 是递表那一刻的下标，之后 `cur`
-     * 只会往前）。`base > cur` 在单曲循环里不会出现（那时 `base == cur`），
-     * 正常前进里也不会出现。宁可退回去现场取链（几秒），也不能放错一首歌。
-     */
-    if base != usize::MAX && base > cur {
-        let dropped = q.len();
-        q.clear();
-        log_line(&format!(
-            "pf stale-back cur={cur} base={base} drop={dropped} -> relay"
-        ));
-        sh.pf_base.store(usize::MAX, Ordering::SeqCst);
-        return None;
-    }
-    if base != cur {
-        /*
-         * 注意这里一定要按「> cur」清，而不是「有没有 cur+1」：
-         * 中间几首取链失败时表里可能直接从 cur 跳到 cur+3，那也是能接的。
-         */
-        let before = q.len();
-        q.retain(|p| p.index > cur);
-        let removed = before - q.len();
-        if removed > 0 {
-            log_line(&format!(
-                "pf skip cur={cur} base={base} removed={removed} keep={}",
-                q.len()
-            ));
+    // 手动切到预告中的某首时，按预告顺序消费到这首。随机播放的下一首下标可能更小。
+    if base != cur && base != usize::MAX {
+        // 不同歌单可能复用同一下标，只沿用与播放器实际来源一致的预告表。
+        let track = sh.track.lock().unwrap_or_else(|e| e.into_inner());
+        let remote = sh.remote.load(Ordering::SeqCst);
+        let pos = q.iter().position(|item| {
+            let source = if remote { &item.url } else { &item.path };
+            item.index == cur && source.is_some() && source == &*track
+        });
+        if let Some(pos) = pos {
+            q.drain(..=pos);
             sh.pf_base.store(cur, Ordering::SeqCst);
-        }
-        if q.is_empty() {
-            log_line(&format!(
-                "pf stale cur={cur} base={base} drop={removed} -> relay"
-            ));
+        } else {
+            q.clear();
+            sh.pf_base.store(usize::MAX, Ordering::SeqCst);
             return None;
         }
     }
-    /*
-     * 逐项往外吃，**过期的直链直接丢掉**（本地路径不算，它永远有效）。
-     *
-     * 后台 JS 冻着时这张表是「几十年前」递的：地址早成了 403，拿去接就是
-     * 「切过去了、没声音、再跳下一首」——2026-12-09 一口气连跳了五首。
-     * 丢掉之后返回 None，交给 relay 现场取链，听的还是这首歌。
-     */
+    // 过期直链不交给播放器。
     while let Some(item) = q.pop_front() {
         /* 吃掉一项之后，这张表的「起点」就跟着往前挪一首 */
         sh.pf_base.store(item.index, Ordering::SeqCst);
@@ -7184,6 +7129,42 @@ mod tests {
     }
 
     #[test]
+    fn prefetch_shuffle_preserves_lower_indices_after_manual_skip() {
+        let sh = Shared::default();
+        sh.index.store(4, Ordering::SeqCst);
+        let mut local = pf(4);
+        local.url = None;
+        local.path = Some("shuffle.wav".into());
+        *sh.track.lock().unwrap() = local.path.clone();
+        seed(&sh, vec![local, pf(1), pf(6)], 7);
+        assert_eq!(take_next_prefetch(&sh).unwrap().index, 1);
+        sh.index.store(1, Ordering::SeqCst);
+        assert_eq!(take_next_prefetch(&sh).unwrap().index, 6);
+    }
+
+    #[test]
+    fn prefetch_rejects_same_index_from_another_source() {
+        let sh = Shared::default();
+        sh.index.store(4, Ordering::SeqCst);
+        sh.remote.store(true, Ordering::SeqCst);
+        *sh.track.lock().unwrap() = pf(9).url;
+        seed(&sh, vec![pf(4), pf(1), pf(6)], 7);
+        assert!(take_next_prefetch(&sh).is_none());
+        assert!(sh.prefetch.lock().unwrap().is_empty());
+        assert_eq!(sh.pf_base.load(Ordering::SeqCst), usize::MAX);
+    }
+
+    #[test]
+    fn late_prefix_cannot_extend_a_new_source_for_the_same_track() {
+        let (p, _) = bare_player();
+        let mut replaced = pf(4);
+        replaced.url = pf(9).url;
+        p.set_prefetch(vec![replaced], Some(7), 0);
+        p.set_prefetch(vec![pf(4), pf(1)], Some(7), 1);
+        assert_eq!(p.shared.prefetch.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn prefetch_taken_in_order() {
         let sh = Shared::default();
         sh.index.store(5, Ordering::SeqCst);
@@ -7230,6 +7211,8 @@ mod tests {
     fn prefetch_kept_when_base_lags_behind() {
         let sh = Shared::default();
         sh.index.store(16, Ordering::SeqCst);
+        sh.remote.store(true, Ordering::SeqCst);
+        *sh.track.lock().unwrap() = pf(16).url;
         seed(&sh, vec![pf(16), pf(17), pf(18)], 15);
         assert_eq!(take_next_prefetch(&sh).map(|i| i.index), Some(17));
         /* 16 被摘掉，17 之后照常续 */

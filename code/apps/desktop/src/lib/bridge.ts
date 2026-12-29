@@ -216,6 +216,7 @@ export interface PlayerStateSnapshot {
   duration: number
   volume: number
   trackPath: string | null
+  trackUrl?: string | null
   index: number
   ended?: boolean
   /** seek 进行中：此时 position 是旧值，前端不要拿它回写进度条 */
@@ -367,7 +368,8 @@ export const bridge = {
     }>('player_state')
     return {
       ...raw,
-      trackPath: raw.trackPath ?? raw.track_path ?? raw.track_url ?? null,
+      trackPath: raw.trackPath ?? raw.track_path ?? null,
+      trackUrl: raw.trackUrl ?? raw.track_url ?? null,
     }
   },
   /**

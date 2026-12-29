@@ -196,7 +196,7 @@ html.musicdesk-mode #root {
   inset: 0;
   color: #fff;
   text-shadow: 0 0 32px color-mix(in srgb, var(--md-a) 72%, transparent);
-  transition: clip-path 250ms linear;
+  clip-path: inset(0 100% 0 0);
   will-change: clip-path;
 }
 .md-lyr-line.next {
@@ -480,7 +480,7 @@ html.musicdesk-mode #root {
   text-shadow:
     0 0 46px color-mix(in srgb, var(--md-a) 78%, transparent),
     0 6px 44px rgba(0, 0, 0, 0.42);
-  transition: clip-path 250ms linear;
+  clip-path: inset(0 100% 0 0);
   will-change: clip-path;
 }
 

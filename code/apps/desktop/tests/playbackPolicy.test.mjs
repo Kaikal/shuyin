@@ -1,7 +1,74 @@
 // node --experimental-strip-types --test tests/playbackPolicy.test.mjs
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { canAdvance, canAutoSkipLoadFailure, earlyEnd, publishPrefetch } from '../src/lib/playbackPolicy.ts'
+import {
+  cacheLabel, canAdvance, canAutoSkipLoadFailure, earlyEnd, playbackIndex,
+  playbackSource, publishPrefetch, tailCatchUpIndex,
+} from '../src/lib/playbackPolicy.ts'
+import {
+  advance, enqueue, restoreShuffleOrder, skipNext, skipPrev, upcomingTracks,
+} from '../../../packages/core/src/index.ts'
+
+function shuffled() {
+  const queue = Array.from({ length: 5 }, (_, i) => ({ id: String(i), duration: 200 }))
+  return { queue, index: 4, repeat: 'shuffle', order: ['4', '1', '3', '0', '2'] }
+}
+
+test('手动切歌、曲终和预告共用随机顺序，经过最后一首时只回绕一次', () => {
+  const q = shuffled()
+  const plan = upcomingTracks(q, 8)
+  assert.deepEqual(plan.map(p => p.index), [1, 3, 0, 2, 4])
+  let cursor = q
+  for (const p of plan) {
+    assert.equal(skipNext(cursor).index, p.index)
+    assert.equal(advance(cursor).index, p.index)
+    assert.equal(skipPrev(advance(cursor)).index, cursor.index)
+    cursor = advance(cursor)
+  }
+  const one = { ...q, repeat: 'one' }
+  assert.deepEqual(upcomingTracks(one, 3).map(p => p.index), [4, 4, 4])
+  assert.equal(skipNext(one).index, 0)
+})
+
+test('随机顺序可恢复，失效记录重建，插入或移动下一首都与预取一致', () => {
+  const q = shuffled()
+  assert.deepEqual(restoreShuffleOrder(q.queue, '1', q.order), q.order)
+  for (const invalid of [null, ['1'], ['1', '1', '2', '3', '4'], ['0', '1', '2', '3', '5']]) {
+    const order = restoreShuffleOrder(q.queue, '1', invalid)
+    assert.equal(order[0], '1')
+    assert.deepEqual(order.slice().sort(), ['0', '1', '2', '3', '4'])
+  }
+  for (const t of [{ id: 'extra' }, q.queue[0]]) {
+    const next = enqueue(q, t, 'next')
+    assert.equal(upcomingTracks(next, 1)[0].track.id, t.id)
+    assert.equal(next.queue[skipNext(next).index].id, t.id)
+  }
+  assert.deepEqual(q.order, ['4', '1', '3', '0', '2'])
+})
+
+test('切歌等待确认时忽略旧曲尾帧，后台自然结束可按实际随机下标接续', () => {
+  const q = shuffled()
+  const end = { index: 1, playing: false, want: false, endReason: 'natural', position: 200, duration: 200 }
+  assert.equal(canAdvance(end, false, 4), false)
+  assert.equal(canAdvance({ ...end, index: undefined }, false, 0), false)
+  assert.equal(canAdvance(end, false, 1), true)
+  assert.equal(canAdvance(end, false), true)
+  assert.equal(tailCatchUpIndex(q, end), 1)
+  assert.equal(tailCatchUpIndex(q, { ...end, duration: 180 }), null)
+  assert.equal(tailCatchUpIndex(q, { ...end, playing: true }), null)
+  assert.equal(tailCatchUpIndex({ ...q, repeat: 'sequence' }, end), null)
+  assert.equal(playbackIndex(true, true, -1, 4, 1), 1)
+  assert.equal(playbackIndex(true, false, -1, 1, 4), 1)
+  assert.equal(playbackIndex(true, false, 0, 1, 4), 0)
+})
+
+test('交接期间不套用旧来源，原生直链和缓存标签对应实际播放的曲目', () => {
+  assert.equal(playbackSource({ index: 4, trackPath: 'old.wav' }, 1), null)
+  assert.deepEqual(playbackSource({ index: 1, track_url: 'stream' }, 1), { src: 'stream', cached: false })
+  assert.deepEqual(playbackSource({ index: 1, trackPath: 'new.wav' }, 1), { src: 'new.wav', cached: true })
+  assert.equal(cacheLabel('平台/来源/版本'), '来源/版本 · 缓存')
+  assert.equal(cacheLabel(''), '本地缓存')
+})
 
 test('定时停止和主动暂停均不能触发曲终或轮询补播', () => {
   for (const position of [2, 4, 200]) {

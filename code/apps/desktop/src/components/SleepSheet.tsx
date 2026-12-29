@@ -14,6 +14,7 @@
  * 「卡片单选」是同一个形状，再造一份只会多一份要跟着改的 CSS。
  */
 import { useEffect, useState } from 'react'
+import { useExitPresence } from '../lib/useExitPresence'
 import { createPortal } from 'react-dom'
 import { IconCheck, IconClose } from './icons'
 import { usePlayer } from '../lib/PlayerProvider'
@@ -30,8 +31,6 @@ function mmss(sec: number): string {
 export function SleepSheet({ open, onClose }: { open: boolean; onClose(): void }) {
   const p = usePlayer()
   const { sleep } = p
-  /* 关闭时先把动画放完再卸载：直接 return null 会「啪」一下消失 */
-  const [shown, setShown] = useState(open)
   /* 自定义分钟数（字符串：允许用户先删空再输，不要被 number 强转成 0） */
   const [custom, setCustom] = useState('')
   /**
@@ -45,11 +44,7 @@ export function SleepSheet({ open, onClose }: { open: boolean; onClose(): void }
    */
   const [kb, setKb] = useState(0)
 
-  useEffect(() => {
-    if (open) { setShown(true); return }
-    const t = window.setTimeout(() => setShown(false), 200)
-    return () => window.clearTimeout(t)
-  }, [open])
+  const { view: keyboardHeight, onTransitionEnd } = useExitPresence(open, kb)
 
   /*
    * 键盘高度跟读。
@@ -82,7 +77,7 @@ export function SleepSheet({ open, onClose }: { open: boolean; onClose(): void }
     return () => window.removeEventListener('keydown', onKey)
   }, [open, onClose])
 
-  if (!shown) return null
+  if (keyboardHeight == null) return null
 
   const sub = sleep.track
     ? '播完当前这首就暂停'
@@ -103,7 +98,8 @@ export function SleepSheet({ open, onClose }: { open: boolean; onClose(): void }
   }
 
   const sheet = (
-    <div className={'sheet-scrim spx-scrim' + (open ? ' open' : '')} onClick={onClose}>
+    <div className={'sheet-scrim spx-scrim' + (open ? ' open' : '')} onClick={onClose}
+      inert={!open} onTransitionEnd={onTransitionEnd}>
       <div
         className={'sheet spx' + (open ? ' open' : '')}
         role="dialog"
@@ -114,7 +110,7 @@ export function SleepSheet({ open, onClose }: { open: boolean; onClose(): void }
          * 键盘弹起时整块往上顶，不去改内部 padding：sheet 是 flex-end 贴底的，
          * margin-bottom 就是「键盘多高、我抬多高」，内容布局一点不变。
          */
-        style={kb ? { marginBottom: kb } : undefined}
+        style={keyboardHeight ? { marginBottom: keyboardHeight } : undefined}
       >
         <span className="sheet-grip" aria-hidden="true" />
 

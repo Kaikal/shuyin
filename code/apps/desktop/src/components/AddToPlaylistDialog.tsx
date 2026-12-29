@@ -48,12 +48,13 @@ export function AddToPlaylistDialog({ open, trackIds, tracks, moveFrom, onClose,
    * 只有 id 也能收藏本地歌（展示以曲库为准），在线歌必须查得到才收得进。
    */
   const resolved = useMemo<LocalTrack[]>(() => {
+    if (!open || !trackIds.length) return []
     if (tracks && tracks.length) return tracks
     const byId = new Map(p.library.map(t => [t.id, t]))
     return trackIds
       .map(id => byId.get(id) ?? trackOfId(id))
       .filter((t): t is LocalTrack => Boolean(t))
-  }, [tracks, trackIds, p.library])
+  }, [open, tracks, trackIds, p.library])
 
   const add = (id: string, listName: string) => {
     const n = pl.addTracks(id, trackIds)

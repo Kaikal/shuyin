@@ -78,8 +78,7 @@ export function ContextMenu({ x, y, items, onClose }: Props) {
    * 退场动画。
    *
    * 菜单是「小浮层」这一档：手指刚抬、眼睛还在原处，动画必须短（110ms），
-   * 长了会像卡了一下。做法跟弹窗一样——先标 closing 放动画，120ms 后再真卸载；
-   * `closingRef` 挡住重复请求，否则连着两次点击会排两个定时器。
+   * 等自身淡出结束再通知父组件，遮罩保留到手势结束，避免误点底下的行。
    */
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
@@ -89,8 +88,17 @@ export function ContextMenu({ x, y, items, onClose }: Props) {
     if (closingRef.current) return
     closingRef.current = true
     setClosing(true)
-    window.setTimeout(() => onCloseRef.current(), 120)
   }).current
+  const finishClose = () => {
+    if (!closingRef.current) return
+    closingRef.current = false
+    onCloseRef.current()
+  }
+  useEffect(() => {
+    if (!closing) return
+    const id = window.setTimeout(finishClose, 220)
+    return () => window.clearTimeout(id)
+  }, [closing])
 
   useLayoutEffect(() => {
     const el = ref.current
@@ -192,6 +200,7 @@ export function ContextMenu({ x, y, items, onClose }: Props) {
       requestClose()
     }
     const onKey = (e: KeyboardEvent) => {
+      if (closingRef.current) return
       if (e.key === 'Escape') { e.preventDefault(); requestClose() }
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault()
@@ -285,6 +294,10 @@ export function ContextMenu({ x, y, items, onClose }: Props) {
         ref={ref}
         className="ctx-menu"
         data-closing={closing ? 'true' : undefined}
+        inert={closing}
+        onTransitionEnd={e => {
+          if (e.target === e.currentTarget && e.propertyName === 'opacity') finishClose()
+        }}
         style={{ left: pos.x, top: pos.y }}
         role="menu"
         aria-label="歌曲操作"

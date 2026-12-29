@@ -16,7 +16,8 @@ import { isIOS } from '../lib/shellMode'
 import { useShell } from '../lib/shellMode'
 import { coverUrlOf } from '../lib/coverUrl'
 import { useCoverBrightness } from '../lib/coverTone'
-import { usePlayer } from '../lib/PlayerProvider'
+import { indexAt } from '../lib/smoothClock'
+import { usePlayer, usePlayerProgress } from '../lib/PlayerProvider'
 import { useTheme } from '../lib/ThemeProvider'
 import { Cover } from './Cover'
 import { DiscSpectrum } from './DiscSpectrum'
@@ -51,7 +52,7 @@ import {
   IconPrev, IconQueue, IconQueueLines, IconRefresh, IconRepeat, IconRepeatAll, IconShare, IconShuffle, IconSliders, IconSparkle,
   IconMusicNote, IconPulse, IconSpeaker, IconVolume, IconVolumeMute, IconWave,
 } from './icons'
-import { LYRIC_ALIGN_LIST, useLyricAlign } from '../lib/lyricAlign'
+import { LYRIC_ALIGN_LIST, useLyricAlign, type LyricAlign } from '../lib/lyricAlign'
 
 interface Props {
   open: boolean
@@ -65,6 +66,125 @@ interface Props {
   /** 音乐桌面（铺满屏幕的壁纸式音乐屏）：开着时按钮高亮，再点收起 */
   onToggleDesk(): void
   deskOn: boolean
+}
+
+/** 进度只交给随时间变化的子组件，避免播放页的菜单、封面和操作栏跟着重建。 */
+function PlaybackTime({ duration }: { duration: number }) {
+  const { position } = usePlayerProgress()
+  return <span className="imm-dur num">{fmtTime(position)} / {fmtTime(duration)}</span>
+}
+
+function PlayerLyrics({ folia, live, immersive, phone, align }: {
+  folia: boolean
+  live: boolean
+  immersive?: boolean
+  phone?: boolean
+  align?: LyricAlign
+}) {
+  const p = usePlayer()
+  const { position, duration, playing } = usePlayerProgress()
+  const { seek, togglePlay } = p
+  /**
+   * 点歌词 = 「从这里开始听」。
+   * 暂停时只 seek 不播会让人以为点击没反应（声音没变），所以跳转后顺手续播。
+   * 进度条拖拽不走这里——那里的语义是「看/定位」，保持原有暂停态。
+   */
+  const seekToLine = useCallback((sec: number) => {
+    seek(sec)
+    if (!playing) togglePlay()
+  }, [seek, togglePlay, playing])
+
+  const props = {
+    doc: p.lyrics, loading: p.lyricsLoading, currentTime: position, playing, live,
+    trackTitle: p.current?.title, trackArtist: p.current?.artist,
+    onSeek: seekToLine,
+    onSearchOnline: (q: { title: string; artist: string }) => p.reloadLyrics(true, q),
+  }
+  return folia
+    ? <FoliaLyrics {...props} progress={duration > 0 ? position / duration : 0} flat={phone} />
+    : <LyricsView {...props} align={align} immersive={immersive} rowH={phone ? 56 : undefined} scrollOverflow />
+}
+
+/** 封面和车机只显示相邻几行，空行沿用前一句，前奏显示首句。 */
+function CoverLyrics({ kind, onOpen }: { kind: 'phone' | 'car' | 'mini'; onOpen?(): void }) {
+  const p = usePlayer()
+  const { position } = usePlayerProgress()
+  const lines = p.lyrics?.lines ?? []
+  let idx = indexAt(lines, position)
+  while (idx >= 0 && !lines[idx].text.trim()) idx--
+  if (idx < 0) idx = lines.findIndex(l => !!l.text.trim())
+  const miniPrev = lines[idx - 1]?.text
+  const miniCur = lines[idx]?.text
+  const miniNext = lines[idx + 1]?.text
+
+  if (kind === 'phone') return (
+    <div
+      className="imm-mp-lyr"
+      data-empty={p.trackError || miniCur ? 'false' : 'true'}
+      data-err={p.trackError ? 'true' : undefined}
+      onClick={onOpen}
+    >
+      {p.trackError ? (
+        /* 放不了就写在这块歌词位：用户 2026-12-05 要求别再弹顶部横条 */
+        <div className="imp-empty is-err">
+          <span className="t">{p.trackError}</span>
+        </div>
+      ) : miniCur ? (
+        <>
+          <div className="imp-l cur">{miniCur}</div>
+          <div className="imp-l next">{miniNext || '\u00a0'}</div>
+        </>
+      ) : (
+        <div className="imp-empty">
+          <span className="t">{p.lyricsLoading ? '歌词加载中…' : '暂无歌词'}</span>
+          {!p.lyricsLoading && <span className="s">打开歌词页</span>}
+        </div>
+      )}
+    </div>
+  )
+  if (kind === 'car') return (
+    <div className="imm-car-lyr" data-empty={p.trackError || miniCur ? 'false' : 'true'} data-err={p.trackError ? 'true' : undefined} aria-hidden="true">
+      {p.trackError ? (
+        <div className="icl-empty is-err">{p.trackError}</div>
+      ) : miniCur ? (
+        <>
+          <div className="icl cur">{miniCur}</div>
+          <div className="icl next">{miniNext || '\u00a0'}</div>
+        </>
+      ) : (
+        <div className="icl-empty">{p.lyricsLoading ? '歌词加载中…' : '暂无歌词'}</div>
+      )}
+    </div>
+  )
+  return (
+    <div
+      className="imm-mini-lyrics"
+      data-empty={p.trackError || miniCur ? 'false' : 'true'}
+      data-err={p.trackError ? 'true' : undefined}
+      role="button"
+      tabIndex={0}
+      aria-label="查看整屏歌词"
+      onClick={onOpen}
+      onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpen?.() } }}
+    >
+      {p.trackError ? (
+        <div className="iml-empty is-err">
+          <span className="iml-empty-t">{p.trackError}</span>
+        </div>
+      ) : miniCur ? (
+        <>
+          <div className="iml-prev">{miniPrev || '\u00a0'}</div>
+          <div className="iml-cur">{miniCur}</div>
+          <div className="iml-next">{miniNext || '\u00a0'}</div>
+        </>
+      ) : (
+        <div className="iml-empty">
+          <span className="iml-empty-t">{p.lyricsLoading ? '歌词加载中…' : '暂无歌词'}</span>
+          {!p.lyricsLoading && <span className="iml-empty-s">打开歌词页</span>}
+        </div>
+      )}
+    </div>
+  )
 }
 
 export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onToggleLyrics, onOpenDownloads, lyricsOn, onToggleDesk, deskOn }: Props) {
@@ -500,43 +620,6 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
   /* 按钮切歌：先声明方向再切，理由同上（绕回时不能按指针差猜） */
   const goPrev = () => { markSlide('prev'); p.prev() }
   const goNext = () => { markSlide('next'); p.next() }
-
-  /*
-   * 封面页的歌词带（用户：「展示专辑或唱片时显示歌词，像桌面歌词一样」，
-   * 后来又补了一句「歌词显示在专辑下面」）：
-   * 三行——上一句（暗）/ 当前句（亮、大）/ 下一句（暗），取设计稿 02 那一块。
-   *
-   * 为什么要三行而不是两行：设计稿就是三行；而且两行的时候这一带只有 44 高，
-   * 下面到进度条之间会空出一大块（用户：「中间空着好多」）。三行既对齐设计稿，
-   * 也把那块空白吃掉一部分。
-   *
-   * **没有歌词也要占位**：整块收起来的话，下面的内容会整体往下跳一截，
-   * 切歌（有词↔无词）时画面会抖——所以空态也渲染，写一行「暂无歌词」。
-   */
-  const lyricLines = p.lyrics?.lines ?? []
-  /** 有词但还没唱到第一句（前奏 / 首句时间戳不在 0）、或某句文本为空：
-      封面页那块不该整块塌成「暂无歌词」——用户看到的就是「歌词消失了一下」。
-      歌词页用的是同一套兜底（`active >= 0 ? active : 0`），两边必须一致。 */
-  const firstLyric = lyricLines.findIndex(l => !!l.text.trim())
-  const lyricIdx = (() => {
-    const pos = p.snapshot.position
-    let idx = -1
-    for (let i = 0; i < lyricLines.length; i++) {
-      if (lyricLines[i].time <= pos + 0.05) idx = i
-      else break
-    }
-    if (idx < 0) return firstLyric
-    /* 落在空行上（解析器一般会丢掉，但不保证所有来源都干净）：
-       往前找最近一句有字的，找不到就用第一句 */
-    if (!lyricLines[idx].text.trim()) {
-      for (let i = idx - 1; i >= 0; i--) if (lyricLines[i].text.trim()) return i
-      return firstLyric
-    }
-    return idx
-  })()
-  const miniPrev = lyricIdx > 0 ? lyricLines[lyricIdx - 1]?.text ?? null : null
-  const miniCur = lyricIdx >= 0 ? lyricLines[lyricIdx]?.text ?? null : null
-  const miniNext = lyricIdx >= 0 && lyricIdx + 1 < lyricLines.length ? lyricLines[lyricIdx + 1].text : null
 
   /*
    * 「接下来播放」：封面页底部那块空地的填充。
@@ -1091,8 +1174,8 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
   }
 
   const doDownloadLyrics = () => {
-    if (!t || !p.lyrics?.lines.length) return
-    dl.downloadLyric(t, toLrcText(p.lyrics.lines))
+    if (!t || !p.originalLyrics?.lines.length) return
+    dl.downloadLyric(t, toLrcText(p.originalLyrics.lines))
   }
 
   /** 音效芯片上显示的名字：自定义就用用户起的名字 */
@@ -1147,16 +1230,6 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
     if (!next) return
     if (mobile) setPager('lyric')
     else setSolo(true)
-  }
-
-  /**
-   * 点歌词 = 「从这里开始听」。
-   * 暂停时只 seek 不播会让人以为点击没反应（声音没变），所以跳转后顺手续播。
-   * 进度条拖拽不走这里——那里的语义是「看/定位」，保持原有暂停态。
-   */
-  const seekToLine = (sec: number) => {
-    p.seek(sec)
-    if (!p.snapshot.playing) p.togglePlay()
   }
 
   const bgUrl = coverUrlOf(t?.cover)
@@ -1702,35 +1775,8 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                 <div className="lyr-err" role="alert">
                   <span className="lyr-err-t">{p.trackError}</span>
                 </div>
-              ) : foliaFx ? (
-                <FoliaLyrics
-                  doc={p.lyrics}
-                  loading={p.lyricsLoading}
-                  currentTime={p.snapshot.position}
-                  progress={p.snapshot.duration > 0 ? p.snapshot.position / p.snapshot.duration : 0}
-                  onSeek={seekToLine}
-                  onSearchOnline={q => p.reloadLyrics(true, q)}
-                  trackTitle={t.title || ''}
-                  trackArtist={t.artist || ''}
-                  live={open}
-                />
               ) : (
-                <LyricsView
-                  doc={p.lyrics}
-                  loading={p.lyricsLoading}
-                  currentTime={p.snapshot.position}
-                  onSeek={seekToLine}
-                  onSearchOnline={q => p.reloadLyrics(true, q)}
-                  trackTitle={t.title || ''}
-                  trackArtist={t.artist || ''}
-                  immersive
-                  /* 全屏歌词也要跑马灯：以前这里靠缩字号硬塞，缩到下限（0.5 倍）
-                     还是超宽就被省略号吃掉半句——用户在全屏看歌词，恰恰是最需要
-                     「整句读完」的地方。现在和右栏、手机歌词页同一套：字号不动，
-                     唱到哪个字就横向推到哪个字。 */
-                  scrollOverflow
-                  live={open && solo}
-                />
+                <PlayerLyrics folia={foliaFx} live={open} immersive />
               )}
             </div>
 
@@ -1930,29 +1976,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
 
                 {/* 两条歌词：当前句 + 下一句（对齐用户给的 QQ 音乐那屏）。
                     点一下进歌词页。没有歌词也占位，否则整页会上下跳。 */}
-                <div
-                  className="imm-mp-lyr"
-                  data-empty={p.trackError || miniCur ? 'false' : 'true'}
-                  data-err={p.trackError ? 'true' : undefined}
-                  onClick={() => setPager('lyric')}
-                >
-                  {p.trackError ? (
-                    /* 放不了就写在这块歌词位：用户 2026-12-05 要求别再弹顶部横条 */
-                    <div className="imp-empty is-err">
-                      <span className="t">{p.trackError}</span>
-                    </div>
-                  ) : miniCur ? (
-                    <>
-                      <div className="imp-l cur">{miniCur}</div>
-                      <div className="imp-l next">{miniNext || '\u00a0'}</div>
-                    </>
-                  ) : (
-                    <div className="imp-empty">
-                      <span className="t">{p.lyricsLoading ? '歌词加载中…' : '暂无歌词'}</span>
-                      {!p.lyricsLoading && <span className="s">打开歌词页</span>}
-                    </div>
-                  )}
-                </div>
+                <CoverLyrics kind="phone" onOpen={() => setPager('lyric')} />
               </section>
 
               {/* ---- 歌词页 ---- */}
@@ -2012,47 +2036,8 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                     <div className="lyr-err" role="alert">
                       <span className="lyr-err-t">{p.trackError}</span>
                     </div>
-                  ) : foliaFx ? (
-                    /*
-                     * 手机也要 Folia。
-                     *
-                     * 之前这里写死成 `LyricsView`（注释还留着「手机上不用 Folia」），
-                     * 于是「歌词动效」这个开关在手机上等于是死的：点了只会被踢到
-                     * 桌面那套 `.imm-solo` 排版里，歌词页本身一点变化都没有。
-                     *
-                     * `flat` 是手机的形态：只保留「逐字弹出 + 唱到发光」，
-                     * 前后句同一字号、不缩放、不倾斜、不虚化——Folia 原版那套按距离
-                     * 缩放放到 360dp 上就是「一行大一行小」，正是用户吐槽过的。
-                     */
-                    <FoliaLyrics
-                      doc={p.lyrics}
-                      loading={p.lyricsLoading}
-                      currentTime={p.snapshot.position}
-                      progress={p.snapshot.duration > 0 ? p.snapshot.position / p.snapshot.duration : 0}
-                      onSeek={seekToLine}
-                      onSearchOnline={q => p.reloadLyrics(true, q)}
-                      trackTitle={t.title || ''}
-                      trackArtist={t.artist || ''}
-                      live={open && pager === 'lyric'}
-                      flat
-                    />
                   ) : (
-                    /* 关掉动效：标准歌词视图 + `scrollOverflow`，字号统一、长句不缩，
-                       唱到哪个字就横向推到哪个字。对齐默认居中，可切。 */
-                    <LyricsView
-                      doc={p.lyrics}
-                      loading={p.lyricsLoading}
-                      currentTime={p.snapshot.position}
-                      onSeek={seekToLine}
-                      onSearchOnline={q => p.reloadLyrics(true, q)}
-                      trackTitle={t.title || ''}
-                      trackArtist={t.artist || ''}
-                      align={lyrAlign}
-                      immersive
-                      rowH={56}
-                      scrollOverflow
-                      live={open && pager === 'lyric'}
-                    />
+                    <PlayerLyrics folia={foliaFx} live={open && pager === 'lyric'} immersive phone align={lyrAlign} />
                   )}
                 </div>
               </section>
@@ -2327,18 +2312,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                    * 没词也占位，避免切歌时信息块高度跳。
                    */}
                   {shellKind === 'car' && (
-                    <div className="imm-car-lyr" data-empty={p.trackError || miniCur ? 'false' : 'true'} data-err={p.trackError ? 'true' : undefined} aria-hidden="true">
-                      {p.trackError ? (
-                        <div className="icl-empty is-err">{p.trackError}</div>
-                      ) : miniCur ? (
-                        <>
-                          <div className="icl cur">{miniCur}</div>
-                          <div className="icl next">{miniNext || '\u00a0'}</div>
-                        </>
-                      ) : (
-                        <div className="icl-empty">{p.lyricsLoading ? '歌词加载中…' : '暂无歌词'}</div>
-                      )}
-                    </div>
+                    <CoverLyrics kind="car" />
                   )}
                 </div>
               )}
@@ -2391,33 +2365,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
               {/* 封面页的歌词带（设计稿 02 那三行）：上一句暗、当前句亮、下一句暗。
                   点击进整屏歌词页。没有歌词也占位——收起来的话下面会整体往下跳。 */}
               {mobile && pager === 'art' && (
-                <div
-                  className="imm-mini-lyrics"
-                  data-empty={p.trackError || miniCur ? 'false' : 'true'}
-                  data-err={p.trackError ? 'true' : undefined}
-                  role="button"
-                  tabIndex={0}
-                  aria-label="查看整屏歌词"
-                  onClick={() => setPager('lyric')}
-                  onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setPager('lyric') } }}
-                >
-                  {p.trackError ? (
-                    <div className="iml-empty is-err">
-                      <span className="iml-empty-t">{p.trackError}</span>
-                    </div>
-                  ) : miniCur ? (
-                    <>
-                      <div className="iml-prev">{miniPrev || '\u00a0'}</div>
-                      <div className="iml-cur">{miniCur}</div>
-                      <div className="iml-next">{miniNext || '\u00a0'}</div>
-                    </>
-                  ) : (
-                    <div className="iml-empty">
-                      <span className="iml-empty-t">{p.lyricsLoading ? '歌词加载中…' : '暂无歌词'}</span>
-                      {!p.lyricsLoading && <span className="iml-empty-s">打开歌词页</span>}
-                    </div>
-                  )}
-                </div>
+                <CoverLyrics kind="mini" onOpen={() => setPager('lyric')} />
               )}
 
               {/* 接下来播放（用户：「空的地方你看看再加点什么」）。
@@ -2532,7 +2480,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                 <button className="link-btn" data-panel-toggle onClick={onOpenDetail}>
                   <IconInfo width={13} height={13} /> 歌曲详情
                 </button>
-                <span className="imm-dur num">{fmtTime(p.snapshot.position)} / {fmtTime(p.snapshot.duration || t.duration)}</span>
+                <PlaybackTime duration={p.snapshot.duration || t.duration} />
               </div>
             </section>
 
@@ -2607,34 +2555,8 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                     <div className="lyr-err" role="alert">
                       <span className="lyr-err-t">{p.trackError}</span>
                     </div>
-                  ) : foliaFx ? (
-                    <FoliaLyrics
-                      doc={p.lyrics}
-                      loading={p.lyricsLoading}
-                      currentTime={p.snapshot.position}
-                      progress={p.snapshot.duration > 0 ? p.snapshot.position / p.snapshot.duration : 0}
-                      onSeek={seekToLine}
-                      onSearchOnline={q => p.reloadLyrics(true, q)}
-                      trackTitle={t.title || ''}
-                      trackArtist={t.artist || ''}
-                      /* 桌面是两列布局，`pager` 只在手机上有意义——这里别跟着它判 */
-                      live={open && (!mobile || pager === 'lyric')}
-                    />
                   ) : (
-                    <LyricsView
-                      doc={p.lyrics}
-                      loading={p.lyricsLoading}
-                      currentTime={p.snapshot.position}
-                      onSeek={seekToLine}
-                      onSearchOnline={q => p.reloadLyrics(true, q)}
-                      trackTitle={t.title || ''}
-                      trackArtist={t.artist || ''}
-                      /* 右栏这块很宽：按用户选的对齐方式贴边，
-                         长句不缩字号、唱到那句时横向滚动 */
-                      align={lyrAlign}
-                      scrollOverflow
-                      live={open && (!mobile || pager === 'lyric')}
-                    />
+                    <PlayerLyrics folia={foliaFx} live={open && (!mobile || pager === 'lyric')} align={lyrAlign} />
                   )}
                 </div>
                 {/* 歌词对齐：三个图标（居左 / 居中 / 居右），摆在歌词区右下角 */}

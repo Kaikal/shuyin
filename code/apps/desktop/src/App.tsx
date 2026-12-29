@@ -310,7 +310,8 @@ export function App() {
       const { p: pl, th: theme, hl } = liveRef.current
       const t = pl.current
       const lines = pl.lyrics?.lines ?? []
-      const i = lines.length ? activeLyricIndex(lines, pl.snapshot.position) : -1
+      const position = pl.getPosition()
+      const i = lines.length ? activeLyricIndex(lines, position) : -1
       const dur = pl.snapshot.duration || t?.duration || 0
       const cur = i >= 0 ? lines[i] : null
       const nx = i >= 0 ? lines[i + 1] : undefined
@@ -334,7 +335,7 @@ export function App() {
         next: nx?.text ?? '',
         lineStart,
         lineEnd,
-        progress: dur > 0 ? Math.min(1, pl.snapshot.position / dur) : 0,
+        progress: dur > 0 ? Math.min(1, position / dur) : 0,
         hasLyrics: lines.length > 0,
         hl: lyricColorValue(hl),
         accent: theme.tokens.accent,
@@ -687,7 +688,7 @@ export function App() {
     seek: d => {
       const pl = pRef.current
       const dur = pl.snapshot.duration || pl.current?.duration || 0
-      if (dur > 0) pl.seek(Math.min(dur, Math.max(0, pl.snapshot.position + d)))
+      if (dur > 0) pl.seek(Math.min(dur, Math.max(0, pl.getPosition() + d)))
     },
     seekable: () => {
       const pl = pRef.current
@@ -720,8 +721,8 @@ export function App() {
       }
       const pl = pRef.current
       if (e.key === ' ' && tag !== 'button') { e.preventDefault(); pl.togglePlay() }
-      if (e.key === 'ArrowRight' && !e.altKey) pl.seek(Math.min(pl.snapshot.duration, pl.snapshot.position + 5))
-      if (e.key === 'ArrowLeft' && !e.altKey) pl.seek(Math.max(0, pl.snapshot.position - 5))
+      if (e.key === 'ArrowRight' && !e.altKey) pl.seek(Math.min(pl.snapshot.duration, pl.getPosition() + 5))
+      if (e.key === 'ArrowLeft' && !e.altKey) pl.seek(Math.max(0, pl.getPosition() - 5))
       if (e.key === '/') {
         e.preventDefault()
         setNowOpen(false)
@@ -1285,8 +1286,6 @@ export function App() {
         onClose={() => setDetail(null)}
         onPlay={t => p.playList(p.library.length ? p.library : [t], Math.max(0, p.library.findIndex(x => x.id === t.id)))}
         onQueueNext={t => p.addToQueue(t, 'next')}
-        currentTime={p.snapshot.position}
-        onSeek={s => p.seek(s)}
       />
       {p.lastError && (
         <div className={'app-toast' + (nowOpen ? ' low' : '')} role="alert">

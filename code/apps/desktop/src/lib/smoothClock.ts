@@ -1,59 +1,78 @@
+import { useLayoutEffect, useReducer, useRef } from 'react'
+
+/** 主窗口按半秒合并进度，允许偶尔漏一帧，断流后停止外推。 */
+const STALE_MS = 1100
+const CORRECTION_MS = 500
+const SEEK_THRESHOLD = 0.2
+
+interface Clock {
+  raw: number
+  playing: boolean
+  at: number
+  offset: number
+}
+
+export function timeAt(clock: Clock, now: number): number {
+  if (!clock.playing) return clock.raw
+  const elapsed = Math.max(0, Math.min(STALE_MS, now - clock.at))
+  // 在半秒内平摊快照误差。最大校正量小于窗口长度，慢速追平时也不会倒退。
+  return clock.raw + elapsed / 1000 + clock.offset * Math.max(0, 1 - elapsed / CORRECTION_MS)
+}
+
+export function syncClock(prev: Clock | null, raw: number, playing: boolean, now: number): Clock {
+  if (prev && prev.raw === raw && prev.playing === playing) return prev
+  const drift = prev && prev.playing && playing && raw > prev.raw && now - prev.at < STALE_MS
+    ? timeAt(prev, now) - raw : 0
+  return { raw, playing, at: now, offset: Math.abs(drift) < SEEK_THRESHOLD ? drift : 0 }
+}
+
+export function useLyricClock(raw: number, playing: boolean) {
+  const last = useRef<Clock | null>(null)
+  const now = performance.now()
+  const clock = syncClock(last.current, raw, playing, now)
+  useLayoutEffect(() => { last.current = clock }, [clock])
+  return { clock, time: timeAt(clock, now) }
+}
+
 /**
- * 把「250ms 一跳」的播放位置快照插值成看起来连续的时间。
- *
- * 为什么要这个东西：
- * Rust 侧每 250ms 广播一次快照，主窗口的 `snapshot.position` 因此是台阶状的。
- * 逐字歌词按这个台阶推进，字与字之间最多差 250ms 才亮——人眼对这个很敏感，
- * 表现出来就是「歌词染色一顿一顿的 / 总觉得慢半拍」。
- *
- * 做法：记住每次快照到达的时刻，之后按 `performance.now()` 自己往前走，
- * 每 1/hz 秒触发一次重渲染（默认 15Hz，比字速快得多）。
- * 600ms 没有新快照就认为暂停 / 卡住了，停止外推——否则暂停后时间还会一直爬。
+ * 换行、换字或倒数变化时返回 true，交给 React 更新结构。
+ * 其余帧只画当前句。每次提交先同步首帧，暂停、跳播也不需要等下一次快照。
  */
-import { useEffect, useRef, useState } from 'react'
+export function useLyricFrames(clock: Clock, visible: boolean, draw: (time: number) => boolean | void) {
+  const [, refresh] = useReducer((n: number) => n + 1, 0)
+  useLayoutEffect(() => {
+    if (!visible) return
+    let frame = 0
+    const tick = () => {
+      const now = performance.now()
+      if (draw(timeAt(clock, now))) {
+        refresh()
+        return
+      }
+      if (clock.playing && now - clock.at < STALE_MS) frame = requestAnimationFrame(tick)
+    }
+    tick()
+    return () => cancelAnimationFrame(frame)
+  })
+}
 
-/** 快照之间最多外推这么快（秒），防止一次丢包把歌词推到天边 */
-const MAX_EXTRAPOLATE = 1
-/** 超过这么久没有新快照就不再外推 */
-/*
- * 900ms 而不是 600ms：`snapshot.position` 现在按「跨过半秒」才提交一次
- * （见 PlayerProvider 的 commitSnapshot），两帧之间本来就隔 500ms。
- * 卡在 600 的话，只要原生那两帧稍微晚一点，外推就会先停一瞬，
- * 歌词表现为「一顿一顿」。
- */
-const STALE_MS = 900
-
-export function useSmoothTime(raw: number, hz = 15, enabled = true): number {
-  const st = useRef({ raw, base: raw, at: performance.now() })
-  const [, force] = useState(0)
-
-  // 新快照到了：把基准挪到它身上（渲染期同步，界面立刻跟上）
-  if (raw !== st.current.raw) {
-    st.current = { raw, base: raw, at: performance.now() }
+/** 仅修改当前行的裁切和位移，不在整首歌词的祖先上更新继承属性。 */
+export function paintLyric(fill: HTMLElement | null, ratio: number, text?: HTMLElement | null, overflow = 0) {
+  const progress = Math.max(0, Math.min(1, ratio))
+  if (fill) fill.style.clipPath = `inset(0 ${(1 - progress) * 100}% 0 0)`
+  if (text && (overflow > 0 || text.style.transform)) {
+    text.style.transform = overflow > 0 ? `translateX(${-overflow * progress}px)` : ''
   }
-
-  useEffect(() => {
-    if (!enabled) return
-    const period = Math.max(16, Math.round(1000 / hz))
-    const id = window.setInterval(() => {
-      if (performance.now() - st.current.at > STALE_MS) return
-      force(v => (v + 1) % 100000)
-    }, period)
-    return () => window.clearInterval(id)
-  }, [hz, enabled])
-
-  const elapsed = (performance.now() - st.current.at) / 1000
-  return st.current.base + Math.min(MAX_EXTRAPOLATE, Math.max(0, elapsed))
 }
 
 /** 从小到大的时间轴里找「最后一个 time <= t」的下标，没有就 -1 */
-export function indexAt(lines: { time: number }[], t: number): number {
+export function indexAt(lines: { time: number }[], t: number, lead = 0.05): number {
   let lo = 0
   let hi = lines.length - 1
   let ans = -1
   while (lo <= hi) {
     const mid = (lo + hi) >> 1
-    if (lines[mid].time <= t + 0.05) {
+    if (lines[mid].time <= t + lead) {
       ans = mid
       lo = mid + 1
     } else {
