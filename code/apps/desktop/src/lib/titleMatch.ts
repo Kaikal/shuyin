@@ -122,3 +122,32 @@ export function versionMismatch(a: string | null | undefined, b: string | null |
   if (ta.length && tb.length) return !ta.some(x => tb.includes(x))
   return (ta.length ? ta : tb).some(x => HARD_TAGS.has(x))
 }
+
+/** 歌词匹配保留括号里的版本、场次、速度和翻唱信息，比播放取链更严格。 */
+export function lyricName(name: string): string {
+  return name.normalize('NFKC').toLowerCase().replace(/[\s\p{P}]+/gu, '')
+}
+
+export function lyricArtists(names: string[]): string {
+  return [...new Set(names.flatMap(s => s.split(/[/、,，&]/)).map(lyricName).filter(Boolean))].sort().join('/')
+}
+
+interface LyricTarget {
+  name: string
+  singer: string[]
+  interval: number
+  albumName?: string
+}
+
+export function sameLyricVersion(target: LyricTarget, hit: LyricTarget): boolean {
+  if (!lyricName(target.name) || lyricName(target.name) !== lyricName(hit.name)) return false
+  const artists = lyricArtists(target.singer)
+  if (!artists || /^(?:未知歌手|群星|unknown|variousartists)$/.test(artists) || artists !== lyricArtists(hit.singer)) return false
+  const dur = target.interval
+  if (!(dur > 0 && hit.interval > 0 && Math.abs(dur - hit.interval) <= Math.min(2, Math.max(1, dur * .015)))) return false
+  // 有的平台只在专辑里注明现场、翻唱或变速。两个不同场次也不能混用。
+  const a = target.albumName || ''
+  const b = hit.albumName || ''
+  const variant = (v: string) => versionTags(v).length > 0 || /翻唱|翻自|加速|减速|降速|慢速|变速|\b(?:cover|sped\s*up|slowed)\b/i.test(v)
+  return lyricName(a) === lyricName(b) || !(variant(a) || variant(b))
+}

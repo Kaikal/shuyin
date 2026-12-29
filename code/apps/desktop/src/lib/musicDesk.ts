@@ -11,15 +11,10 @@
  * 主窗口最小化、JS 被节流时进度和歌词仍然是准的。这条设计是桌面歌词验证过的。
  */
 import { bridge } from './bridge'
+import type { LyricLine } from '@shuyin/core'
 
 /** `bottom` = 当壁纸（WorkerW 嵌进桌面层，图标保留）/ `top` = 置顶（锁屏期由 Rust 用） */
 export type DeskLayer = 'bottom' | 'top'
-
-export interface DeskLine {
-  /** 秒 */
-  time: number
-  text: string
-}
 
 export interface DeskData {
   /** 曲目标识，换歌时窗口用来丢弃上一首的歌词 */
@@ -32,13 +27,13 @@ export interface DeskData {
   duration: number
   playing: boolean
   /** 整份歌词；空数组表示没有歌词，窗口退回显示歌名 */
-  lines: DeskLine[]
+  lines: LyricLine[]
 }
 
-export type DeskAction = 'ready' | 'playpause' | 'prev' | 'next' | 'seek' | 'close' | 'open-main'
+export type DeskAction = 'ready' | 'playpause' | 'prev' | 'next' | 'seek' | 'close' | 'open-main' | 'close-island'
 
-/** 会订阅 `desk://data` 的两个窗口（彼此独立，只是共用同一份推送） */
-const DESK_WINDOWS = ['musicdesk', 'musiclock'] as const
+/** 音乐桌面、锁屏与灵动岛共用曲目信息，独立订阅播放位置。 */
+const DESK_WINDOWS = ['musicdesk', 'musiclock', 'island'] as const
 
 export const musicDesk = {
   async open(layer: DeskLayer = 'bottom'): Promise<void> {
@@ -62,12 +57,7 @@ export const musicDesk = {
     await bridge.invoke('musicdesk_set_layer', { layer })
   },
 
-  /**
-   * 主窗口 → 音乐桌面窗口 / 音乐锁屏窗口。
-   *
-   * 两个是**独立窗口**（锁屏不该顺手开桌面），各自都订这条数据；哪个还没建，
-   * 那一路 emitTo 会失败，单独吞掉即可，不能让它挡掉另一个。
-   */
+  /** 独立发送，尚未创建的窗口不影响其他窗口。 */
   async push(data: DeskData): Promise<void> {
     if (!bridge.isTauri) return
     try {
@@ -79,11 +69,11 @@ export const musicDesk = {
     }
   },
 
-  onData(cb: (d: DeskData) => void): () => void {
+  onData(cb: (d: DeskData) => void, ready?: () => void): () => void {
     return subscribe('desk://data', p => {
       const v = p as DeskData
       if (v && typeof v.key === 'string') cb(v)
-    })
+    }, ready)
   },
 
   /** 播放位置 / 是否在播（Rust 侧直接推，主窗口最小化也不断） */
@@ -132,7 +122,7 @@ export const musicDesk = {
 }
 
 /** 订阅一个 Tauri 事件；浏览器预览下为空实现 */
-function subscribe(name: string, cb: (payload: unknown) => void): () => void {
+function subscribe(name: string, cb: (payload: unknown) => void, ready?: () => void): () => void {
   if (!bridge.isTauri) return () => {}
   let unlisten: (() => void) | null = null
   let disposed = false
@@ -140,7 +130,7 @@ function subscribe(name: string, cb: (payload: unknown) => void): () => void {
     if (disposed) return
     listen(name, e => cb(e.payload)).then(u => {
       if (disposed) u()
-      else unlisten = u
+      else { unlisten = u; ready?.() }
     })
   })
   return () => {

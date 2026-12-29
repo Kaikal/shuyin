@@ -16,7 +16,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { fmtTime, type LyricsDoc } from '@shuyin/core'
 import { IconRefresh } from './icons'
 import { LyricSearchForm } from './LyricSearchForm'
-import { indexAt, lineSpan, paintLyric, useLyricClock, useLyricFrames } from '../lib/smoothClock'
+import { indexAt, lineSpan, lyricTimingLabel, useLyricPaint, useLyricClock, useLyricFrames } from '../lib/smoothClock'
 import { visualWidth } from '../lib/textFit'
 import type { LyricAlign } from '../lib/lyricAlign'
 
@@ -169,7 +169,7 @@ export function LyricsView({
     return () => ro.disconnect()
   }, [])
 
-  const active = doc ? indexAt(doc.lines, time) : -1
+  const active = doc ? indexAt(doc.lines, time, 0) : -1
 
   /** 前奏里还没有「当前句」时，先把第一句点亮，比整块灰着更像在等歌词 */
   const shown = active >= 0 ? active : (doc && doc.lines.length ? 0 : -1)
@@ -207,9 +207,10 @@ export function LyricsView({
   const cur = doc?.lines[active]
   const karaOn = !!cur && cur.time >= 0
   const span = karaOn ? lineSpan(Array.from(cur.text).length, cur.time, doc?.lines[active + 1]?.time ?? 0, 0) : 0
+  const paintLine = useLyricPaint(fillRef, live && !loading ? cur : undefined, span)
   useLyricFrames(clock, live && timed && !loading, t => {
-    if (doc && indexAt(doc.lines, t) !== active) return true
-    if (karaOn) paintLyric(fillRef.current, (t - cur.time) / span, textRef.current, ov)
+    if (doc && indexAt(doc.lines, t, 0) !== active) return true
+    if (karaOn) paintLine(t, textRef.current, ov)
   })
 
   /*
@@ -586,10 +587,7 @@ export function LyricsView({
           <i className="lyric-ref-rule" />
         </div>
       )}
-      <div className="lyrics-source">
-        {doc.source === 'lrc' ? '本地 .lrc' : doc.source === 'embedded' ? '内嵌歌词' : doc.source === 'online' ? '在线歌词 · lrclib' : ''}
-        {!timed && ' · 无时间轴'}
-      </div>
+      <div className="lyrics-source">{lyricTimingLabel(doc, active)}</div>
     </div>
   )
 }

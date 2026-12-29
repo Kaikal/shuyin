@@ -43,6 +43,7 @@ import { confirm } from './lib/confirm'
 import { pushIncomingPlaylist, isPlaylistFile } from './lib/incoming'
 import { sourceManager } from './lib/online'
 import { desktopLyrics } from './lib/desktopLyrics'
+import { lineSpan } from './lib/smoothClock'
 import { musicDesk } from './lib/musicDesk'
 import { coverUrlOf } from './lib/coverUrl'
 import { syncFullscreen, toggleFullscreen } from './lib/fullscreen'
@@ -315,18 +316,8 @@ export function App() {
       const dur = pl.snapshot.duration || t?.duration || 0
       const cur = i >= 0 ? lines[i] : null
       const nx = i >= 0 ? lines[i + 1] : undefined
-      /*
-       * 逐字高亮的节奏：LRC 只有整行时间，字与字之间按字数均分。
-       * 「正常一句唱多久」按字数估（0.34s/字，夹在 2~8 秒）；
-       * 实际间隔夹在「估值 ~ 2.4 倍估值」之间取：下一句离得近就唱满整段，
-       * 隔得太远（长间奏）也只慢到 2.4 倍，不会一路爬到天荒地老。
-       */
-      const chars = cur ? Array.from(cur.text).length : 0
-      const est = Math.min(8, Math.max(2, chars * 0.34))
       const lineStart = cur?.time ?? 0
-      const gap = cur ? (nx ? nx.time - lineStart : (dur > lineStart ? dur - lineStart : 0)) : 0
-      const span = gap > 0 ? Math.min(Math.max(gap, est), est * 2.4) : est
-      const lineEnd = cur ? lineStart + span : 0
+      const lineEnd = cur ? lineStart + lineSpan(Array.from(cur.text).length, lineStart, nx?.time ?? 0, dur) : 0
       void desktopLyrics.push({
         title: t?.title ?? '',
         artist: t?.artist ?? '',
@@ -355,7 +346,7 @@ export function App() {
   const pushDoc = useCallback(() => {
     const pl = pRef.current
     const t = pl.current
-    const lines = (pl.lyrics?.lines ?? []).map(l => ({ time: l.time, text: l.text }))
+    const lines = pl.lyrics?.lines ?? []
     void desktopLyrics.pushDoc({ key: t?.id ?? '', lines })
   }, [])
   useEffect(() => {
@@ -413,6 +404,29 @@ export function App() {
   /* ---------- 音乐桌面（铺满主屏的壁纸式音乐屏） ---------- */
 
   const [deskOn, setDeskOn] = useState(false)
+  const [islandOn, setIslandOn] = useState(false)
+  const islandBusy = useRef(false)
+  const changeIsland = useCallback(async (enabled: boolean) => {
+    if (!bridge.isDesktop || islandBusy.current) return
+    islandBusy.current = true
+    try {
+      await bridge.invoke('desktop_island_set', { enabled })
+      setIslandOn(enabled)
+      void settings.set(KEYS.desktopIsland, enabled)
+    } catch {
+      toast(enabled ? '桌面灵动岛打开失败' : '桌面灵动岛关闭失败')
+    } finally {
+      islandBusy.current = false
+    }
+  }, [])
+  useEffect(() => {
+    if (!bridge.isDesktop) return
+    let alive = true
+    void settings.get<boolean>(KEYS.desktopIsland).then(v => {
+      if (alive && v) void changeIsland(true)
+    })
+    return () => { alive = false }
+  }, [changeIsland])
   const deskOnRef = useRef(false)
   deskOnRef.current = deskOn
 
@@ -462,7 +476,7 @@ export function App() {
    */
   const pushDesk = useCallback((force = false) => {
     // force：音乐锁屏刚顶上来的那次，桌面窗可能原本没开着，不能被 deskOn 拦
-    if (!force && !deskOnRef.current && !lockRef.current) return
+    if (!force && !deskOnRef.current && !lockRef.current && !islandOn) return
     const pl = pRef.current
     const t = pl.current
     void musicDesk.push({
@@ -474,14 +488,14 @@ export function App() {
       cover: t ? (coverUrlOf(t.cover) || '') : '',
       duration: t?.duration ?? 0,
       playing: pl.snapshot.playing,
-      lines: (pl.lyrics?.lines ?? []).map(l => ({ time: l.time, text: l.text })),
+      lines: pl.lyrics?.lines ?? [],
     })
-  }, [])
+  }, [islandOn])
 
   useEffect(() => {
-    if (!deskOn && !lockOn) return
+    if (!deskOn && !lockOn && !islandOn) return
     pushDesk()
-  }, [deskOn, lockOn, p.current?.id, p.lyrics, p.snapshot.playing, pushDesk])
+  }, [deskOn, lockOn, islandOn, p.current?.id, p.current?.cover, p.lyrics, p.snapshot.playing, pushDesk])
 
   /* 音乐锁屏和音乐桌面是**两件独立的事**（两个不同的窗口）：
      进锁屏不会打开桌面，退锁屏也不会收起 / 重挂桌面。这里只负责在锁屏刚顶上来的
@@ -497,6 +511,12 @@ export function App() {
     const pl = pRef.current
     // 窗口刚加载完时主窗口可能已经推过了（那时 WebView 还没就绪），补推一次
     if (a === 'ready') { pushDesk(); return }
+    if (a === 'close-island') { void changeIsland(false); return }
+    if (a === 'island-closed') {
+      setIslandOn(false)
+      void settings.set(KEYS.desktopIsland, false)
+      return
+    }
     if (a === 'playpause') pl.togglePlay()
     else if (a === 'next') pl.next()
     else if (a === 'prev') pl.prev()
@@ -512,7 +532,7 @@ export function App() {
     } else if (a === 'open-main') {
       void bridge.invoke('show_main')
     }
-  }), [pushDesk, closeDesk])
+  }), [pushDesk, closeDesk, changeIsland])
 
   /* ---------- 触摸按压反馈 ----------
    * 安卓上「点了毫无反应」的真因不是样式不够，而是 WebView 里 `:active`
@@ -1220,7 +1240,8 @@ export function App() {
           <DownloadsPage />
         </section>
         <section className="page-slot" data-page="settings" data-near={nearSlot(4) ? 'true' : undefined} data-active={page === 'settings' ? 'true' : undefined}>
-          <SettingsPage deskOn={deskOn} onToggleDesk={toggleDesk} />
+          <SettingsPage deskOn={deskOn} onToggleDesk={toggleDesk}
+            islandOn={islandOn} onToggleIsland={() => void changeIsland(!islandOn)} />
         </section>
         </div>
       </main>

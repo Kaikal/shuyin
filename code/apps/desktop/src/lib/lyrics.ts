@@ -5,7 +5,7 @@
 import { parseLrc, plainLyricLines, type LocalTrack, type LyricsDoc, type LyricLine } from '@shuyin/core'
 import { bridge } from './bridge'
 import { cachedLyric, rememberLyric } from './mediaCache'
-import { titleMismatch } from './titleMatch'
+import { sameLyricVersion, titleMismatch } from './titleMatch'
 
 const cache = new Map<string, LyricsDoc>()
 const inflight = new Map<string, Promise<LyricsDoc>>()
@@ -25,7 +25,7 @@ function fromText(text: string, source: LyricsDoc['source']): LyricsDoc {
   const lines = parseLrc(text)
   if (lines.length) return { source, lines, plain: text }
   const plain = plainLyricLines(text)
-  return { source: lines.length ? source : 'none', lines: plain, plain: text }
+  return { source: plain.length ? source : 'none', lines: plain, plain: text }
 }
 
 /** 本地歌词（同目录 .lrc / 内嵌标签） */
@@ -77,10 +77,11 @@ export async function searchOnlineLyrics(
     }
     const text = manual
       ? await fetchGet(getJson, title || (track.title || ''), artist || (track.artist || ''), track.album || '')
-      : await fetchVerified(getJson, track)
+      : await fetchVerified(getJson, track, !q && track.id.startsWith('online:'))
     if (!text?.trim()) return null
     const doc: LyricsDoc = {
       source: 'online',
+      provider: 'LRCLIB',
       lines: parseLrc(text),
       plain: text,
     }
@@ -108,6 +109,7 @@ async function fetchGet(
 interface LrcHit {
   trackName: string
   artistName: string
+  albumName?: string
   duration: number | null
   syncedLyrics: string | null
   plainLyrics: string | null
@@ -126,6 +128,7 @@ interface LrcHit {
 async function fetchVerified(
   getJson: <T>(url: string) => Promise<T | null>,
   track: LocalTrack,
+  strict: boolean,
 ): Promise<string | null> {
   const p = new URLSearchParams({
     track_name: (track.title || '').trim(),
@@ -139,6 +142,11 @@ async function fetchVerified(
   let best: LrcHit | null = null
   let bestScore = -1
   for (const h of hits) {
+    if (!h?.trackName || !(h.syncedLyrics?.trim() || h.plainLyrics?.trim())) continue
+    if (strict && !sameLyricVersion(
+      { name: track.title, singer: artists, interval: dur, albumName: track.album },
+      { name: h.trackName, singer: [h.artistName || ''], interval: h.duration || 0, albumName: h.albumName },
+    )) continue
     if (titleMismatch(track.title, h.trackName)) continue
     if (dur > 0 && h.duration && Math.abs(h.duration - dur) > tol) continue
     let s = 0
@@ -167,7 +175,7 @@ export function loadLyrics(
   opts: { online?: boolean; retry?: boolean } = {},
 ): Promise<LyricsDoc> {
   const hit = cache.get(track.id)
-  if (hit) return Promise.resolve(hit)
+  if (hit && !opts.retry) return Promise.resolve(hit)
   const missed = miss.get(track.id)
   if (!opts.retry && missed && Date.now() - missed < MISS_TTL) return Promise.resolve(EMPTY)
   const running = inflight.get(track.id)
@@ -229,7 +237,7 @@ export function lyricAt(doc: LyricsDoc | null, t: number): LyricLine | null {
   let ans = -1
   while (lo <= hi) {
     const mid = (lo + hi) >> 1
-    if (doc.lines[mid].time <= t + 0.05) {
+    if (doc.lines[mid].time <= t) {
       ans = mid
       lo = mid + 1
     } else {

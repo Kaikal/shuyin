@@ -11,7 +11,8 @@ import { isOnlineTrack, qualityChoicesFor, qualityLabel, effectiveSong } from '.
 import { ChipMenu } from './ChipMenu'
 import { useTheme } from '../lib/ThemeProvider'
 import { useShell } from '../lib/shellMode'
-import { lyricAt, loadLyrics } from '../lib/lyrics'
+import { lyricAt } from '../lib/lyrics'
+import { lyricsFor } from '../lib/playbackLyrics'
 import type { LyricScript } from '../lib/lyricScript'
 import { useRenderedLyrics } from '../lib/useLyricDisplay'
 import { Cover } from './Cover'
@@ -38,8 +39,7 @@ import {
  * 用户：「如果能显示歌词就显示歌词，不能显示歌词就空着，显示歌名和歌手就行」——
  * 不要「下一首」这种标签，那行本来就该是歌词位。
  *
- * `loadLyrics` 自带 Map 缓存和 inflight 去重（见 lib/lyrics.ts），
- * 来回滑同一首不会重复读盘/联网；空结果只记 60s，之后还允许再查。
+ * 和后台预告共用入口，避免把按歌名搜索到的文本写进平台精确缓存。
  */
 function usePeekLyric(track: LocalTrack | null, script: LyricScript): string | null {
   const [raw, setRaw] = useState<LyricsDoc | null>(null)
@@ -49,7 +49,7 @@ function usePeekLyric(track: LocalTrack | null, script: LyricScript): string | n
     setRaw(null)
     if (!id || !track) return
     let alive = true
-    void loadLyrics(track)
+    void lyricsFor(track, { prefetch: true, active: () => alive })
       .then(doc => { if (alive) setRaw(doc) })
       .catch(() => { /* 读不到就当没有 */ })
     return () => { alive = false }

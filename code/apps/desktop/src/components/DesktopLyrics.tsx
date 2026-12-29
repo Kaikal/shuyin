@@ -6,7 +6,7 @@
  *   2. Rust 侧的 player://state 广播（250ms）——播放状态与进度永远准
  * 所以进度条和播放/暂停按钮用 2，歌词文本用 1，主窗口收进托盘也不会卡住。
  *
- * 逐字高亮：LRC 只给整行时间，字之间按字数均分（主窗口算好 lineStart / lineEnd 推过来）。
+ * 有逐字时间时按原时间染色，普通 LRC 按行估算。
  * 与播放页共用插值时钟，按显示刷新节奏绘制当前句。
  *
  * 交互：
@@ -21,7 +21,7 @@ import { LYRIC_COLORS, lyricColorName, type LyricsColorId } from '../lib/lyricsC
 import {
   LYRIC_FONT_MAX, LYRIC_GROW, clampFont, clampWidth, lyricWindowHeight, setLyricsLayout, useLyricsLayout,
 } from '../lib/lyricsLayout'
-import { indexAt, lineSpan, paintLyric, useLyricClock, useLyricFrames } from '../lib/smoothClock'
+import { indexAt, lineSpan, paintLyric, useLyricPaint, useLyricClock, useLyricFrames } from '../lib/smoothClock'
 import { bridge } from '../lib/bridge'
 import { fillToWidth, trackToFill } from '../lib/textFit'
 import { installGlobalDiagnostics } from '../lib/diag'
@@ -85,15 +85,14 @@ export function DesktopLyricsWindow() {
     })
     const offLock = desktopLyrics.onLock(l => { setLocked(l); if (l) flashHint() })
     // 整份歌词：换歌 / 歌词加载完时推一次
-    const offDoc = desktopLyrics.onDoc(d => setDoc(d))
+    // 注册成功后再请求整份歌词，避免新窗口错过第一次逐字时间推送。
+    const offDoc = desktopLyrics.onDoc(setDoc, () => void desktopLyrics.sendAction('sync'))
     // 设置页拉动滑块时会推过来，跟着变（存档已由主窗口写好）
     const offLayout = desktopLyrics.onLayout(l => setLyricsLayout(l, false))
 
     // 恢复：上次是否锁定；字号与宽度由 useLyricsLayout 自己从存档读
     void desktopLyrics.isLocked().then(setLocked)
 
-    // 主动要一次，避免歌词窗口后开时空白
-    void desktopLyrics.sendAction('sync')
     return () => { offData(); offState(); offLock(); offDoc(); offLayout() }
   }, [])
 
@@ -325,7 +324,7 @@ export function DesktopLyricsWindow() {
   const local = (() => {
     const lines = doc?.lines
     if (!lines || !lines.length) return null
-    const i = indexAt(lines, pos)
+    const i = indexAt(lines, pos, 0)
     if (i < 0) return null
     const cur = lines[i]
     const nx = lines[i + 1]
@@ -352,7 +351,7 @@ export function DesktopLyricsWindow() {
   const countdownAt = (t: number) => {
     const lines = doc?.lines
     if (!lines || !lines.length) return null
-    const i = indexAt(lines, t)
+    const i = indexAt(lines, t, 0)
     const nextT = i < 0 ? lines[0]?.time : lines[i + 1]?.time
     if (nextT == null) return null
     const d = nextT - t
@@ -383,7 +382,7 @@ export function DesktopLyricsWindow() {
 
   const hasLyrics = !!local || !!data?.hasLyrics
   const lineStart = local ? local.cur.time : (data?.lineStart ?? 0)
-  const span = Math.max(0.6, local ? local.span : (data?.lineEnd ?? 0) - (data?.lineStart ?? 0))
+  const span = local?.span ?? Math.max(0.001, (data?.lineEnd ?? 0) - (data?.lineStart ?? 0))
 
   /*
    * 字号按「可用宽度 ÷ 视觉字宽」算：短句会放大（最多 LYRIC_GROW 倍基准），
@@ -438,10 +437,12 @@ export function DesktopLyricsWindow() {
     return () => ro.disconnect()
   }, [line, flip, mainSize, tracking, measure])
 
+  const paint = useLyricPaint(fillRef, local?.cur, span)
   useLyricFrames(clock, hasLyrics || !!doc?.lines.length, t => {
-    if (doc && indexAt(doc.lines, t) !== (local?.i ?? -1)) return true
+    if (doc && indexAt(doc.lines, t, 0) !== (local?.i ?? -1)) return true
     if (Math.ceil(countdownAt(t) ?? 0) !== Math.ceil(countdown ?? 0)) return true
-    paintLyric(fillRef.current, hasLyrics ? (t - lineStart) / span : 0, lineRef.current, ov)
+    if (local) paint(t, lineRef.current, ov)
+    else paintLyric(fillRef.current, hasLyrics && !doc ? (t - lineStart) / span : 0, lineRef.current, ov)
   })
 
   return (

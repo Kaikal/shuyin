@@ -147,6 +147,8 @@ interface LockState {
 }
 
 export interface SettingsPageProps {
+  islandOn: boolean
+  onToggleIsland: () => void
   /** 音乐桌面开着吗（App 持有，播放页那颗按钮要跟它一致） */
   deskOn: boolean
   /** 开关音乐桌面。**必须走 App**：App 才知道要把当前曲目推给桌面窗，
@@ -154,7 +156,7 @@ export interface SettingsPageProps {
   onToggleDesk: () => void
 }
 
-export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
+export function SettingsPage({ deskOn, onToggleDesk, islandOn, onToggleIsland }: SettingsPageProps) {
   const th = useTheme()
   const dl = useDownloads()
   /* 定时关闭 / 音量保护的真值都在原生（安卓），这里只读显示 + 发命令 */
@@ -1012,6 +1014,15 @@ export function SettingsPage({ deskOn, onToggleDesk }: SettingsPageProps) {
        * 「iPhone 端功能应该和安卓端一样」）。
        */}
       {bridge.isDesktop && (<>
+      <section className="set-group" data-pane="shell" data-sec="desktop-island">
+        <h3>桌面灵动岛</h3>
+        <div className="set-row">
+          <span className="set-label">在主屏顶部显示歌词</span>
+          <button className="toggle" role="switch" aria-label="桌面灵动岛" aria-checked={islandOn} onClick={onToggleIsland} />
+        </div>
+        <p className="set-sub">悬停展开播放控制，点击封面或歌词回到主窗口。可与桌面歌词同时开启。</p>
+      </section>
+
       <section className="set-group" data-pane="shell" data-sec="desk">
         <h3>音乐桌面</h3>
         <div className="set-row">

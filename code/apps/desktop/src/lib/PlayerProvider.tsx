@@ -19,23 +19,24 @@ import { forceOnlineLyrics, loadLyrics, lyricAt } from './lyrics'
 import type { LyricScript } from './lyricScript'
 import { useLyricDisplay } from './useLyricDisplay'
 import { KEYS, SCAN_VERSION, settings } from './settings'
-import { NoPlayableSourceError, type PlatformSource } from '@shuyin/lx-provider'
+import { NoPlayableSourceError, type PlatformSource, type SearchSong } from '@shuyin/lx-provider'
 import { favRecOf, useFavs } from './favTracks'
 import { mergeNativePending, recordHistory } from './history'
 import {
   builtinSource, coverForTrack, effectiveSong, ensureRegistry, forgetResolved, forgetSubstitute, getPreferredQuality, isCacheCopyTrack, isNetworkFailure, isOnlineTrack, nativeChainItem,
-  nativeCookies, nativeScripts, NoSourceError, noteQualityWorks, onlineLyric, pinSongs,
+  nativeCookies, nativeScripts, NoSourceError, noteQualityWorks, lyricSourceId, pinSongs,
   qualityDropMatters, resolvedSource, resolvePlayUrl, songOf, sourceManager, trackOfId,
   usableQualities, type ResolvedPlay,
 } from './online'
-import { cachedAudio, cachedAudioQuality, cachedAudioSource, dropCachedAudio, hasCachedAudio, noteNetworkWeak, warmCache } from './audioCache'
+import { cachedAudio, cachedAudioQuality, cachedAudioSource, cachedLyricSong, dropCachedAudio, hasCachedAudio, noteNetworkWeak, warmCache } from './audioCache'
 import { normalizeCoverUrl } from './coverHost'
-import { cachedCoverPath, cachedLyric, rememberCover, rememberLyric, mediaCacheVersion } from './mediaCache'
+import { cachedCoverPath, rememberCover, mediaCacheVersion } from './mediaCache'
 import { isIOS } from './shellMode'
 import { installIdleTracking, waitIdle } from './idle'
 import { diag } from './diag'
 import { cacheLabel, canAdvance, canAutoSkipLoadFailure, earlyEnd, playbackIndex, playbackSource, publishPrefetch, tailCatchUpIndex } from './playbackPolicy'
-import { parseLrc, plainLyricLines } from '@shuyin/core'
+import { lyricsFor } from './playbackLyrics'
+import { lineSpan, lyricProgress } from './smoothClock'
 
 async function savedScanDirs(scope: ScanScope): Promise<string[]> {
   if (scope !== 'custom' && !(bridge.isMac && scope === 'full')) return []
@@ -297,56 +298,6 @@ function nativeSrcOf(live: LiveProbe | null): string {
 }
 
 /**
- * 歌词统一入口。
- * 本地曲目：同名 .lrc / 内嵌 → lrclib 兜底；
- * 在线曲目：直接问平台（网易云/QQ/酷我/酷狗的歌词接口都通了），
- *           拿不到再退回 lrclib，避免「在线歌全部没歌词」。
- * `retry` 交给自动重试用：重试要真的重新打接口，不能命中空结果记录。
- *
- * **放在模块级**（不在组件里）：歌词预告（`pushLyricsForPlan`）要用同一份入口——
- * 它走 lrclib 的话，在线歌几乎都拿不到词（lrclib 对中文歌只有纯文本歌词），
- * 平台接口才有时间轴。两条路必须同源，否则「App 里有词、岛上没词」。
- */
-async function lyricsFor(t: LocalTrack, retry = false): Promise<LyricsDoc> {
-  if (!isOnlineTrack(t)) return loadLyrics(t, { retry })
-  /*
-   * 断网也要有词：先看上次在线拿到的那份有没有落盘（见 `mediaCache`）。
-   * 在线曲目的音频已经能离线播（`audioCache`），歌词却每次都得重新联网，
-   * 结果就是「没网时歌在响、词是空的」（用户 2026-11 反馈）。
-   * 只有用户点「重新加载」（retry）时才无条件走网络并覆盖存量。
-   */
-  if (!retry) {
-    const saved = await cachedLyric(t.id).catch(() => null)
-    if (saved) {
-      const lines = parseLrc(saved)
-      if (lines.length) return { source: 'online', lines, plain: saved }
-      if (saved.trim()) return { source: 'online', lines: plainLyricLines(saved), plain: saved }
-    }
-  }
-  /*
-   * 平台歌词（按歌曲 id 精确取）。**只有这一路拿到的词才落盘**：
-   * 跨平台兜底 / lrclib 的结果是按歌名模糊匹配来的——歌名对得上、
-   * 时间轴却可能是另一个版本（MV / 加长版 / DJ 版）的，高亮全错。
-   * 缓存是**永久性**的（见 mediaCache），模糊结果一旦落盘就再也
-   * 不会自愈（2026-11-21 平板「海屿你歌词对不上」就是这么来的：
-   * 本平台偶尔失败一次，别家那份错时间轴的词存了一辈子）。
-   * 模糊结果只在**本次会话**显示，下次播再重新问——本平台恢复后
-   * 自然拿到对的那份。
-   */
-  const r = await onlineLyric(t)
-  if (r.text.trim()) {
-    const lines = parseLrc(r.text)
-    if (r.exact) void rememberLyric(t.id, r.text, retry)
-    return lines.length
-      ? { source: 'online', lines, plain: r.text }
-      : { source: 'online', lines: plainLyricLines(r.text), plain: r.text }
-  }
-  /* lrclib 兜底同样不落盘（按歌名模糊匹配，无法核对时间轴） */
-  const fallback = await forceOnlineLyrics(t).catch(() => null)
-  return fallback ?? { source: 'none', lines: [], plain: '' }
-}
-
-/**
  * 歌词预告：一次递几首。
  *
  * 从 6 提到 12（2026-12-09）。原来按直链的 6 首对齐——那时歌词只进原生内存，
@@ -393,7 +344,9 @@ async function pushLyricsForPlan(
       if (!alive()) return
       const at = next++
       if (at >= picked.length) return
-      const doc = await lyricsFor(picked[at].track).catch(() => null)
+      const doc = await lyricsFor(picked[at].track, {
+        prefetch: true, active: alive, audio: cachedLyricSong(picked[at].track.id),
+      }).catch(() => null)
       if (!alive()) return
       const lines = (doc?.lines ?? []).filter(l => l.time >= 0)
       if (!lines.length) continue
@@ -476,6 +429,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    */
   const [trackError, setTrackError] = useState<string | null>(null)
   const [rawLyrics, setRawLyrics] = useState<{ id: string; doc: LyricsDoc } | null>(null)
+  const [lyricAudio, setLyricAudio] = useState<{ id: string; song: SearchSong } | null>(null)
+  const lyricRequest = useRef(0)
   const [fetchingLyrics, setLyricsLoading] = useState(false)
   /**
    * 加载态：只在**用户能感知到等待**的时候亮（延迟 220ms 再显示，
@@ -860,6 +815,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const pendingCache = useRef<{ id: string; play: ResolvedPlay; replace: boolean } | null>(null)
 
   const showSource = useCallback((track: LocalTrack, play: ResolvedPlay | null, replace = false) => {
+    setLyricAudio(play?.lyricSong ? { id: track.id, song: play.lyricSong } : null)
     lastSourceId.current = play?.sourceId ?? null
     lastPlatform.current = play?.platform ?? null
     setOnlineSource(play ? play.sourceName + (play.unverified ? ' · 未校验' : '') : null)
@@ -888,6 +844,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const seq = onlineSeq.current
     void cachedAudioQuality(track.id).then(quality => {
       if (seq !== onlineSeq.current || nativeSrc.current?.key !== key || nativeSrc.current.src !== source.src) return
+      const song = cachedLyricSong(track.id)
+      if (song) setLyricAudio({ id: track.id, song })
       setOnlineSource(cacheLabel(cachedAudioSource(track.id)))
       setOnlineQuality(quality)
       if (quality) lastGoodQualityRef.current = quality
@@ -1256,6 +1214,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         )
         setOnlineBusy(false)
         setOnlineSource(cacheLabel(cachedAudioSource(track.id)))
+        const song = cachedLyricSong(track.id)
+        if (song) setLyricAudio({ id: track.id, song })
         pullFail.current = 0
         retryTries.current = { key: '', n: 0 }
         setLastError(null)
@@ -2827,7 +2787,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
   /* 歌词：跟随当前曲目加载（本地优先，miss 后在线），全应用共享 */
   const currentId = currentTrack(queueState)?.id ?? null
-  const originalLyrics = rawLyrics?.id === currentId ? rawLyrics.doc : null
+  const audio = lyricAudio?.id === currentId ? lyricAudio.song : undefined
+  const lyricSource = currentId && lyricSourceId(currentId, audio)
+  const originalLyrics = rawLyrics?.id === lyricSource ? rawLyrics.doc : null
   const { lyrics, lyricScript, setLyricScript } = useLyricDisplay(originalLyrics)
   const lyricsLoading = fetchingLyrics || (!!originalLyrics && !lyrics)
   const curCover = currentTrack(queueState)?.cover ?? null
@@ -3309,7 +3271,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     if (pending && pending.id === t.id && st.playing && st.index === auto && pending.play.url === src) {
       pendingCache.current = null
       const { id, play, replace } = pending
-      const save = () => warmCache(id, play.url, 15000, play.quality, `${play.platformName}/${play.sourceName}`)
+      const save = () => warmCache(id, play.url, 15000, play.quality, `${play.platformName}/${play.sourceName}`, play.lyricSong)
       // 换源或换音质需先移除旧版本，取链或起播失败时则保留原文件。
       if (replace) void dropCachedAudio(id).then(save)
       else void save()
@@ -3830,9 +3792,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const at = lyricAt(lyrics, snapshot.position)
     const i = at ? lines.findIndex(l => l.time === at.time && l.text === at.text) : -1
     const nx = i >= 0 ? lines[i + 1] : undefined
-    /* 句长：用下一句的时间当本句时长；最后一句没有下一句就按 4 秒算 */
-    const span = at ? Math.max(0.4, (nx ? nx.time : at.time + 4) - at.time) : 0
-    const prog = at ? Math.min(1, Math.max(0, (snapshot.position - at.time) / span)) : 0
+    const span = at ? lineSpan(Array.from(at.text).length, at.time, nx?.time ?? 0, snapshot.duration) : 0
+    const prog = at ? lyricProgress(at, snapshot.position, span) : 0
     /*
      * 锁屏播放页铺多行要的是「当前句 ±3」的上下文（和 `NowPlaying.AROUND_*` 对齐）。
      * 只推 7 条短字符串、而且只有换句才变（下面按 payload 判重），代价可以忽略；
@@ -3867,14 +3828,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, [lyrics, snapshot.position, snapshot.playing, currentId])
 
   useEffect(() => {
-    if (!currentId) { setRawLyrics(null); setLyricsLoading(false); return }
-    let alive = true
+    const request = ++lyricRequest.current
+    if (!currentId || !lyricSource) { setRawLyrics(null); setLyricsLoading(false); return }
+    const active = () => request === lyricRequest.current && currentTrack(queueRef.current)?.id === currentId
+      && lyricSourceId(currentId, audio) === lyricSource
     const t = currentTrack(queueState)
     if (!t) { setRawLyrics(null); setLyricsLoading(false); return }
-    const setLyrics = (doc: LyricsDoc | null) => setRawLyrics(doc ? { id: currentId, doc } : null)
+    const setLyrics = (doc: LyricsDoc | null) => setRawLyrics(doc ? { id: lyricSource, doc } : null)
     setLyricsLoading(true)
     // 在线歌词可能长时间不返回：兜一个上限，别让界面永远停在「正在读取歌词…」
-    const guard = window.setTimeout(() => { if (alive) setLyricsLoading(false) }, 6000)
+    const guard = window.setTimeout(() => { if (active()) setLyricsLoading(false) }, 6000)
     /*
      * 拿不到歌词就**再要两次**，不要一次就判死。
      *
@@ -3892,11 +3855,20 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     let timer = 0
 
     const run = (): void => {
+      if (!active()) return
       tries += 1
       const retry = tries > 1
-      lyricsFor(t, retry)
+      lyricsFor(t, {
+        retry, active, audio,
+        preview: doc => {
+          if (!active()) return
+          window.clearTimeout(guard)
+          setLyrics(doc)
+          setLyricsLoading(false)
+        },
+      })
         .then(d => {
-          if (!alive) return
+          if (!active()) return
           if (d.lines.length || d.plain.trim()) {
             window.clearTimeout(guard)
             window.clearTimeout(timer)
@@ -3916,7 +3888,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         })
         .catch(() => {
           // 歌词读取失败也必须收尾，否则界面会一直卡在「正在读取歌词…」
-          if (!alive) return
+          if (!active()) return
           if (tries <= RETRY_AT.length) {
             timer = window.setTimeout(run, RETRY_AT[tries - 1])
             return
@@ -3927,8 +3899,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         })
     }
     run()
-    return () => { alive = false; window.clearTimeout(guard); window.clearTimeout(timer) }
-  }, [currentId])
+    return () => { lyricRequest.current++; window.clearTimeout(guard); window.clearTimeout(timer) }
+  }, [currentId, lyricSource])
 
   /*
    * 封面预热：换歌就先把封面图**解码**掉。
@@ -4019,6 +3991,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const reloadLyrics = useCallback((force = false, q?: { title?: string; artist?: string }) => {
     const t = currentTrack(queueState)
     if (!t) return
+    // 手动选择优先，防止旧缓存的后台逐字升级晚到后覆盖用户选定的歌词。
+    const request = ++lyricRequest.current
+    const sourceId = lyricSourceId(t.id, audio)
+    const active = () => request === lyricRequest.current && currentTrack(queueRef.current)?.id === t.id
+      && lyricSourceId(t.id, audio) === sourceId
     setLyricsLoading(true)
     /*
      * 用户手动指定了歌名 / 歌手（搜索表单里填的）：直接按这个名字去 lrclib 搜。
@@ -4027,20 +4004,27 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const job = q
       ? forceOnlineLyrics(t, q)
       : isOnlineTrack(t)
-        ? lyricsFor(t, true)
+        ? lyricsFor(t, {
+            retry: true, active, audio,
+            preview: doc => {
+              if (!active()) return
+              setRawLyrics({ id: sourceId, doc })
+              setLyricsLoading(false)
+            },
+          })
         : force ? forceOnlineLyrics(t) : loadLyrics(t, { retry: true })
     void job
       .then(doc => {
-        if (currentTrack(queueRef.current)?.id !== t.id) return
-        setRawLyrics({ id: t.id, doc })
+        if (!active()) return
+        setRawLyrics({ id: sourceId, doc })
         setLyricsLoading(false)
       })
       .catch(() => {
-        if (currentTrack(queueRef.current)?.id !== t.id) return
+        if (!active()) return
         setRawLyrics(null)
         setLyricsLoading(false)
       })
-  }, [queueState])
+  }, [queueState, audio])
 
   /**
    * 上一次落盘的队列签名（id 顺序）。

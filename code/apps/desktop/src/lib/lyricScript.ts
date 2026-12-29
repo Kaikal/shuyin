@@ -38,6 +38,14 @@ async function getConverter(mode: Conversion): Promise<ConverterFunction> {
 export async function displayLyrics(doc: LyricsDoc, mode: LyricScript): Promise<LyricsDoc> {
   if (mode === 'original' || !shouldConvertLyrics(doc)) return doc
   const convert = await getConverter(mode)
-  const lines = doc.lines.map(line => ({ ...line, text: convert(line.text) }))
+  const lines = doc.lines.map(line => {
+    const text = convert(line.text)
+    if (!line.words || text.length === line.text.length) return { ...line, text }
+    // 词组转换偶尔会增减字符，重算 DOM 边界并沿用原时间。
+    const words = line.words.map(w => ({
+      ...w, endIndex: Math.min(text.length, convert(line.text.slice(0, w.endIndex)).length),
+    }))
+    return { ...line, text, words }
+  })
   return { ...doc, lines }
 }

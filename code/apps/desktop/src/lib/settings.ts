@@ -291,6 +291,7 @@ export const KEYS = {
   homeView: 'home.view',
   /** 音乐桌面：窗口是否开着 */
   deskOn: 'desk.visible',
+  desktopIsland: 'desktopIsland.visible',
   /** 上次检查更新的时间戳（毫秒），太频繁就不查了 */
   updateLastAt: 'update.lastAt',
   /** 用户点过「以后再说」的那个版本，同一个版本不再弹 */

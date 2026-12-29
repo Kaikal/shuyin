@@ -10,7 +10,7 @@
  * 歌词 / 频谱 UI 全是按 LocalTrack 写的。加一个平行类型会把改动扩散到几十个文件；
  * 只在这一层做映射，播放源分支在 PlayerProvider 的 startLoad 里，符合「不改播放核心」。
  */
-import type { LocalTrack } from '@shuyin/core'
+import { parseLrc, plainLyricLines, type LyricsDoc, type LocalTrack } from '@shuyin/core'
 import {
   PLATFORM_NAMES, SoftVerifyError, SourceManager, enrichMusicInfo,
   createPlatformApis,
@@ -23,7 +23,7 @@ import { createLxWorkerHost } from './lxWorkerHost'
 import { bridge } from './bridge'
 import { KEYS, settings } from './settings'
 import { bootPlatformAccounts, cookieOf, setProfileLoader, accountOf } from './platformAccount'
-import { bareTitle, titleMismatch, versionMismatch } from './titleMatch'
+import { bareTitle, lyricName, sameLyricVersion, titleMismatch, versionMismatch } from './titleMatch'
 import { normalizeCoverUrl } from './coverHost'
 import * as sourceHealth from './sourceHealth'
 import { createBuiltinSource } from './builtinSource'
@@ -1082,6 +1082,8 @@ export function usableQualities(track: LocalTrack | null | undefined): string[] 
 /* ------------------------------------------------------------------ */
 
 export interface ResolvedPlay {
+  /** 记录这条直链的实际曲目。直链复用和后台预取时，换源表可能已经改变。 */
+  lyricSong?: SearchSong
   url: string
   /** 实际出链的音源 id（换源时排除用） */
   sourceId: string
@@ -1909,7 +1911,7 @@ export async function resolvePlayUrl(
   const build = (
     r: { url: string; sourceId: string; sourceName: string; quality: string; unverified?: boolean },
     platform: PlatformSource,
-    extra: { switched: boolean; duration: number; matchedName?: string; matchedSinger?: string; fresh: boolean },
+    extra: { switched: boolean; duration: number; matched?: SearchSong; fresh: boolean },
   ): ResolvedPlay => {
     const out: ResolvedPlay = {
       url: r.url,
@@ -1923,8 +1925,9 @@ export async function resolvePlayUrl(
       switched: extra.switched,
       fresh: extra.fresh,
       duration: extra.duration,
-      matchedName: extra.matchedName,
-      matchedSinger: extra.matchedSinger,
+      matchedName: extra.matched?.name,
+      matchedSinger: extra.matched?.singer.join(' / '),
+      lyricSong: extra.matched ?? song,
     }
     if (r.unverified) out.unverified = true
     if (canReuse(opts)) urlCache.set(key, { ...out, at: Date.now() })
@@ -2120,8 +2123,7 @@ export async function resolvePlayUrl(
       switched: true,
       fresh: true,
       duration: win.dur,
-      matchedName: win.hit.matched.name,
-      matchedSinger: win.hit.matched.singer.join(' / '),
+      matched: win.hit.matched,
     })
   }
   if (win.kind === 'known') {
@@ -2129,8 +2131,7 @@ export async function resolvePlayUrl(
       switched: true,
       fresh: false,
       duration: win.dur,
-      matchedName: known?.name,
-      matchedSinger: known?.singer.join(' / '),
+      matched: known,
     })
   }
   /*
@@ -2148,94 +2149,163 @@ export async function resolvePlayUrl(
 /* 在线歌词                                                            */
 /* ------------------------------------------------------------------ */
 
-/**
- * 平台歌词（LRC 原文）。拿不到返回空串，不抛。
- *
- * 取歌这里**必须走 `songOfAsync`**：注册表是从存档异步读出来的，冷启动直接
- * 点队列里的在线曲目时，播放那条路径有 `songOfAsync` 兜着（所以歌能响），
- * 歌词这条却没有——注册表还空着就返回空串，界面就永久停在「暂无歌词」。
- * 表现是「有时候点歌单播放没有歌词」，重启后点老队列必现。
- *
- * 另外必须带超时：平台歌词接口偶发卡住（限流 / 长尾），不设上限的话
- * 这个 Promise 会一直挂着，调用方那句「读歌词失败也收尾」永远等不到。
- */
-export async function onlineLyric(track: LocalTrack): Promise<{ text: string; exact: boolean }> {
-  /*
-   * 播放走了跨平台兜底时，**耳朵里响的是那一条**，歌词必须跟着它走。
-   *
-   * 以前这里固定用原平台的 song：兜底换到酷狗播了同一首歌，LRC 却还从网易云取。
-   * 两边歌词时间轴不一样，表现就是「歌词整体慢半拍 / 对不上」——用户 2026-11
-   * 报「寂寞才说爱歌词全错」时，一半是歌放错了版本，另一半就是这里。
-   * `effectiveSong` 是同步的（兜底记录只在内存里，重启即失效），为空再走 ensureSong。
-   */
-  const song = effectiveSong(track.id) ?? await ensureSong(track)
-  let own = ''
-  if (song) {
-    const api = apiFor(song.source)
-    if (api?.getLyric) {
-      try {
-        const r = await withTimeout(api.getLyric(song.songmid ?? song.id, song.id, song.raw), 8000, '歌词请求超时')
-        own = r.lyric ?? ''
-      } catch {
-        /* 本平台问不出来：交给下面的跨平台兜底，别直接判定「没有歌词」 */
-      }
-    }
-  }
-  if (own.trim()) return { text: own, exact: true }
-  const alt = await lyricElsewhere(track, song?.source)
-  if (alt) return { text: alt, exact: false }
-  /* 兜底也没词：返回本平台那条（可能是空串，也可能只有几行），总比丢掉好 */
-  return { text: own, exact: false }
+/** 音频换源后，按实际播放的版本取词。冷启动没有注册表时仍可按原始 ID 请求。 */
+export function lyricSourceId(id: string, audio?: SearchSong): string {
+  const actual = audio ?? substitutedTo(id)
+  return actual ? onlineId(actual) : id
 }
 
-/**
- * 本平台拿不到歌词时的兜底：拿「歌名 + 歌手」去别家搜一条，能出词就用。
- *
- * 为什么必须有：酷我的歌词接口 `songinfoandlrc` 对**版权 / 会员受限**的曲目
- * 回 `{"data":null,"msg":"音乐查询失败","status":301}`（实测「晴天」这种下架曲也一样），
- * 而酷我热歌榜 300 首里 292 首落在这一档。以前这是一次请求判生死，用户看到的就是
- * 「热歌榜的歌全都没有歌词」。歌词本质是文本，换一家平台问没任何副作用。
- *
- * 只在**本平台明确拿不到**时才会走到这里，正常歌曲的耗时不增加。
- */
-async function lyricElsewhere(track: LocalTrack, skip?: PlatformSource): Promise<string> {
-  const name = (track.title || '').trim()
-  if (!name) return ''
-  const singers = (track.artist || '').split(/\s*[/、]\s*/).map(s => s.trim()).filter(Boolean)
-  const keyword = `${name} ${singers[0] ?? ''}`.trim()
-  const target = { name, singer: singers, interval: track.duration || 0 }
-  for (const p of FALLBACK_ORDER) {
-    if (p === skip) continue
-    const api = apiFor(p)
-    if (!api?.getLyric || !api.supportsSearch) continue
-    try {
-      const res = await withTimeout(api.search(keyword, 1, 5), 5_000, '搜索超时')
-      let best: SearchSong | null = null
-      let bestScore = 0
-      for (const c of res.list) {
-        /*
-         * 时长必须先对上（2026-11-21 平板「海屿你歌词对不上」教训）。
-         *
-         * 别家平台上传的 LRC 经常是另一个版本（MV 版 / 加长版 / DJ 版）的
-         * 时间轴——歌名歌手都对、词也是同一首，可每行的时间整体偏移几十秒，
-         * 高亮永远落在错的那句上。歌名匹配防不了这个，时长能：
-         * 同一首歌在不同平台的音频时长不会差出 12%（音源转码差异兜 8 秒底）。
-         */
-        if (target.interval > 0 && c.interval > 0) {
-          const tol = Math.max(8, target.interval * 0.12)
-          if (Math.abs(c.interval - target.interval) > tol) continue
-        }
-        const sc = scoreMatch(target, c)
-        if (sc > bestScore) { bestScore = sc; best = c }
-      }
-      if (!best || bestScore < MATCH_MIN) continue
-      const r = await withTimeout(api.getLyric(best.songmid ?? best.id, best.id, best.raw), 6000, '歌词请求超时')
-      if (r.lyric?.trim()) return r.lyric
-    } catch {
-      /* 这家没有 / 超时：换下一家 */
-    }
+export function lyricTarget(track: LocalTrack, audio?: SearchSong): SearchSong | null {
+  if (audio) return audio
+  const id = lyricSourceId(track.id)
+  const actual = effectiveSong(track.id)
+  // 补封面也可能更新注册表。它重搜到的近似结果不能当作原平台的精确 ID。
+  if (actual && onlineId(actual) === id) return actual
+  const source = platformOfTrackId(id)
+  if (!source) return null
+  const key = id.slice(('online:' + source + ':').length)
+  return {
+    source, id: key, raw: {}, name: track.title, singer: track.artist.split(/\s*[/、]\s*/),
+    interval: track.duration, albumName: track.album,
   }
-  return ''
+}
+
+export interface OnlineLyric {
+  text: string
+  exact: boolean
+  sourceId: string
+  doc: LyricsDoc
+  timing: 'words' | 'lines' | 'plain'
+}
+
+export function readOnlineLyric(text: string, sourceId: string, exact: boolean): OnlineLyric | null {
+  if (typeof text !== 'string' || !text.trim()) return null
+  const lines = parseLrc(text)
+  const source = platformOfTrackId(sourceId)
+  const timing = lines.some(l => l.words?.length) ? 'words' : lines.length ? 'lines' : 'plain'
+  return {
+    text, exact, sourceId, timing,
+    doc: {
+      source: 'online', plain: text, lines: lines.length ? lines : plainLyricLines(text),
+      provider: source ? platformName(source) : undefined,
+    },
+  }
+}
+
+// 播放、预告和切回同一首可能同时要同一份词。只合并网络请求，取消和落盘归各调用方。
+const lyricJobs = new Map<string, Promise<string>>()
+async function requestLyric(song: SearchSong): Promise<string> {
+  const api = apiFor(song.source)
+  if (!api?.getLyric) return ''
+  const key = onlineId(song)
+  const existing = lyricJobs.get(key)
+  if (existing) return existing
+  const job = withTimeout(Promise.resolve().then(() => api.getLyric!(song.songmid || song.id, song.id, song.raw)), 8000, '歌词请求超时')
+    .then(r => r.lyric || '').catch(() => '')
+  lyricJobs.set(key, job)
+  try { return await job } finally { lyricJobs.delete(key) }
+}
+
+/** 同名同长度的不同剪辑也可能错位。已知多句的时间不符时放弃替换。 */
+export function alignedLyrics(base: OnlineLyric | null, candidate: OnlineLyric, duration: number): boolean {
+  const lines = candidate.doc.lines
+  const last = lines[lines.length - 1]
+  if (last.time > duration + 1 || lines.some(l => l.words?.some(w => (w.end ?? w.start) > duration + 1))) return false
+  if (!base || base.timing === 'plain' || candidate.timing !== 'words') return true
+  const anchors = new Map<string, number>()
+  for (const line of base.doc.lines) {
+    const key = lyricName(line.text)
+    if (key.length >= 3) anchors.set(key, anchors.has(key) ? -1 : line.time)
+  }
+  let close = 0
+  let far = 0
+  for (const line of lines) {
+    const at = anchors.get(lyricName(line.text))
+    if (at == null || at < 0) continue
+    if (Math.abs(at - line.time) > 1.5) far++
+    else close++
+  }
+  return far < 2 || close > far
+}
+
+interface LyricOptions {
+  audio?: SearchSong
+  active?: () => boolean
+  onOwn?: (r: OnlineLyric) => void
+  cached?: OnlineLyric | null
+}
+
+/** 本平台逐字 > 同版本逐字 > 本平台逐行 > 其他逐行 > 纯文本。 */
+export async function onlineLyric(
+  track: LocalTrack, exactOnly = false, options: LyricOptions = {},
+): Promise<OnlineLyric | null> {
+  const id = lyricSourceId(track.id, options.audio)
+  const active = () => lyricSourceId(track.id, options.audio) === id && (options.active?.() ?? true)
+  if (!effectiveSong(track.id)) await ensureRegistry()
+  const song = lyricTarget(track, options.audio)
+  if (!song || !active()) return null
+  const own = readOnlineLyric(await requestLyric(song), id, true)
+  if (!active()) return null
+  if (own) options.onOwn?.(own)
+  if (own?.timing === 'words') return own
+  const cached = options.cached
+  if (cached?.timing === 'words' && (!own || alignedLyrics(own, cached, song.interval))) return cached
+  const best = cached?.timing === 'lines' && own?.timing !== 'lines' ? cached : own ?? cached ?? null
+  if (exactOnly) return best
+  const alt = await lyricElsewhere(song, best, active)
+  if (!active()) return null
+  if (alt?.timing === 'words') return alt
+  if (best?.timing === 'lines') return best
+  return alt?.timing === 'lines' ? alt : best ?? alt
+}
+
+// 跨曲目也共享并发上限。快速切歌时，已开始的原生请求可能尚未结束。
+const lyricSearches = new Set<Promise<unknown>>()
+
+/** 同时最多两家搜索。每家只取一个严格核验过的候选，已找到逐字或切歌后不再派发。 */
+async function lyricElsewhere(
+  target: SearchSong, base: OnlineLyric | null, active: () => boolean,
+): Promise<OnlineLyric | null> {
+  if (!target.name.trim() || !target.singer.length || !(target.interval > 0)) return null
+  const keyword = (target.name + ' ' + target.singer[0]).trim()
+  const order = FALLBACK_ORDER.filter(p => p !== target.source && apiFor(p)?.supportsSearch && apiFor(p)?.getLyric)
+  const until = Date.now() + 10_000
+  let next = 0
+  let done = false
+  const running = () => !done && active() && Date.now() < until
+  const results: (OnlineLyric | null)[] = []
+  const worker = async (): Promise<OnlineLyric | null> => {
+    while (running() && next < order.length) {
+      while (running() && lyricSearches.size >= 2) await Promise.race(lyricSearches).catch(() => {})
+      if (!running() || next >= order.length) break
+      const at = next++
+      const api = apiFor(order[at])!
+      try {
+        const job = withTimeout(api.search(keyword, 1, 5), Math.min(3000, until - Date.now()), '搜索超时')
+        lyricSearches.add(job)
+        const res = await job.finally(() => lyricSearches.delete(job))
+        if (!running()) break
+        const best = res.list.filter(c => c.id && c.source === order[at] && sameLyricVersion(target, c))
+          .sort((a, b) => Math.abs(a.interval - target.interval) - Math.abs(b.interval - target.interval))[0]
+        if (!best) continue
+        const text = await withTimeout(requestLyric(best), until - Date.now(), '歌词请求超时')
+        if (!running()) break
+        const result = readOnlineLyric(text, onlineId(best), false)
+        if (!result || !alignedLyrics(base, result, target.interval)) continue
+        if (result.timing === 'words') {
+          done = true
+          return result
+        }
+        results[at] = result
+      } catch { /* 单个平台失败，继续下一家 */ }
+    }
+    return null
+  }
+  const jobs = [worker(), worker()]
+  const first = await Promise.race(jobs)
+  if (first) return first
+  const words = (await Promise.all(jobs)).find(Boolean)
+  return words ?? results.find(r => r?.timing === 'lines') ?? results.find(Boolean) ?? null
 }
 
 /** 跨平台兜底要搜一轮，必须带超时——某个平台慢不能把整条链路拖住 */

@@ -26,6 +26,7 @@ import {
   toSeconds,
 } from '../http'
 import { md5Hex } from '../md5'
+import { lyricText, wordLrc } from '../wordLyrics'
 import { asRankId, isRankId, rankRawId } from '../types'
 import type {
   CommentPage, HotPlaylistItem, HotPlaylistResult, HttpClient, PlatformApi, PlaylistDetail,
@@ -803,13 +804,15 @@ export function createKgApi(client: HttpClient): PlatformApi {
       const hash = kgHashOfParts(songmid, id, raw)
       const s1 = await getJson(client,
         `https://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword=&duration=&hash=${encodeURIComponent(hash)}`,
-        { headers: HEADERS })
+        { headers: HEADERS, timeout: 2500, retry: 0 })
       const cand = s1?.candidates?.[0]
       if (!cand?.id || !cand?.accesskey) return { lyric: '' }
-      const s2 = await getJson(client,
-        `https://lyrics.kugou.com/download?ver=1&client=pc&id=${encodeURIComponent(cand.id)}`
-        + `&accesskey=${encodeURIComponent(cand.accesskey)}&fmt=lrc&charset=utf8`,
-        { headers: HEADERS })
+      const url = 'https://lyrics.kugou.com/download?ver=1&client=pc&id=' + encodeURIComponent(cand.id)
+        + '&accesskey=' + encodeURIComponent(cand.accesskey) + '&charset=utf8&fmt='
+      const krc = await getJson(client, url + 'krc', { headers: HEADERS, timeout: 1800, retry: 0 }).catch(() => null)
+      const words = wordLrc(lyricText(krc?.content), 'krc')
+      if (words) return { lyric: words }
+      const s2 = await getJson(client, url + 'lrc', { headers: HEADERS, timeout: 3000, retry: 0 })
       const lyric = b64decodeUtf8(String(s2?.content ?? '')).replace(/\r\n?/g, '\n')
       return { lyric }
     },

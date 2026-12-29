@@ -1,4 +1,5 @@
 import { useLayoutEffect, useReducer, useRef } from 'react'
+import type { LyricLine, LyricsDoc } from '@shuyin/core'
 
 /** 主窗口按半秒合并进度，允许偶尔漏一帧，断流后停止外推。 */
 const STALE_MS = 1100
@@ -82,15 +83,78 @@ export function indexAt(lines: { time: number }[], t: number, lead = 0.05): numb
   return ans
 }
 
-/**
- * 一句话「应该唱多久」：LRC 只给整行时间，字与字之间按字数均分。
- * 正常一句按 0.34s/字 估（夹在 2~8 秒），实际间隔夹在「估值 ~ 2.4 倍」之间：
- * 下一句离得近就唱满整段，隔得太远（长间奏）也不会一路慢慢爬到天荒地老。
- *
- * 主窗口、桌面歌词窗口都用这一个公式算，两边的染色才不会对不上。
- */
+/** 普通 LRC 的估算不能超过下一句起点，长间奏仍封顶。 */
 export function lineSpan(chars: number, lineStart: number, nextTime: number, duration: number): number {
   const est = Math.min(8, Math.max(2, chars * 0.34))
   const gap = nextTime > lineStart ? nextTime - lineStart : (duration > lineStart ? duration - lineStart : 0)
-  return gap > 0 ? Math.min(Math.max(gap, est), est * 2.4) : est
+  return gap > 0 ? Math.min(gap, est * 2.4) : est
+}
+
+/** 根据当前行标注精度，避免把所有平台歌词都误标为 lrclib。 */
+export function lyricTimingLabel(doc: LyricsDoc | null, index: number): string {
+  const line = doc?.lines[Math.max(0, index)]
+  if (!doc || !line) return ''
+  const source = doc.provider || { lrc: '本地 .lrc', embedded: '内嵌歌词', online: '在线歌词', none: '歌词' }[doc.source]
+  const timing = line.time < 0 ? '无时间轴' : line.words?.length ? '逐字时间' : '按行估算'
+  return source + ' · ' + timing
+}
+
+/** 已唱完的字数 + 当前字的小数进度。停顿时固定在上一个字的末尾，跳播可直接重算。 */
+export function wordPosition(line: LyricLine, t: number, span: number): number {
+  const words = line.words!
+  let lo = 0
+  let hi = words.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (words[mid].start <= t) lo = mid + 1
+    else hi = mid
+  }
+  if (!lo) return 0
+  const word = words[lo - 1]
+  const lineEnd = line.time + span
+  const end = word.end ?? words[lo]?.start ?? (lineEnd > word.start ? lineEnd : word.start + 0.34)
+  return t >= end ? lo : lo - 1 + (t - word.start) / (end - word.start)
+}
+
+export function lyricProgress(line: LyricLine, t: number, span: number, stops?: number[]): number {
+  if (line.time < 0) return 0
+  const words = line.words
+  if (!words?.length) return Math.min(1, Math.max(0, (t - line.time) / span))
+  const pos = wordPosition(line, t, span)
+  const i = Math.floor(pos)
+  if (i === words.length) return 1
+  const boundary = (n: number) => stops?.[n] ?? words[n].endIndex / line.text.length
+  const prev = i ? boundary(i - 1) : 0
+  return prev + (boundary(i) - prev) * (pos - i)
+}
+
+/** 中英混排和变宽字体不能按字数切像素。只在换句、字号或窗口变化时测量。 */
+export function useLyricPaint(
+  fill: { current: HTMLElement | null }, line: LyricLine | undefined, span: number,
+) {
+  const stops = useRef<number[] | undefined>(undefined)
+  useLayoutEffect(() => {
+    stops.current = undefined
+    const el = fill.current
+    const node = el?.firstChild
+    const words = line?.words
+    if (!el || !node || !words?.length || node.textContent !== line?.text) return
+    const measure = () => {
+      const box = el.getBoundingClientRect()
+      if (!box.width) return
+      const range = document.createRange()
+      range.setStart(node, 0)
+      stops.current = words.map(({ endIndex }) => {
+        range.setEnd(node, endIndex)
+        return Math.min(1, Math.max(0, (range.getBoundingClientRect().right - box.left) / box.width))
+      })
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [fill, line])
+  return (t: number, text?: HTMLElement | null, overflow?: number) => {
+    if (line) paintLyric(fill.current, lyricProgress(line, t, span, stops.current), text, overflow)
+  }
 }

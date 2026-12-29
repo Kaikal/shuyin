@@ -786,10 +786,12 @@ export function createKwApi(client: HttpClient): PlatformApi {
     async getLyric(songmid) {
       const j = await getJson(client,
         `https://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=${encodeURIComponent(songmid)}`,
-        { headers: { ...HEADERS, Referer: 'https://www.kuwo.cn/' } })
-      const rows: any[] = j?.data?.lrclist ?? []
+        { headers: { ...HEADERS, Referer: 'https://www.kuwo.cn/' }, timeout: 6000, retry: 0 })
+      // 行首是十进制秒。保留正文中已有的增强 LRC 绝对字时刻，不按字数补标签。
+      const rows: any[] = Array.isArray(j?.data?.lrclist) ? j.data.lrclist : []
       const lyric = rows
-        .filter(r => r && r.time != null)
+        .filter(r => r && /^\d+(\.\d+)?$/.test(String(r.time)) && Number(r.time) < 60000
+          && typeof r.lineLyric === 'string' && r.lineLyric.trim())
         .map(r => `${lrcTime(Number(r.time))}${clean(r.lineLyric)}`)
         .join('\n')
       return { lyric }

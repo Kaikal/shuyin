@@ -2,6 +2,7 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { App } from './App'
 import { DesktopLyricsWindow } from './components/DesktopLyrics'
+import { DesktopIslandWindow } from './components/DesktopIsland'
 import { MusicDeskWindow } from './components/MusicDesk'
 import { TrayMenuWindow } from './components/TrayMenu'
 import { PlayerProvider } from './lib/PlayerProvider'
@@ -27,15 +28,17 @@ import './styles/mobile.css'
 import './styles/handoff.css'
 
 /**
- * 一个 main.tsx 承载五个窗口：
+ * 一个 main.tsx 承载六个窗口：
  *   主窗口        → #root 里跑完整应用
  *   桌面歌词窗口  → Rust 侧以 lyrics.html 创建，只渲染歌词层
+ *   桌面灵动岛    → island.html，独立置顶播放条
  *   音乐桌面窗口  → Rust 侧以 musicdesk.html 创建，铺满主屏的壁纸式音乐屏
  *   音乐锁屏窗口  → Rust 侧以 musiclock.html 创建，独立的置顶全屏时钟（与音乐桌面互不干扰）
  *   托盘菜单窗口  → Rust 侧以 tray.html 创建，自绘菜单
  */
 const where = (pathname: string, hash: string) =>
   pathname.includes('lyrics') || hash.includes('lyrics') ? 'lyrics'
+    : pathname.includes('island') ? 'island'
     : pathname.includes('musiclock') || hash.includes('musiclock') ? 'musiclock'
       : pathname.includes('musicdesk') || hash.includes('musicdesk') ? 'musicdesk'
         : pathname.includes('tray') || hash.includes('tray') ? 'tray'
@@ -76,6 +79,8 @@ createRoot(document.getElementById('root')!).render(
     <ThemeProvider>
       <DesktopLyricsWindow />
     </ThemeProvider>
+  ) : surface === 'island' ? (
+    <DesktopIslandWindow />
   ) : isMusicDeskWindow ? (
     <MusicDeskWindow />
   ) : isMusicLockWindow ? (

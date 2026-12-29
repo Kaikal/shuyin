@@ -17,6 +17,7 @@
  */
 import { clean, commentText, emojiCode, getJson, getText, imageUrlsOf, postJson } from '../http'
 import { PlatformBusyError, asRankId, isRankId, rankRawId } from '../types'
+import { lyricText, qrcText, wordLrc } from '../wordLyrics'
 import type {
   CommentPage, HotPlaylistItem, HotPlaylistResult, HttpClient, PlatformApi, PlaylistDetail,
   PlaylistSearchItem, PlaylistSearchResult, RankListItem, RankListResult, SearchResult, SearchSong,
@@ -843,13 +844,35 @@ export function createTxApi(client: HttpClient): PlatformApi {
       }
     },
 
-    async getLyric(songmid) {
+    async getLyric(songmid, id, raw) {
+      const meta = raw as Record<string, unknown> | undefined
+      const songId = [meta?.songId, meta?.songid, meta?.id, id, songmid].find(v => /^\d+$/.test(String(v)))
+      const result = await postJson(client, MUSICU, {
+        comm: { format: 'json', ct: 24, cv: 0 },
+        req_1: {
+          module: 'music.musichallSong.PlayLyricInfo', method: 'GetPlayLyricInfo',
+          param: {
+            ...(songId ? { songId: Number(songId) } : { songMid: songmid }),
+            qrc: 1, qrc_t: 0, lrc_t: 0, trans: 1, trans_t: 0, crypt: 0, type: 1,
+          },
+        },
+      }, { headers: HEADERS, timeout: 2200, retry: 0 }).catch(() => null)
+      const reply = result?.req_1
+      if (!result?.code && !reply?.code && reply?.data) {
+        const data = reply.data
+        const body = qrcText(lyricText(data.lyric))
+        const words = wordLrc(body, 'qrc')
+        // 有些响应在同一字段直接降为 LRC，无须再请求旧接口。
+        if (words || /^\s*\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\].*\S/m.test(body)) {
+          return { lyric: words || body, tlyric: qrcText(lyricText(data.trans)) }
+        }
+      }
       // 这个接口回的是 JSON，但 lyric 字段里是转义过的 LRC
       const text = await getText(client,
         `https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?format=json&nobase64=1`
         + `&songmid=${encodeURIComponent(songmid)}&g_tk=5381&loginUin=0&hostUin=0`
         + `&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0`,
-        { headers: { ...HEADERS, Referer: 'https://y.qq.com/portal/player.html' } })
+        { headers: { ...HEADERS, Referer: 'https://y.qq.com/portal/player.html' }, timeout: 4500, retry: 0 })
       let j: any = null
       try { j = JSON.parse(text) } catch { j = null }
       const unescapeLrc = (s: string) => s

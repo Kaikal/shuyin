@@ -34,12 +34,13 @@ export default defineConfig({
     target: 'chrome110',
     minify: 'esbuild',
     sourcemap: false,
-    // 五个窗口五个入口：主窗口 index.html / 桌面歌词 lyrics.html /
+    // 主窗口 index.html / 桌面歌词 lyrics.html / 桌面灵动岛 island.html /
     // 音乐桌面 musicdesk.html / 音乐锁屏 musiclock.html / 托盘菜单 tray.html
     rollupOptions: {
       input: {
         main: fileURLToPath(new URL('index.html', import.meta.url)),
         lyrics: fileURLToPath(new URL('lyrics.html', import.meta.url)),
+        island: fileURLToPath(new URL('island.html', import.meta.url)),
         musicdesk: fileURLToPath(new URL('musicdesk.html', import.meta.url)),
         musiclock: fileURLToPath(new URL('musiclock.html', import.meta.url)),
         tray: fileURLToPath(new URL('tray.html', import.meta.url)),

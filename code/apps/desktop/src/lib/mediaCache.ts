@@ -202,30 +202,68 @@ export function rememberCover(url: string | null | undefined, delay = 1500): voi
 /** 读本地歌词（没有 / 文件丢了返回 null） */
 export async function cachedLyric(trackId: string): Promise<string | null> {
   await boot()
+  await lyricWrites.get(trackId)
   const p = lyricFiles.get(trackId)
   if (!p) return null
   try {
     const t = await bridge.invoke<string>('read_text_abs', { path: p })
     if (t && t.trim()) return t
   } catch { /* 文件没了：清索引 */ }
-  lyricFiles.delete(trackId)
-  persist()
+  if (lyricFiles.get(trackId) === p && !lyricWrites.has(trackId)) {
+    lyricFiles.delete(trackId)
+    persist()
+  }
   return null
 }
 
+const lyricWrites = new Map<string, Promise<void>>()
+let lyricGeneration = 0
+
 /** 存一份歌词（在线拿到就顺手落盘，下次断网也有词）。`force` = 覆盖旧的那份 */
-export async function rememberLyric(trackId: string, text: string, force = false): Promise<void> {
+export async function rememberLyric(
+  trackId: string, text: string, force = false, active: () => boolean = () => true,
+): Promise<void> {
   if (!trackId || !text.trim()) return
   if (!isTauri && !isAndroid) return
-  await boot()
-  if (!force && lyricFiles.has(trackId)) return
-  try {
-    const slot = await bridge.cacheSlot('lrc_' + hash(trackId), '.lrc')
-    if (!slot) return
+  const generation = lyricGeneration
+  const valid = () => generation === lyricGeneration && active()
+  // 同一首的预取、播放和手动刷新按顺序写，避免慢写把新时间轴覆盖掉。
+  const write = Promise.all([boot(), lyricWrites.get(trackId)]).then(async () => {
+    if (!valid() || (!force && lyricFiles.has(trackId))) return
+    const slot = await bridge.cacheSlot('lrc_' + hash(trackId), trackId.startsWith('match:') ? '.json' : '.lrc')
+    if (!slot || !valid()) return
     await bridge.writeTextAbs(slot, text)
+    if (generation !== lyricGeneration) return
     lyricFiles.set(trackId, slot)
     persist()
-  } catch { /* 落盘失败不影响本次播放 */ }
+  }).catch(() => { /* 落盘失败不影响本次播放 */ })
+  lyricWrites.set(trackId, write)
+  await write
+  if (lyricWrites.get(trackId) === write) lyricWrites.delete(trackId)
+}
+
+// 另存跨平台结果。原生端仍只会按原来的 lrc_<hash>.lrc 读取精确词。
+const MATCH_TTL = 7 * 24 * 60 * 60 * 1000
+export async function cachedMatchedLyric(
+  playbackId: string, version: string,
+): Promise<{ sourceId: string; text: string } | null> {
+  const raw = await cachedLyric('match:' + playbackId)
+  if (!raw) return null
+  try {
+    const entry = JSON.parse(raw)
+    const age = Date.now() - entry.at
+    if (entry.playbackId !== playbackId || entry.version !== version || !(age >= 0 && age < MATCH_TTL)
+      || typeof entry.sourceId !== 'string' || !/^online:(kg|kw|tx|wy):.+/.test(entry.sourceId)
+      || entry.sourceId === playbackId || typeof entry.text !== 'string') return null
+    return { sourceId: entry.sourceId, text: entry.text }
+  } catch { return null }
+}
+
+export function rememberMatchedLyric(
+  playbackId: string, version: string, sourceId: string, text: string, active: () => boolean,
+): Promise<void> {
+  const entry = { playbackId, version, sourceId, text, at: Date.now() }
+  return rememberLyric('match:' + playbackId, JSON.stringify(entry), true, active)
 }
 
 /* ------------------------------------------------------------------ */
@@ -248,6 +286,7 @@ export function mediaIndexPaths(): Array<{ path: string; drop: () => void }> {
 
 /** 清空缓存时一起清索引（文件被整体删掉了） */
 export function clearMediaIndex(): void {
+  lyricGeneration++
   if (!covers.size && !lyricFiles.size) return
   covers.clear()
   lyricFiles.clear()

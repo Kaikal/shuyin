@@ -1191,7 +1191,21 @@ pub(crate) fn parse_lrc(text: &str) -> (Vec<f64>, Vec<String>) {
         if stamps.is_empty() {
             continue;
         }
-        let body = rest.trim();
+        // 前端的增强 LRC 缓存含逐字时刻。锁屏只显示整行，保留普通尖括号文本。
+        let mut clean = String::new();
+        while let Some((prefix, tail)) = rest.split_once('<') {
+            clean.push_str(prefix);
+            if let Some((tag, after)) = tail.split_once('>') {
+                if parse_stamp(tag).is_some() {
+                    rest = after;
+                    continue;
+                }
+            }
+            clean.push('<');
+            rest = tail;
+        }
+        clean.push_str(rest);
+        let body = clean.trim();
         if body.is_empty() {
             continue;
         }
@@ -1336,6 +1350,13 @@ mod tests {
         let (ts, xs) = parse_lrc(src);
         assert_eq!(ts, vec![12.5, 18.0, 25.5, 62.0], "按时间升序，多标签展开");
         assert_eq!(xs, vec!["第一句", "副歌", "第二句", "副歌"]);
+    }
+
+    #[test]
+    fn enhanced_lrc_keeps_only_display_text() {
+        let (ts, xs) = parse_lrc("[00:01.00]<00:01.1>甲<00:01.5><00:02.0>乙<00:03.0> <live>");
+        assert_eq!(ts, vec![1.0]);
+        assert_eq!(xs, vec!["甲乙 <live>"]);
     }
 
     /// `[length:03:21]` 那种三段标签不能当成 03:21 的歌词。

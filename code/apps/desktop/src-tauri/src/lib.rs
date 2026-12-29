@@ -13,7 +13,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.8.batch7";
+pub const BUILD_TAG: &str = "1.0.8.batch8";
 /// 原生侧跨平台兜底取链（后台 relay / 预取 / 同曲换源共用）
 pub mod altsearch;
 /// 封面小图（原生接歌时给系统卡补封面）
@@ -3521,6 +3521,93 @@ fn decorate_frameless(win: &WebviewWindow) {    let Ok(h) = win.hwnd() else { re
 #[cfg(not(windows))]
 fn decorate_frameless(_win: &WebviewWindow) {}
 
+/// 顶部灵动岛以主屏工作区为准，避开菜单栏和置顶任务栏。
+#[cfg(desktop)]
+fn island_bounds(left: i32, top: i32, width: u32, scale: f64, expanded: bool) -> (i32, i32, u32, u32) {
+    let px = |v: f64| (v * scale).round() as u32;
+    let w = px(344.0).min(width);
+    let h = px(if expanded { 136.0 } else { 44.0 });
+    (left + ((width - w) / 2) as i32, top + px(6.0) as i32, w, h)
+}
+
+#[cfg(desktop)]
+fn place_island(win: &WebviewWindow, expanded: bool, dpr: Option<f64>) -> Result<(), String> {
+    let monitor = win.primary_monitor().map_err(|e| e.to_string())?
+        .ok_or_else(|| "无法取得主屏幕".to_owned())?;
+    let area = monitor.work_area();
+    let scale = dpr.filter(|v| (0.5..=8.0).contains(v)).unwrap_or(monitor.scale_factor());
+    let (x, y, w, h) = island_bounds(area.position.x, area.position.y, area.size.width, scale, expanded);
+    // 收起时原生窗口一起缩小，透明区域不会挡住下面的应用。
+    win.set_size(tauri::PhysicalSize::new(w, h)).map_err(|e| e.to_string())?;
+    win.set_position(tauri::PhysicalPosition::new(x, y)).map_err(|e| e.to_string())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn desktop_island_resize(window: WebviewWindow, expanded: bool, dpr: f64) -> Result<(), String> {
+    if window.label() != "island" {
+        return Err("仅灵动岛窗口可调整尺寸".into());
+    }
+    place_island(&window, expanded, Some(dpr))
+}
+
+#[cfg(desktop)]
+fn set_desktop_island(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    let existing = app.get_webview_window("island");
+    if !enabled {
+        if let Some(win) = existing {
+            win.destroy().map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
+    if let Some(win) = existing {
+        return win.show().map_err(|e| e.to_string());
+    }
+    let win = WebviewWindowBuilder::new(app, "island", WebviewUrl::App("island.html".into()))
+        .title("疏音 · 桌面灵动岛")
+        .inner_size(344.0, 44.0)
+        .additional_browser_args(browser_args())
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .shadow(false)
+        .resizable(false)
+        .maximizable(false)
+        .minimizable(false)
+        .focused(false)
+        .visible(false)
+        .build()
+        .map_err(|e| e.to_string())?;
+    if let Err(e) = place_island(&win, false, None)
+        .and_then(|_| win.show().map_err(|e| e.to_string()))
+    {
+        let _ = win.destroy();
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn desktop_island_set(app: AppHandle, enabled: bool) -> Result<(), String> {
+    // WebView2 必须在主线程创建。等创建结果再更新界面和偏好，失败时不点亮开关。
+    let (tx, mut rx) = tauri::async_runtime::channel(1);
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let _ = tx.try_send(set_desktop_island(&handle, enabled));
+    }).map_err(|e| e.to_string())?;
+    rx.recv().await.ok_or_else(|| "灵动岛窗口操作中断".to_owned())?
+}
+
+#[cfg(all(test, desktop))]
+#[test]
+fn desktop_island_stays_centered_when_expanded() {
+    assert_eq!(island_bounds(-1920, 40, 1920, 1.5, false), (-1218, 49, 516, 66));
+    assert_eq!(island_bounds(-1920, 40, 1920, 1.5, true), (-1218, 49, 516, 204));
+    assert_eq!(island_bounds(20, 0, 300, 1.0, false), (20, 6, 300, 44));
+}
+
 /// 桌面歌词窗口：透明、无边框、置顶、不进任务栏
 #[cfg(desktop)]
 fn build_lyrics_window(app: &AppHandle) -> Result<WebviewWindow, String> {
@@ -5117,6 +5204,12 @@ pub fn run() {
                 return;
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "island" {
+                    let _ = window.app_handle().emit_to(
+                        "main", "desk://action", serde_json::json!({ "action": "island-closed" }),
+                    );
+                    return;
+                }
                 if window.label() != "main" {
                     return;
                 }
@@ -5220,6 +5313,10 @@ pub fn run() {
             boot_ok,
             #[cfg(desktop)]
             apply_min_size,
+            #[cfg(desktop)]
+            desktop_island_set,
+            #[cfg(desktop)]
+            desktop_island_resize,
             #[cfg(desktop)]
             lyrics_open,
             #[cfg(desktop)]

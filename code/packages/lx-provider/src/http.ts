@@ -338,12 +338,14 @@ export function imageUrlsOf(input: unknown, out: string[] = []): string[] {
 /* 歌词                                                                */
 /* ------------------------------------------------------------------ */
 
-/** 秒 → `[mm:ss.xx]`，歌词时间轴统一用两位小数 */
+/** 毫秒 → mm:ss.xxx，先取整避免秒数显示成 60。 */
+export function lyricStamp(ms: number): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return pad(Math.floor(ms / 60000)) + ':' + pad(Math.floor(ms / 1000) % 60) + '.' + String(ms % 1000).padStart(3, '0')
+}
+
 export function lrcTime(sec: number): string {
-  const total = Math.max(0, sec)
-  const m = Math.floor(total / 60)
-  const s = total - m * 60
-  return `[${String(m).padStart(2, '0')}:${s.toFixed(2).padStart(5, '0')}]`
+  return '[' + lyricStamp(Math.max(0, Math.round(sec * 1000))) + ']'
 }
 
 /**

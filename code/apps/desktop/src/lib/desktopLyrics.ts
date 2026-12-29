@@ -8,6 +8,7 @@
  * 歌词窗口是独立 WebView，不共享 React 状态，所以整条链路都走事件。
  */
 import { bridge } from './bridge'
+import type { LyricLine } from '@shuyin/core'
 
 export interface LyricWindowData {
   title: string
@@ -44,7 +45,7 @@ export type LyricsWindowAction = 'playpause' | 'prev' | 'next' | 'close' | 'sync
 export interface LyricDocData {
   /** 曲目标识，换歌时用于丢弃旧歌词 */
   key: string
-  lines: { time: number; text: string }[]
+  lines: LyricLine[]
 }
 
 export const desktopLyrics = {
@@ -118,11 +119,11 @@ export const desktopLyrics = {
     }
   },
 
-  onDoc(cb: (d: LyricDocData) => void): () => void {
+  onDoc(cb: (d: LyricDocData) => void, ready?: () => void): () => void {
     return subscribe('lyrics://doc', p => {
       const v = p as LyricDocData
       if (v && Array.isArray(v.lines)) cb(v)
-    })
+    }, ready)
   },
 
   /** 拖动窗口：交给系统接管（比 data-tauri-drag-region 可靠，且能自己决定「点击 vs 拖动」） */
@@ -239,7 +240,7 @@ export const desktopLyrics = {
 }
 
 /** 订阅一个 Tauri 事件；浏览器预览下为空实现 */
-function subscribe(name: string, cb: (payload: unknown) => void): () => void {
+function subscribe(name: string, cb: (payload: unknown) => void, ready?: () => void): () => void {
   if (!bridge.isTauri) return () => {}
   let unlisten: (() => void) | null = null
   let disposed = false
@@ -247,7 +248,7 @@ function subscribe(name: string, cb: (payload: unknown) => void): () => void {
     if (disposed) return
     listen(name, e => cb(e.payload)).then(u => {
       if (disposed) u()
-      else unlisten = u
+      else { unlisten = u; ready?.() }
     })
   })
   return () => {

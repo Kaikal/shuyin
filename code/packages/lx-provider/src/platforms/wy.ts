@@ -9,6 +9,7 @@
  */
 import { clean, commentText, getJson, imageUrlsOf, postForm, toSeconds } from '../http'
 import { asRankId, rankRawId } from '../types'
+import { wordLrc } from '../wordLyrics'
 import type {
   CommentPage, HotPlaylistItem, HotPlaylistResult, HttpClient, PlatformApi, PlaylistDetail,
   PlaylistSearchItem, PlaylistSearchResult, RankListItem, RankListResult, SearchResult, SearchSong,
@@ -441,10 +442,18 @@ export function createWyApi(client: HttpClient): PlatformApi {
     },
 
     async getLyric(songmid) {
-      const j = await getJson(client, `https://music.163.com/api/song/lyric?id=${encodeURIComponent(songmid)}&lv=1&kv=1&tv=-1`, {
-        headers: HEADERS,
+      const data = await postForm(client, 'https://music.163.com/api/song/lyric/v1', {
+        id: songmid, lv: -1, kv: -1, tv: -1, yv: -1, ytv: -1,
+      }, { headers: HEADERS, retry: 0, timeout: 3500 }).catch(() => null)
+      const read = (j: any) => ({
+        lyric: wordLrc(j?.yrc?.lyric, 'yrc') || wordLrc(j?.klyric?.lyric, 'k') || String(j?.lrc?.lyric ?? ''),
+        tlyric: String(j?.tlyric?.lyric ?? ''),
       })
-      return { lyric: String(j?.lrc?.lyric ?? ''), tlyric: String(j?.tlyric?.lyric ?? '') }
+      const result = read(data)
+      if (result.lyric.trim()) return result
+      return read(await getJson(client, `https://music.163.com/api/song/lyric?id=${encodeURIComponent(songmid)}&lv=1&kv=1&tv=-1`, {
+        headers: HEADERS, timeout: 3500, retry: 0,
+      }))
     },
 
     async getPic(song) {

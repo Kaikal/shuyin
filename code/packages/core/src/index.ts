@@ -44,23 +44,67 @@ export interface LocalTrack {
 
 export type LyricSource = 'lrc' | 'embedded' | 'online' | 'none'
 
+export interface LyricWord {
+  /** 绝对秒。增强 LRC 末字可能没有结束标签。 */
+  start: number
+  end?: number
+  /** 在本行文本中的结束位置，按 DOM Range 使用的 UTF-16 计数。 */
+  endIndex: number
+}
+
 export interface LyricLine {
   /** 起始秒 */
   time: number
   text: string
+  words?: LyricWord[]
 }
 
 export interface LyricsDoc {
   source: LyricSource
+  /** 实际提供歌词的平台名称，和音频来源可能不同。 */
+  provider?: string
   lines: LyricLine[]
   /** 原始文本（纯文本歌词时 lines 可能为空） */
   plain: string
 }
 
-/** 解析 LRC：支持一行多时间标签 [mm:ss.xx][mm:ss.xx] 与 [mm:ss:xx] 变体 */
+function stampSeconds(min: string, sec: string, frac = ''): number {
+  return Number(min) * 60 + Number(sec) + Number(frac.padEnd(3, '0')) / 1000
+}
+
+/** 增强 LRC 的尖括号是绝对时刻。连续两个标签之间没有文字时保留停顿。 */
+function parseTimedText(content: string, lineStart: number): Pick<LyricLine, 'text' | 'words'> {
+  const tags = /<(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?>/g
+  let start = lineStart
+  let text = ''
+  let cursor = 0
+  let valid = true
+  const words: LyricWord[] = []
+  const append = (chunk: string, end?: number) => {
+    if (!text) chunk = chunk.trimStart()
+    text += chunk
+    if (chunk.trim()) words.push({ start, end, endIndex: text.length })
+  }
+  for (const tag of content.matchAll(tags)) {
+    const at = stampSeconds(tag[1], tag[2], tag[3])
+    if (cursor && at < start) valid = false
+    append(content.slice(cursor, tag.index), at)
+    start = at
+    cursor = tag.index! + tag[0].length
+  }
+  if (!cursor) return { text: content }
+  append(content.slice(cursor))
+  text = text.trimEnd()
+  if (!valid || !words.length) return { text }
+  words[words.length - 1].endIndex = text.length
+  return { text, words }
+}
+
+/** 支持多时间标签、[mm:ss:xx] 变体、[offset:毫秒] 和逐字时间。 */
 export function parseLrc(text: string): LyricLine[] {
   if (!text) return []
   const out: LyricLine[] = []
+  const offset = Number(text.match(/^\s*\[offset:\s*([+-]?\d+)\s*\]/im)?.[1] ?? 0) / 1000
   const tagRe = /\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim()
@@ -70,17 +114,24 @@ export function parseLrc(text: string): LyricLine[] {
     let m: RegExpExecArray | null
     let lastEnd = 0
     while ((m = tagRe.exec(line)) !== null) {
-      const min = Number(m[1])
-      const sec = Number(m[2])
-      const fracRaw = m[3] ?? '0'
-      const frac = Number(fracRaw.length === 3 ? fracRaw : fracRaw.padEnd(2, '0')) / (fracRaw.length === 3 ? 1000 : 100)
-      stamps.push(min * 60 + sec + frac)
+      stamps.push(stampSeconds(m[1], m[2], m[3]))
       lastEnd = tagRe.lastIndex
     }
     if (!stamps.length) continue
-    const content = line.slice(lastEnd).trim()
+    const { text: content, words } = parseTimedText(line.slice(lastEnd).trim(), stamps[0])
     if (!content) continue
-    for (const t of stamps) out.push({ time: t, text: content })
+    for (const t of stamps) {
+      const row: LyricLine = { time: Math.max(0, t - offset), text: content }
+      if (words) {
+        const shift = t - stamps[0] - offset
+        row.words = words.map(w => ({
+          start: Math.max(0, w.start + shift),
+          end: w.end === undefined ? undefined : Math.max(0, w.end + shift),
+          endIndex: w.endIndex,
+        }))
+      }
+      out.push(row)
+    }
   }
   return out.sort((a, b) => a.time - b.time)
 }

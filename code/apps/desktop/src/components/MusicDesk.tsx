@@ -13,7 +13,7 @@
  *   · 控件 4 秒不动鼠标就淡出；双击背景回主窗口，Esc 收起（与播放页一致）。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { indexAt, paintLyric, useLyricClock, useLyricFrames } from '../lib/smoothClock'
+import { indexAt, lineSpan, useLyricPaint, useLyricClock, useLyricFrames } from '../lib/smoothClock'
 import { fmtTime } from '@shuyin/core'
 import { musicDesk, type DeskData } from '../lib/musicDesk'
 import { IconClose, IconNext, IconPause, IconPlay, IconPrev } from './icons'
@@ -197,13 +197,14 @@ export function MusicDeskWindow({ lock = false }: { lock?: boolean }) {
 
   const lines = data?.lines ?? []
   const { clock: playback, time } = useLyricClock(position, !!live?.playing)
-  const idx = Math.max(0, indexAt(lines, time, 0.12))
+  const idx = Math.max(0, indexAt(lines, time, 0))
   const cur = lines[idx]
   const next = lines[idx + 1]
+  const span = cur ? lineSpan(Array.from(cur.text).length, cur.time, next?.time ?? 0, 0) : 0
+  const paint = useLyricPaint(fillRef, cur, span)
   useLyricFrames(playback, !!cur, t => {
-    if (Math.max(0, indexAt(lines, t, 0.12)) !== idx) return true
-    const end = next?.time ?? Math.max(cur.time + 4, duration)
-    paintLyric(fillRef.current, end > cur.time ? (t - cur.time) / (end - cur.time) : 1)
+    if (Math.max(0, indexAt(lines, t, 0)) !== idx) return true
+    paint(t)
   })
 
   const hh = String(clock.getHours()).padStart(2, '0')

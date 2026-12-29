@@ -20,6 +20,7 @@ import { waitIdle } from './idle'
 import { clearMediaIndex, mediaIndexPaths } from './mediaCache'
 import { settings } from './settings'
 import { titleMismatch, versionMismatch } from './titleMatch'
+import type { SearchSong } from '@shuyin/lx-provider'
 
 interface CacheEntry {
   /** 文件扩展名（含点），如 `.mp3` */
@@ -52,6 +53,8 @@ interface CacheEntry {
    * 记下来，命中时打出来，下一份日志就能直接判。
    */
   src?: string
+  /** 仅存换源后查歌词所需的公开元数据，避免持久化平台原始响应和直链。 */
+  lyricSong?: Omit<SearchSong, 'raw'>
 }
 
 const INDEX_KEY = 'cache.audioIndex'
@@ -157,7 +160,7 @@ export async function cachedAudio(trackId: string, expectSec = 0, expectTitle = 
  * 恢复播放时才不会有一堆下载跟当前这首抢带宽。播放中的单首补缓存照旧
  * 不用 await（`void warmCache(...)`）。
  */
-export function warmCache(trackId: string, url: string, delay = 6000, quality?: string, src?: string): Promise<number> {
+export function warmCache(trackId: string, url: string, delay = 6000, quality?: string, src?: string, song?: SearchSong): Promise<number> {
   if (!bridge.isNative || !url) return Promise.resolve(0)
   if (index.has(trackId) || warming.has(trackId)) return Promise.resolve(0)
   warming.add(trackId)
@@ -182,7 +185,12 @@ export function warmCache(trackId: string, url: string, delay = 6000, quality?: 
           if (!slot) return
           const n = await bridge.downloadTrack(url, slot)
           if (n > 0) {
-            index.set(trackId, { ext, at: Date.now(), size: n, q: quality, path: slot, src })
+            const entry: CacheEntry = { ext, at: Date.now(), size: n, q: quality, path: slot, src }
+            if (song && trackId !== 'online:' + song.source + ':' + song.id) {
+              const { source, id, songmid, name, singer, interval, albumName } = song
+              entry.lyricSong = { source, id, songmid, name, singer, interval, albumName }
+            }
+            index.set(trackId, entry)
             persist()
             wrote = n
             /* 刚写就顺手看一眼配额：免得攒到下一次启动才削 */
@@ -229,6 +237,11 @@ export async function cachedAudioQuality(trackId: string): Promise<string | null
  */
 export function cachedAudioSource(trackId: string): string {
   return index.get(trackId)?.src ?? ''
+}
+
+export function cachedLyricSong(trackId: string): SearchSong | undefined {
+  const song = index.get(trackId)?.lyricSong
+  return song?.id && song.source && Array.isArray(song.singer) ? { ...song, raw: {} } : undefined
 }
 
 /**

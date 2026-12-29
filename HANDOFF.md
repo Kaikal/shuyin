@@ -1,6 +1,90 @@
 # 疏音项目交接
 
-## 本轮交接 · 中文歌词显示
+## 最新交接 · 四平台逐字歌词与版本匹配（本地开发和回归已完成）
+
+### 1. 当前总目标与验收标准
+
+四平台按实际播放版本选择逐字歌词，停顿、拖音、快句和回跳时播放页、桌面歌词与灵动岛同步，缺失逐字数据时保留可用原词和正确精度，离线、手动选词和换源互不覆盖。当前基线为 `10ae509`，下方历史交接中的灵动岛、简繁显示等未提交改动均已保留。未提交、推送、发布或替换发行安装包。
+
+### 2. 已完成改动清单
+
+- `code/packages/lx-provider/src/wordLyrics.ts` 新增 `lyricText`、`qrcText`、`wordLrc`，统一可读文本、UTF-8 Base64、QRC XML、相对和绝对毫秒。该目录 `http.ts` 的 `lyricStamp` 和 `lrcTime` 保留毫秒精度。
+- `code/packages/lx-provider/src/platforms/kg.ts`、`tx.ts`、`kw.ts`、`wy.ts` 的 `getLyric` 接入明文 KRC、QRC、酷我结构化行内增强 LRC、网易云 YRC 和旧 K。无法取得有效逐字时沿用普通歌词。酷我只读取现有行数据中的明确字标，尚未确认独立公开逐字接口。
+- `code/packages/core/src/index.ts` 增加 `LyricsDoc.provider`。`code/apps/desktop/src/lib/smoothClock.ts` 的 `lyricTimingLabel` 标明实际歌词提供方和当前行精度。
+- `code/apps/desktop/src/lib/online.ts` 的 `ResolvedPlay.lyricSong`、`lyricSourceId`、`lyricTarget`、`onlineLyric`、`lyricElsewhere`、`alignedLyrics` 按实际音频版本选词。本平台逐字优先，逐行先显示，再限时搜索同版本逐字。最多两个并行搜索，取词按来源 ID 合并。`titleMatch.ts` 的 `sameLyricVersion` 核对完整歌名、歌手集合、已知时长和专辑版本。时长差最多 2 秒，短曲更严。`lyrics.ts` 对在线曲目自动 LRCLIB 兜底同样核对，保留手动查询。
+- 同目录新增 `playbackLyrics.ts` 的 `lyricsFor` 统一前台、重试及预告，旧逐行缓存先显示，自动复查间隔 30 分钟。`mediaCache.ts` 的 `rememberLyric` 串行写入，`cachedMatchedLyric` 和 `rememberMatchedLyric` 单独存实际版本、来源 ID 和逐字文本，7 天失效，保留原生精确 LRC。`audioCache.ts` 的 `warmCache`、`cachedLyricSong` 为新换源音频缓存保留必要曲目信息。
+- 同目录 `PlayerProvider.tsx` 的 `showSource`、`adoptSource`、`pushLyricsForPlan`、歌词加载与 `reloadLyrics` 跟随换源、预览、手动选择和过期请求。`code/apps/desktop/src/components/Shell.tsx` 的 `usePeekLyric` 使用同一预告入口。
+- `code/apps/desktop/tests/online.test.mjs` 新增模拟响应、错版、优先级、超时、离线、切歌和换源音频冷启动测试。保留上一轮未跟踪文件，新增两个 TS 文件也未跟踪，不要清理。
+
+### 3. 已运行验证与真实结果
+
+- 在 `code/apps/desktop` 执行 `node --experimental-strip-types --test --test-reporter=spec tests/*.test.mjs`，最终 51 通过、0 失败。最初三家新增的 5 项在旧实现上均失败，接入后通过。连续切歌测试最初假设只会请求一家，报 `2 !== 1`，同步返回的两家均可取词。改为逐一核对请求 ID 均属于最后一首，确认并发峰值为 2。
+- 在同一目录执行 `.\node_modules\.bin\tsc.cmd -p . --noEmit` 及 `.\node_modules\.bin\tsc.cmd -p ../../packages/lx-provider --noEmit` 均通过。`.\node_modules\.bin\vite.cmd build --base ./ --outDir ./src-tauri/target/lyric-source-web-check` 成功，仍提示 `Some chunks are larger than 500 kB after minification.`
+- 使用下方历史记录中 `src-tauri/target/recovery-check/windows-qa.ps1` 的 MSVC、SDK 和测试清单环境，在 `code/apps/desktop/src-tauri` 执行 `cargo test --locked --offline --lib -- desktop_island ios_media:: player:: db::tests`，75 通过、0 失败、51 被筛除。移除测试 RUSTFLAGS，TAURI_CONFIG 的 build.frontendDist 设为 `target/lyric-source-web-check`，执行 `cargo build --locked --offline --bin shuyin-desktop --features tauri/custom-protocol` 成功，有 9 条编译警告。确认 `target/win-qa-build/debug/shuyin-desktop.exe` 内含本次主脚本、island.html 和灵动岛命令。
+- 浏览器用合成酷我逐行和 QQ 逐字响应渲染实际播放页歌词组件、桌面歌词及灵动岛。隔离开发预览内置演示时钟后，三处 2 秒逐行为 25%，升级后同一时刻停顿为 50%，3.5 秒拖音约 63%，5.2 秒快句 50%，回跳 1 秒 0%。已移除临时页面、停止开发服务。未验证原生置顶、真实音频听感、手机真机或平台实时逐字响应。
+
+### 4. 未完成事项与下一步第一条指令
+
+**第一条指令**　先运行 `git status --short`，检查是否已提供有权使用的四家逐字响应或自有音频样例，基于这些样例验证接口实际字段、精度和听感。不要重复实现已通过的解析、版本选择和缓存逻辑。
+
+1. 优先对照酷我是否提供可读取的字时刻、酷狗和 QQ 是否返回可读文本。没有授权样例时保留降级，不能把合成测试计为线上覆盖。
+2. 原生环境验证换源后重启离线播放、手动搜索中切歌、独立窗口置顶及移动端锁屏。旧音频索引没有换源 ID，无法追溯未记录的来源。
+
+### 5. 关键约束与已排雷结论
+
+不解密受保护的歌词载荷，不接入来历不明的中转服务，不记录凭据、原始平台响应或播放链接。只用合成测试数据。严格匹配对缺少歌手、时长或版本信息的候选会放弃跨平台替换。普通歌词不能保证对字。保持本地同名 LRC、内嵌、手动搜索、简繁偏好、旧缓存、既有未提交改动和发行文件。不要触发远端工作流或发布。
+
+---
+
+## 历史交接 · 四平台逐字歌词（开发前）
+
+### 1. 当前总目标与验收标准
+
+在已实现网易云逐字歌词和桌面灵动岛的基础上，为酷狗、QQ 音乐、酷我补齐可获取的逐字时间，按实际播放版本优先选择本平台逐字歌词、其他平台可靠匹配的逐字歌词、普通逐行歌词，确保停顿、拖音、快句和跳播时染色跟随时间轴，缺数据时正常降级并明确显示精度。
+
+用户本轮要求先交接，下一会话再开发三家逐字取词和跨平台优选。以下为最新任务，后面的中文显示和播放修复属于历史记录。
+
+### 2. 已完成改动清单
+
+当前基线为 `10ae509`（1.0.8.batch7）。本轮代码仍在工作区，未提交、未发布。下列路径相对仓库根目录，分组中的文件名相对对应目录。
+
+- `code/packages/core/src/index.ts` 新增 `LyricWord`、`LyricLine.words`、`parseTimedText`。`parseLrc` 支持增强 LRC 尖括号时间、全局 offset 和重复行标签。字时间为绝对秒，`endIndex` 为 UTF-16 文本结束位置。
+- `code/packages/lx-provider/src/platforms/wy.ts` 的 `createWyApi.getLyric`、`wordLrc` 优先处理 YRC 和旧版 K 歌词，转换为增强 LRC，失败时保留普通 LRC 及旧接口。其余三家本轮未修改。
+- `code/apps/desktop/src/lib/` 下的 `online.ts` 增加 `onlineLyric(track, exactOnly)`，`PlayerProvider.tsx` 的 `lyricSourceId`、`lyricsFor`、`triedWordLyrics` 按实际换源标识读取缓存，对正在播放的网易云旧逐行缓存先显示、再尝试升级。`lyricRequest` 防止后台请求覆盖手动选择。`lyrics.ts` 修复重新加载和纯文本来源，`lyricScript.ts` 在简繁转换后维护字边界。
+- 同目录 `smoothClock.ts` 的 `lineSpan` 修复快句被强行延长的问题。`wordPosition`、`lyricProgress`、`useLyricPaint`、`lyricTimingLabel` 负责按字计算、测量实际字宽和显示精度。`desktopLyrics.ts`、`musicDesk.ts` 传递完整时间轴，`settings.ts` 增加 `KEYS.desktopIsland`。
+- `code/apps/desktop/src/components/` 下的 `LyricsView.tsx`、`FoliaLyrics.tsx`、`DesktopLyrics.tsx`、`MusicDesk.tsx` 已接入逐字时间。播放页标明「逐字时间」「按行估算」或「无时间轴」。
+- `code/apps/desktop/` 下的 `island.html`、`vite.config.ts`、`src/main.tsx`、`src/App.tsx`、`src/pages/SettingsPage.tsx`、`src/components/DesktopIsland.tsx`、`src/styles/island.css` 接入独立桌面灵动岛。入口在「设置 → 界面 → 桌面灵动岛」，默认关闭，记忆状态，悬停展开，支持播放、切歌、拖动进度、回主窗和关闭。
+- `code/apps/desktop/src-tauri/` 下的 `src/lib.rs` 实现 `desktop_island_set`、`desktop_island_resize`、`island_bounds` 及窗口生命周期。`capabilities/default.json` 和生成的 `gen/schemas/capabilities.json` 增加 island 窗口。`src/ios_media.rs` 的 `parse_lrc` 清除缓存中的逐字标签，避免锁屏露出时间码。
+- `code/apps/desktop/tests/lyricTiming.test.mjs`、`code/apps/desktop/tests/online.test.mjs` 增加逐字进度、增强 LRC、模拟网易云响应与降级测试。新增的测试文件、灵动岛组件、样式和 HTML 尚未跟踪，勿清理。
+
+### 3. 已运行验证与真实结果
+
+在 `code/apps/desktop` 执行过以下检查。
+
+- `.\node_modules\.bin\tsc.cmd -p . --noEmit` 通过。`node --experimental-strip-types --test tests/*.test.mjs` 最终 34 项通过，0 失败。`git diff --check -- . ../../packages` 通过。
+- `.\node_modules\.bin\vite.cmd build --base ./ --outDir ./src-tauri/target/island-web-check` 通过，包含 `island.html`。有 `Some chunks are larger than 500 kB after minification.` 警告。
+- 在 `src-tauri` 使用本机已有 `target/recovery-check/windows-qa.ps1` 中的 MSVC、SDK 和测试清单环境，`cargo test --locked --offline --lib -- desktop_island ios_media:: player:: db::tests` 通过 75 项，0 失败，51 项被筛除。测试需要 `-C link-arg=/MANIFEST:EMBED -C link-arg=/MANIFESTINPUT:$PWD\tests.manifest`。
+- 使用上述编译工具环境，去掉测试专用 RUSTFLAGS，设置 `TAURI_CONFIG` 的 `build.frontendDist` 为 `target/island-web-check`，运行 `cargo build --locked --offline --bin shuyin-desktop --features tauri/custom-protocol` 成功。Windows 调试版在 `code/apps/desktop/src-tauri/target/win-qa-build/debug/shuyin-desktop.exe`，确认内嵌前端资源、灵动岛页面及命令。未安装或发布。
+- 浏览器模拟播放验证灵动岛 344×44 收起、344×136 展开、暂停切歌、拖动到 60 秒和归零。四字样例前两字后停顿时，裁切约 50%。测试页已清理，开发服务已停止。
+- 尚未用真实音频听感验证，未实测四家线上逐字响应、原生置顶交互或移动端真机。接口测试用合成样例，不能据此认定每首歌都有逐字数据。
+
+### 4. 未完成事项与下一步第一条指令
+
+**第一条指令**　先运行 `git status --short`，读取上列关键改动和下列三家 `getLyric`、`onlineLyric`、`lyricElsewhere`、`lyricsFor`、`cachedLyric`、`rememberLyric`，从三家逐字数据的接口和测试样例开始实现，保留现有网易云及灵动岛改动。
+
+1. 检查 `code/packages/lx-provider/src/types.ts` 的 `PlatformApi.getLyric` 和 `code/packages/lx-provider/src/platforms/` 内的 `kg.ts`、`tx.ts`、`kw.ts`。酷狗当前按 hash 搜索后请求 `fmt=lrc`，QQ 当前从 `fcg_query_lyric_new` 读取普通 LRC，酷我当前将 `songinfoandlrc` 的行时间拼成 LRC。核对各平台可用的逐字数据格式与权限，包括酷狗 KRC、QQ 音乐 QRC、酷我逐字数据。使用可合法获取的接口或用户提供的样例，先为每家补模拟响应、时间单位、相对与绝对时刻、异常和无逐字回退测试，再接入统一时间轴。缺少可用数据时继续提供普通歌词，明确记录未验证部分。
+2. 改进 `code/apps/desktop/src/lib/online.ts` 和 `PlayerProvider.tsx`。现在 `onlineLyric` 拿到本平台任意非空文本就返回，`lyricElsewhere` 也返回首个非空结果。改为本平台有逐字就直接使用，只有逐行时先显示并保留，后台从其余三家选同版本逐字结果。核验歌名、歌手、时长及现场、翻唱、DJ、加速等版本差异。无可靠逐字结果时保留本平台逐行，其次沿用其他逐行及纯文本兜底。避免切歌后旧请求回写、并发搜索失控或阻塞播放。
+3. 在 `code/apps/desktop/src/lib/mediaCache.ts` 和 `lyricsFor` 中处理四平台旧缓存升级、来源及版本身份、可靠匹配缓存和失效。补跨平台优先级、错版拒绝、超时、离线缓存、手动搜索优先、切歌竞态测试。重跑第 3 节检查，验证播放页、桌面歌词和灵动岛同步。有授权样例时再做音频对照。
+
+### 5. 关键约束与已排雷结论
+
+- 四家已有普通歌词获取。当前只有网易云新增专门的逐字获取路径，本地增强 LRC 也支持逐字。普通 LRC 缺少字级信息，不能承诺精确对字。
+- `effectiveSong` 和 `substitutedTo` 表示实际换源情况。切勿把其他平台模糊匹配的结果直接当成 `exact: true` 永久覆盖原歌词。现有 `scoreMatch`、`MATCH_MIN` 和时长容差仅是候选筛选依据。缓存升级须保留离线可用的原词，并区分实际播放版本与歌词来源。
+- 保留本地同名 LRC、内嵌歌词、手动搜索和简繁显示偏好。复用现有渲染和缓存格式，避免重复开发。不要清空旧缓存或覆盖已有安装包、未提交改动和无关文件。测试和交接只用合成数据，不写凭据、密钥或个人信息。
+
+---
+
+## 历史交接 · 中文歌词显示
 
 ### 1. 当前总目标与验收标准
 

@@ -22,7 +22,7 @@ import type { LyricsDoc } from '@shuyin/core'
 import { IconRefresh } from './icons'
 import { LyricSearchForm } from './LyricSearchForm'
 import { lyricsLookDef, useLyricsLook } from '../lib/lyricsLook'
-import { indexAt, lineSpan, useLyricClock, useLyricFrames } from '../lib/smoothClock'
+import { indexAt, lineSpan, lyricTimingLabel, wordPosition, useLyricClock, useLyricFrames } from '../lib/smoothClock'
 import { visualWidth } from '../lib/textFit'
 
 interface Props {
@@ -133,7 +133,7 @@ export function FoliaLyrics({ doc, loading, currentTime, playing, progress = 0, 
 
   const lines = doc?.lines ?? []
 
-  const active = useMemo(() => (lines.length ? indexAt(lines, now) : -1), [lines, now])
+  const active = useMemo(() => (lines.length ? indexAt(lines, now, 0) : -1), [lines, now])
 
   /** 前奏还没到第一句时，先把第一句当焦点，画面不至于空着 */
   const focus = active >= 0 ? active : (lines.length ? 0 : -1)
@@ -188,20 +188,28 @@ export function FoliaLyrics({ doc, loading, currentTime, playing, progress = 0, 
 
   const cur = viewIndex >= 0 ? lines[viewIndex] : undefined
   const curText = cur?.text || ' '
-  const units = useMemo(() => splitUnits(curText), [curText])
+  const words = cur?.words
+  const units = useMemo(() => words?.length
+    ? words.map((w, i) => curText.slice(words[i - 1]?.endIndex ?? 0, w.endIndex))
+    : splitUnits(curText), [curText, words])
 
-  /** 唱到第几个字：LRC 只有整行时间，按字数均分 */
+  /** 逐字歌词沿用原分词；普通歌词按实际渲染单元数推算。 */
   const total = Array.from(curText).length
   const span = cur && cur.time >= 0 ? lineSpan(total, cur.time, lines[viewIndex + 1]?.time ?? 0, 0) : 0
   const unitAt = (t: number) => {
     if (!span || !cur || !units.length) return -1
-    if (viewIndex !== active) return t >= cur.time + span ? units.length : -1
+    if (viewIndex !== active) return viewIndex < active ? units.length : -1
+    if (words?.length) {
+      const i = Math.floor(wordPosition(cur, t, span))
+      // 两个字之间无需点亮下一字。半整数使上一字已唱完、下一字仍等待。
+      return i < words.length && t < words[i].start ? i - 0.5 : i
+    }
     const ratio = Math.min(1, Math.max(0, (t - cur.time) / span))
-    return Math.min(units.length - 1, Math.floor(ratio * total))
+    return Math.floor(ratio * units.length)
   }
   const activeUnit = unitAt(now)
   useLyricFrames(playback, live && !loading && !!lines.length, t =>
-    indexAt(lines, t) !== active || unitAt(t) !== activeUnit)
+    indexAt(lines, t, 0) !== active || unitAt(t) !== activeUnit)
 
   /*
    * 一句放不下就整体收字号；长句收得更多，短句贴到 ~90% 宽。
@@ -370,9 +378,7 @@ export function FoliaLyrics({ doc, loading, currentTime, playing, progress = 0, 
         ))}
       </div>
 
-      <div className="folia-foot">
-        {doc?.source === 'lrc' ? '本地 .lrc' : doc?.source === 'embedded' ? '内嵌歌词' : doc?.source === 'online' ? '在线歌词 · lrclib' : ''}
-      </div>
+      <div className="folia-foot">{lyricTimingLabel(doc, viewIndex)}</div>
     </div>
   )
 }
