@@ -29,7 +29,7 @@ import { SettingsPage } from './pages/SettingsPage'
 import { DownloadsPage } from './pages/DownloadsPage'
 import { usePlayer } from './lib/PlayerProvider'
 import { useSpectrumStyle } from './lib/spectrumStyle'
-import { useSpectrumOn } from './lib/uiPrefs'
+import { useIslandPinned, useSpectrumOn } from './lib/uiPrefs'
 import { useSpectrumPos } from './lib/spectrumPos'
 import { useTheme } from './lib/ThemeProvider'
 import { bridge, isAndroid, type IncomingFile } from './lib/bridge'
@@ -52,7 +52,7 @@ import { lyricColorValue, setLyricColor, useLyricColor, type LyricsColorId } fro
 import { getLyricsLayout, setLyricsLayout } from './lib/lyricsLayout'
 import { KEYS, settings } from './lib/settings'
 import { toggleMainWindow, useGlobalHotkeys } from './lib/hotkeys'
-import { favRecOf, toggleFav } from './lib/favTracks'
+import { favRecOf, toggleFav, useFavs } from './lib/favTracks'
 import { toast } from './lib/toast'
 import { ToastHost } from './components/ToastHost'
 import { ShareSheetHost } from './components/ShareSheet'
@@ -201,7 +201,6 @@ export function App() {
   /** 播放器上下文每次快照刷新都会变，事件监听里通过 ref 取最新值 */
   const pRef = useRef(p)
   pRef.current = p
-  const toggleLyricsRef = useRef<() => Promise<void>>(async () => {})
 
   useEffect(() => {
     // 关键：这里绝不能让异常冒出去——firstLaunch 卡在 null 会让整个界面渲染成空白页。
@@ -269,38 +268,33 @@ export function App() {
 
   /* ---------- 桌面歌词 ---------- */
 
-  const openLyrics = useCallback(async () => {
-    /*
-     * 安卓没有「主窗口之外的歌词窗口」这套东西（那是 Tauri 的多窗口），
-     * 那边的桌面歌词是系统悬浮窗，开关与真值都在原生侧（见 ImmersivePlayer 的
-     * toggleFloat）。这里如果照样把 lyricsOn 翻成 true，就只是**点亮一个界面
-     * 状态**：芯片亮了、歌词没出来——正是「开关显示不准确」。
-     *
-     * iOS 同理（2026-11-22 iPhone 实测）：iOS 连悬浮窗都没有，点了就是白点。
-     * 手机形态下工具行那颗按钮在 ImmersivePlayer 里已经按 isAndroid 分流，
-     * 但 iPhone 此前会漏到这条 Tauri 路径上（无窗口系统，invoke 也无意义）。
-     */
+  // 任务栏冷启动时可能一次送来多次切换。按上次窗口操作的结果顺序执行，
+  // 否则两次点击都读到同一个 React 状态，窗口会连开两次。
+  const lyricsRequests = useRef(Promise.resolve(false))
+  const changeLyrics = useCallback((action: 'open' | 'close' | 'toggle') => {
+    // 手机悬浮歌词由原生侧管理。
     if (isAndroid || isIOS) return
-    await desktopLyrics.open()
-    setLyricsOn(true)
-    void settings.set(KEYS.lyricsOn, true)
+    lyricsRequests.current = lyricsRequests.current.then(async visible => {
+      const show = action === 'toggle' ? !visible : action === 'open'
+      try {
+        if (show) await desktopLyrics.open()
+        else if (action === 'close') await desktopLyrics.close()
+        else await desktopLyrics.hide()
+        setLyricsOn(show)
+        await settings.set(KEYS.lyricsOn, show)
+        return show
+      } catch {
+        toast(show ? '桌面歌词打开失败' : '桌面歌词关闭失败', { bad: true })
+        return visible
+      }
+    })
   }, [])
-
-  const closeLyrics = useCallback(async () => {
-    await desktopLyrics.hide()
-    setLyricsOn(false)
-    void settings.set(KEYS.lyricsOn, false)
-  }, [])
-
-  const toggleLyrics = useCallback(async () => {
-    if (lyricsOn) await closeLyrics()
-    else await openLyrics()
-  }, [lyricsOn, openLyrics, closeLyrics])
+  const toggleLyrics = useCallback(() => changeLyrics('toggle'), [changeLyrics])
 
   /* 上次开着桌面歌词，这次启动继续开着 */
   useEffect(() => {
-    void settings.get<boolean>(KEYS.lyricsOn).then(v => { if (v) void openLyrics() })
-  }, [openLyrics])
+    void settings.get<boolean>(KEYS.lyricsOn).then(v => { if (v) changeLyrics('open') })
+  }, [changeLyrics])
 
   /* 主窗口 → 歌词窗口：400ms 推一次，行切换与进度都能跟上 */
   const liveRef = useRef({ p, th, hl: lyricColor })
@@ -370,22 +364,22 @@ export function App() {
         bg: typeof payload?.bg === 'number' ? payload.bg : getLyricsLayout().bg,
       }, false)
     }
-    else if (a === 'close') {
-      void desktopLyrics.close()
-      setLyricsOn(false)
-      void settings.set(KEYS.lyricsOn, false)
-    }
-  }), [pushDoc])
+    else if (a === 'close') changeLyrics('close')
+  }), [pushDoc, changeLyrics])
 
-  /* 右下角托盘 → 播放控制 / 桌面歌词 */
-  useEffect(() => desktopLyrics.onTrayAction(a => {
+  /* 托盘和 Windows 任务栏共用播放队列及桌面歌词开关。 */
+  const handlePlayerAction = useCallback((a: string) => {
     const pl = pRef.current
     if (a === 'playpause') pl.togglePlay()
     else if (a === 'next') pl.next()
     else if (a === 'prev') pl.prev()
     else if (a === 'settings') nav('settings')
-    else if (a === 'lyrics') void toggleLyricsRef.current()
-  }), [nav])
+    else if (a === 'lyrics') toggleLyrics()
+  }, [nav, toggleLyrics])
+  useEffect(() => desktopLyrics.onTrayAction(handlePlayerAction), [handlePlayerAction])
+  useEffect(() => {
+    if (p.ready) return desktopLyrics.onTaskbarAction(handlePlayerAction)
+  }, [p.ready, handlePlayerAction])
 
   /* 托盘菜单要显示「在放什么」：标题/歌手/封面只有前端知道，换歌时上报一次 */
   useEffect(() => {
@@ -399,12 +393,16 @@ export function App() {
     })
   }, [p.current?.id, p.current?.title, p.current?.artist, p.current?.cover, p.queueState.index, p.queueState.queue.length])
 
-  toggleLyricsRef.current = toggleLyrics
-
   /* ---------- 音乐桌面（铺满主屏的壁纸式音乐屏） ---------- */
 
   const [deskOn, setDeskOn] = useState(false)
   const [islandOn, setIslandOn] = useState(false)
+  const [pinned, setPinned] = useIslandPinned()
+  const favorite = useFavs().has(p.current?.id ?? '')
+  // 保持窗口事件订阅稳定，收藏、置顶和切歌时 ready 都能拿到最新状态。
+  const islandState = { pinned, favorite, reducedMotion: th.reducedMotion }
+  const islandRef = useRef({ islandOn, islandState })
+  islandRef.current = { islandOn, islandState }
   const islandBusy = useRef(false)
   const changeIsland = useCallback(async (enabled: boolean) => {
     if (!bridge.isDesktop || islandBusy.current) return
@@ -470,17 +468,19 @@ export function App() {
   /**
    * 推给音乐桌面窗口的那一份。
    *
-   * 只有「换歌 / 歌词变化 / 播放暂停」需要推，**进度不推**：
+   * 只推曲目信息、歌词、播放开关与灵动岛状态，**进度不推**：
    * 窗口自己订阅 Rust 的 `player://state`（每 250ms 一次），
    * 主窗口最小化、JS 被节流时，桌面屏上的歌词仍然跟着声音走。
    */
   const pushDesk = useCallback((force = false) => {
     // force：音乐锁屏刚顶上来的那次，桌面窗可能原本没开着，不能被 deskOn 拦
-    if (!force && !deskOnRef.current && !lockRef.current && !islandOn) return
+    if (!force && !deskOnRef.current && !lockRef.current && !islandRef.current.islandOn) return
     const pl = pRef.current
     const t = pl.current
     void musicDesk.push({
+      ...islandRef.current.islandState,
       key: t?.id ?? '',
+      index: pl.queueState.index,
       title: t?.title ?? '',
       artist: t?.artist ?? '',
       album: t?.album ?? '',
@@ -490,12 +490,13 @@ export function App() {
       playing: pl.snapshot.playing,
       lines: pl.lyrics?.lines ?? [],
     })
-  }, [islandOn])
+  }, [])
 
   useEffect(() => {
     if (!deskOn && !lockOn && !islandOn) return
     pushDesk()
-  }, [deskOn, lockOn, islandOn, p.current?.id, p.current?.cover, p.lyrics, p.snapshot.playing, pushDesk])
+  }, [deskOn, lockOn, islandOn, p.current?.id, p.current?.cover, p.lyrics, p.snapshot.playing,
+    p.queueState.index, favorite, pinned, th.reducedMotion, pushDesk])
 
   /* 音乐锁屏和音乐桌面是**两件独立的事**（两个不同的窗口）：
      进锁屏不会打开桌面，退锁屏也不会收起 / 重挂桌面。这里只负责在锁屏刚顶上来的
@@ -512,6 +513,17 @@ export function App() {
     // 窗口刚加载完时主窗口可能已经推过了（那时 WebView 还没就绪），补推一次
     if (a === 'ready') { pushDesk(); return }
     if (a === 'close-island') { void changeIsland(false); return }
+    if (a === 'pin-island' && typeof payload.pinned === 'boolean') {
+      setPinned(payload.pinned)
+      return
+    }
+    if (a === 'favorite') {
+      // 切歌时来自旧画面的点击不能落在下一首。统一由主窗口写入完整收藏记录。
+      const t = pl.current
+      if (t?.id && t.id === payload.key) void toggleFav(favRecOf(t))
+      else pushDesk()
+      return
+    }
     if (a === 'island-closed') {
       setIslandOn(false)
       void settings.set(KEYS.desktopIsland, false)
@@ -521,6 +533,7 @@ export function App() {
     else if (a === 'next') pl.next()
     else if (a === 'prev') pl.prev()
     else if (a === 'seek') {
+      if (payload.key != null && payload.key !== pl.current?.id) return
       const sec = Number(payload?.sec)
       if (Number.isFinite(sec)) pl.seek(Math.max(0, sec))
     } else if (a === 'close') {
@@ -532,7 +545,7 @@ export function App() {
     } else if (a === 'open-main') {
       void bridge.invoke('show_main')
     }
-  }), [pushDesk, closeDesk, changeIsland])
+  }), [pushDesk, closeDesk, changeIsland, setPinned])
 
   /* ---------- 触摸按压反馈 ----------
    * 安卓上「点了毫无反应」的真因不是样式不够，而是 WebView 里 `:active`
@@ -714,7 +727,7 @@ export function App() {
       const pl = pRef.current
       return (pl.snapshot.duration || pl.current?.duration || 0) > 0
     },
-    toggleLyrics: () => void toggleLyricsRef.current(),
+    toggleLyrics,
     openSearch: () => {
       setNowOpen(false)
       setLocalPl(null)
@@ -1258,7 +1271,7 @@ export function App() {
         queueOpen={queueOpen}
         onOpenNow={() => { flashPlayer(true); openDetail(null); setQueueOpen(false); setNowOpen(true) }}
         onOpenDetail={() => { if (p.current) openDetail(p.current) }}
-        onOpenLyrics={() => void toggleLyrics()}
+        onOpenLyrics={toggleLyrics}
         lyricsOn={lyricsOn}
       />
       {/* 播放列表是抽屉（z-index 70 > 播放页 60），直接压在播放页上就行。
@@ -1269,7 +1282,7 @@ export function App() {
         onClose={() => { flashPlayer(false); setNowOpen(false) }}
         onOpenDetail={() => { if (p.current) openDetail(p.current) }}
         onOpenQueue={() => setQueueOpen(true)}
-        onToggleLyrics={() => void toggleLyrics()}
+        onToggleLyrics={toggleLyrics}
         onOpenDownloads={() => { flashPlayer(false); setNowOpen(false); nav('downloads') }}
         lyricsOn={lyricsOn}
         onToggleDesk={toggleDesk}

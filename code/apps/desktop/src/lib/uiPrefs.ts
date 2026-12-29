@@ -91,6 +91,9 @@ const swipeHint = createPref(KEYS.swipeHint, false)
  */
 const spectrumOn = createPref(KEYS.spectrumOn, true)
 
+/** 设置页与灵动岛的图钉共用，关闭窗口时保留。 */
+export const useIslandPinned = createPref(KEYS.desktopIslandPinned, false).use
+
 export const getLyricsSolo = solo.get
 export const setLyricsSolo = solo.set
 export const useLyricsSolo = solo.use

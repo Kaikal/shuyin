@@ -817,10 +817,9 @@ impl PrefetchSource {
                             None => break,
                         }
                     }
-                    if block.is_empty() {
-                        break;
-                    }
-                    let ended = block.len() < PF_BLOCK;
+                    // 解码到尾时声卡可能还剩几秒缓冲。用同一轮次的空块标记 EOF，
+                    // 保留解码器等回拖；播放真正结束后 PrefetchSource 析构会关闭命令通道。
+                    let eof = block.is_empty();
 
                     // 逐块投递：队列满就小睡，顺便继续看命令通道
                     let mut item = Some((epoch, block));
@@ -830,16 +829,19 @@ impl PrefetchSource {
                             Err(mpsc::TrySendError::Full(v)) => {
                                 item = Some(v);
                                 std::thread::sleep(Duration::from_millis(4));
-                                while let Ok(PfCmd::Seek(pos)) = cmd_rx.try_recv() {
+                                if let Ok(PfCmd::Seek(pos)) = cmd_rx.try_recv() {
                                     epoch += 1;
                                     let _ = inner.try_seek(pos);
+                                    continue 'outer; // 旧块（包括旧的 EOF）不再入队
                                 }
                             }
                             Err(mpsc::TrySendError::Disconnected(_)) => break 'outer,
                         }
                     }
-                    if ended {
-                        break;
+                    if eof {
+                        let Ok(PfCmd::Seek(pos)) = cmd_rx.recv() else { break };
+                        epoch += 1;
+                        let _ = inner.try_seek(pos);
                     }
                 }
             })
@@ -868,7 +870,11 @@ impl PrefetchSource {
         while me.queue.len() < PF_PRELOAD {
             let left = deadline.saturating_duration_since(Instant::now());
             match me.rx.recv_timeout(if left.is_zero() { Duration::from_millis(1) } else { left }) {
-                Ok(v) => me.queue.push_back(v),
+                Ok(v) => {
+                    let eof = v.1.is_empty();
+                    me.queue.push_back(v);
+                    if eof { break; }
+                }
                 Err(_) => break,
             }
         }
@@ -922,6 +928,11 @@ impl Iterator for PrefetchSource {
             };
 
             match got {
+                Some((ep, b)) if ep == self.epoch && b.is_empty() => {
+                    // 有的适配器会多次查询结尾。保留标记直到 seek 清空队列。
+                    self.queue.push_front((ep, b));
+                    return None;
+                }
                 Some((ep, b)) if ep == self.epoch => {
                     if let Some(since) = self.starve_since.take() {
                         log_line(&format!(
@@ -6953,6 +6964,31 @@ fn load_remote_inner(
 mod tests {
     use super::*;
     use crate::srchost::{ChainItem, ChainPayload};
+
+    #[test]
+    fn seek_after_decoder_reached_eof_while_audio_still_buffered() {
+        for tail in [0, 123] {
+            let samples: Vec<f32> = (0..(PF_BLOCK * 3 + tail)).map(|n| n as f32).collect();
+            let decoder = rodio::buffer::SamplesBuffer::new(1, 8_000, samples);
+            let mut source = PrefetchSource::new(decoder);
+            // 解码线程已经预读完整首，声卡还没消费完。回拖后仍能读到正确位置的样本。
+            assert_eq!(source.next(), Some(0.0));
+            source.try_seek(Duration::from_millis(250)).unwrap();
+            let (epoch, block) = source.rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(epoch, 1);
+            assert_eq!(block.first(), Some(&2000.0));
+            source.queue.push_back((epoch, block));
+            // 等剩余块入队后模拟音频回调，正常曲终不应误入欠载补静音。
+            loop {
+                let item = source.rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                let eof = item.1.is_empty();
+                source.queue.push_back(item);
+                if eof { break; }
+            }
+            assert_eq!(source.by_ref().count(), PF_BLOCK * 3 + tail - 2000);
+            assert_eq!(source.next(), None);
+        }
+    }
 
     #[test]
     fn underrun_padding_keeps_last_decoded_position() {

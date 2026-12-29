@@ -2178,11 +2178,31 @@ export interface OnlineLyric {
   timing: 'words' | 'lines' | 'plain'
 }
 
+/** QQ 逐行词只给句首。用附近中文句子的字速限制长空档，避免把整段间奏都算作演唱。 */
+function estimateQqLines(lines: LyricsDoc['lines']) {
+  const rows = lines.map((line, i) => {
+    const text = lyricName(line.text)
+    const chars = /^\p{Script=Han}+$/u.test(text) ? Array.from(text).length : 0
+    const gap = (lines[i + 1]?.time ?? 0) - line.time
+    return { chars, gap, pace: chars >= 4 ? gap / chars : 0 }
+  })
+  rows.forEach(({ chars, gap }, i) => {
+    if (!chars || gap < 2) return
+    const nearby = rows.slice(Math.max(0, i - 4), i + 5)
+      .filter(row => row !== rows[i] && row.pace >= 0.12 && row.pace <= 0.65)
+      .map(row => row.pace).sort((a, b) => a - b)
+    const pace = nearby.length >= 3 ? nearby[Math.floor(nearby.length / 2)] : 0.34
+    const span = Math.max(1.5, chars * pace)
+    if (gap > span * 1.3) lines[i].estimatedDuration = span
+  })
+}
+
 export function readOnlineLyric(text: string, sourceId: string, exact: boolean): OnlineLyric | null {
   if (typeof text !== 'string' || !text.trim()) return null
   const lines = parseLrc(text)
   const source = platformOfTrackId(sourceId)
   const timing = lines.some(l => l.words?.length) ? 'words' : lines.length ? 'lines' : 'plain'
+  if (source === 'tx' && timing === 'lines') estimateQqLines(lines)
   return {
     text, exact, sourceId, timing,
     doc: {
@@ -2212,20 +2232,29 @@ export function alignedLyrics(base: OnlineLyric | null, candidate: OnlineLyric, 
   const last = lines[lines.length - 1]
   if (last.time > duration + 1 || lines.some(l => l.words?.some(w => (w.end ?? w.start) > duration + 1))) return false
   if (!base || base.timing === 'plain' || candidate.timing !== 'words') return true
-  const anchors = new Map<string, number>()
-  for (const line of base.doc.lines) {
-    const key = lyricName(line.text)
-    if (key.length >= 3) anchors.set(key, anchors.has(key) ? -1 : line.time)
+  // 副歌重复时按出现次序配对。次数不一致时不猜哪一句被合并了。
+  const anchors = (rows: LyricsDoc['lines']) => {
+    const times = new Map<string, number[]>()
+    for (const row of rows) {
+      const key = lyricName(row.text)
+      if (key.length < 2) continue
+      const list = times.get(key)
+      if (list) list.push(row.time)
+      else times.set(key, [row.time])
+    }
+    return times
   }
-  let close = 0
-  let far = 0
-  for (const line of lines) {
-    const at = anchors.get(lyricName(line.text))
-    if (at == null || at < 0) continue
-    if (Math.abs(at - line.time) > 1.5) far++
-    else close++
+  const original = anchors(base.doc.lines)
+  const gaps: number[] = []
+  for (const [text, times] of anchors(lines)) {
+    const at = original.get(text)
+    if (!at || at.length !== times.length) continue
+    times.forEach((time, i) => gaps.push(Math.abs(time - at[i])))
   }
-  return far < 2 || close > far
+  if (gaps.length < 2 && Math.min(base.doc.lines.length, lines.length) >= 5) return false
+  if (!gaps.length) return true
+  gaps.sort((a, b) => a - b)
+  return gaps[Math.floor(gaps.length / 2)] <= 0.55
 }
 
 interface LyricOptions {

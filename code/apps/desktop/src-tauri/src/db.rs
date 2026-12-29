@@ -746,10 +746,10 @@ pub fn get_all_tracks(db: &Db) -> Result<Vec<LocalTrack>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn write_test_wav(path: &Path, rate: u32, seconds: u32) {
+    pub(crate) fn write_test_wav(path: &Path, rate: u32, seconds: u32) {
         let data_len = rate * seconds * 2;
         let mut buf = Vec::new();
         buf.extend_from_slice(b"RIFF");

@@ -40,6 +40,7 @@ import { Spectrum } from './Spectrum'
 import { SpectrumSheet } from './SpectrumSheet'
 import { SleepSheet } from './SleepSheet'
 import { LYRICS_LOOKS, lyricsLookName, useLyricsLook } from '../lib/lyricsLook'
+import { MAX_LEAD_MS } from '../lib/lyricTiming'
 import { FX_PRESETS, fxSummary, setFxPreset, useAudioFx } from '../lib/audioFx'
 import { coverInfo, effectiveSong, qualityChoicesFor, qualityLabel } from '../lib/online'
 import { dlLabel, toLrcText, useDownloads } from '../lib/DownloadsProvider'
@@ -359,6 +360,11 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
   const vinylView = specRing ? true : vinyl
   const favs = useFavs()
   const [moreOpen, setMoreOpen] = useState(false)
+  const [timingOpen, setTimingOpen] = useState(false)
+  const timed = (p.lyrics?.lines[0]?.time ?? -1) >= 0
+  const timingLabel = p.lyricLead === 0 ? '原始时间'
+    : (p.lyricLead > 0 ? '提前 ' : '延后 ') + (Math.abs(p.lyricLead) / 1000).toFixed(1) + ' 秒'
+  useEffect(() => { setTimingOpen(false) }, [t?.id, open])
   /*
    * 手机上的音质弹层。
    *
@@ -1537,6 +1543,10 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
       onSelect: hasFloat ? toggleFloat : onToggleLyrics,
     },
     {
+      id: 'timing', label: '调整歌词时间', disabled: !timed,
+      icon: <IconLyric width={13} height={13} />, onSelect: () => setTimingOpen(true),
+    },
+    {
       id: 'full', label: full ? '退出全屏' : '全屏',
       icon: <IconFullscreen width={13} height={13} />, onSelect: () => void toggleFull(),
     },
@@ -2557,6 +2567,12 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                 {/* 歌词对齐：三个图标（居左 / 居中 / 居右），摆在歌词区右下角 */}
                 {panel === 'lyric' && !noLyric && !foliaFx && (
                   <div className="imm-lyrbar">
+                    {timed && (
+                      <button className="imm-tag" onClick={() => setTimingOpen(true)}
+                        aria-label="调整歌词时间" title="调整这首歌的歌词时间">
+                        {p.lyricLead ? timingLabel : '歌词时间'}
+                      </button>
+                    )}
                     <div className="imm-align" role="group" aria-label="歌词对齐">
                       {LYRIC_ALIGN_LIST.map(a => (
                         <button
@@ -2663,6 +2679,10 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
             id: 'float', label: '桌面歌词', sw: true, on: floatOn, keepOpen: true,
             onClick: toggleFloat,
           }] : []),
+          {
+            id: 'timing', label: '调整歌词时间', chevron: true, disabled: !timed,
+            onClick: () => setTimingOpen(true),
+          },
           /* 状态栏歌词的开关与位置调节整块搬去设置页了（2026-11-23 用户要求）：
              它是常驻的系统级开关，和上面这些「对这一首歌做什么」不是一类。 */
           {
@@ -2701,6 +2721,21 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
           { id: 'rm', label: '从队列移除', danger: true, onClick: () => p.remove(t.id) },
         ] : []}
         onClose={() => setMoreOpen(false)}
+      />
+
+      <ActionSheet
+        open={timingOpen && !!t && timed}
+        title={'歌词时间 · ' + timingLabel}
+        sub="只对当前歌曲的这版歌词生效"
+        rows={[
+          { id: 'early', label: '提前 0.1 秒', sub: '歌词比歌声慢时使用', keepOpen: true,
+            disabled: p.lyricLead >= MAX_LEAD_MS, onClick: () => p.setLyricLead(p.lyricLead + 100) },
+          { id: 'late', label: '延后 0.1 秒', sub: '歌词比歌声快时使用', keepOpen: true,
+            disabled: p.lyricLead <= -MAX_LEAD_MS, onClick: () => p.setLyricLead(p.lyricLead - 100) },
+          { id: 'reset', label: '恢复原始时间', disabled: !p.lyricLead, keepOpen: true,
+            onClick: () => p.setLyricLead(0) },
+        ]}
+        onClose={() => setTimingOpen(false)}
       />
 
       {/* 音质选择（手机：点底部那颗「高品质」胶囊；更多面板里也有一行入口）。

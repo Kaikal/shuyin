@@ -90,6 +90,18 @@ test('QQ 音乐 QRC 文本在前，字时刻为绝对毫秒，支持 XML 和 Bas
   }
 })
 
+test('QQ 音乐兼容字符串成功码，独立可读 QRC 优先于同包的逐行歌词', async () => {
+  const api = createTxApi({ request: async req => {
+    const { param } = JSON.parse(req.body).req_1
+    assert.equal(param.songId, 123)
+    return ok({ code: '0', req_1: { code: '0', data: {
+      lyric: '[01:05.12]甲乙', qrc: base64('[65125,2000]甲(65250,250)乙(66000,1125)'),
+    } } })
+  } })
+  const result = await api.getLyric('fixture', 'fixture', { songId: '0', id: ' 123 ' })
+  assert.deepEqual(parseLrc(result.lyric), timed)
+})
+
 test('QQ 音乐无权限、非文本和异常字时间回退，保留原有翻译和转义处理', async () => {
   for (const lyric of [null, '00000000000000000000000000000000', '[65125,2000]甲(125,250)', '[1000,10]甲(1000,10)乙']) {
     const calls = []
@@ -300,6 +312,35 @@ test('完整歌名、歌手、时长或版本不匹配时，逐字和普通行�
   })
   assert.equal((await online.onlineLyric(track)).text, lineText)
   assert.equal(reads, 0)
+})
+
+test('QQ 逐行歌词按相邻字速缩短长空档的染色，原词、行首、快句和逐字不变', async t => {
+  const { online } = await setup(t, {})
+  const text = '[00:18.10]一二三四\n[00:19.30]五六七八\n[00:20.50]春夏秋冬\n[00:22.20]甲乙丙丁戊己庚\n[00:27.09]山川日月'
+  const qq = online.readOnlineLyric(text, 'online:tx:example', true)
+  assert.equal(qq.timing, 'lines')
+  assert.equal(qq.doc.plain, text)
+  const row = qq.doc.lines[3]
+  assert.equal(row.time, 22.2)
+  assert.equal(qq.doc.lines[4].time, 27.09)
+  assert.ok(Math.abs(row.estimatedDuration - 2.1) < 1e-6)
+  assert.equal(row.words, undefined)
+  assert.equal(qq.doc.lines[1].estimatedDuration, undefined)
+  assert.equal(online.readOnlineLyric(text, 'online:wy:example', true).doc.lines[3].estimatedDuration, undefined)
+  assert.deepEqual(online.readOnlineLyric(wordText, 'online:tx:example', true).doc.lines, parseLrc(wordText))
+})
+
+test('副歌重复时对齐每次出现的时刻，拒绝整体慢半拍以上和完全不相干的逐字歌词', async t => {
+  const { online } = await setup(t, {})
+  const rows = (delay, text, words) => Array.from({ length: 6 }, (_, i) => {
+    const stamp = '00:' + (10 + 4 * i + delay).toFixed(2)
+    return '[' + stamp + ']' + (words ? '<' + stamp + '>' : '') + text
+  }).join('\n')
+  const base = online.readOnlineLyric(rows(0, '重复句', false), 'online:tx:test', true)
+  for (const [delta, text, valid] of [[-.27, '重复句', true], [.8, '重复句', false], [0, '另一版', false]]) {
+    const other = online.readOnlineLyric(rows(delta, text, true), 'online:wy:test', false)
+    assert.equal(online.alignedLyrics(base, other, 200), valid)
+  }
 })
 
 test('两个相同句子的时刻明显冲突时拒绝跨平台逐字替换', async t => {

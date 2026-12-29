@@ -1,6 +1,108 @@
 # 疏音项目交接
 
-## 最新交接 · 四平台逐字歌词与版本匹配（本地开发和回归已完成）
+**新会话从这里开始**　灵动岛封面唤起主窗口、Windows 任务栏右键控制已完成开发和本地回归，前一轮 QQ 歌词和灵动岛跳播改动均保留。基线 `27c76f3`，全部仍在工作区，未提交、发布或替换安装包。
+
+## 最新交接 · 灵动岛封面与 Windows 任务栏播放控制
+
+### 1. 当前总目标与验收标准
+
+点击桌面灵动岛专辑缩略图可恢复隐藏或最小化的主窗口，Windows 任务栏右键菜单提供上一首、播放 / 暂停、下一首和显示 / 隐藏桌面歌词。应用已运行时操作不强制弹出主窗，冷启动播放能从已保存的位置开始。
+
+### 2. 已完成改动清单
+
+本节路径相对 `code/apps/desktop/`。上个会话在交接后开始的改动和本轮续接合并记录如下。
+
+- `src/components/DesktopIsland.tsx` 的封面和标题按钮直接调用 `show_main`，保留事件回退。`src-tauri/src/lib.rs` 的 `desktop_island_cover_opens_hidden_main` 用相同 WebView2 参数建窗，验证实际封面中心命中及隐藏、最小化恢复。
+- `src-tauri/Cargo.toml` 增加 Windows Shell、COM 相关特性。新增 `src-tauri/src/taskbar.rs`，用 `setup`、`register` 和 `links` 建立四个 Windows 跳转列表任务，`dispatch` 校验参数并排队，`take_taskbar_play` 仅提前取走队首播放请求，`take_taskbar_actions` 取剩余操作。`src-tauri/src/winscheme.rs` 共享 `self_exe`，复用 Windows 路径前缀处理。
+- `src-tauri/src/lib.rs` 的 `run` 接入首次启动和单实例转发，保留分享链接和正常唤起。`lyrics_open` 改为异步等待主线程建窗结果，`lyrics_hide`、`lyrics_close` 传回失败。
+- `src/lib/desktopLyrics.ts` 的 `takeTaskbarPlay`、`onTaskbarAction` 仅在 Windows 桌面启用。`src/lib/PlayerProvider.tsx` 在恢复曲目时合并主动播放请求。`src/App.tsx` 的 `handlePlayerAction` 共用队列和播放控制，`changeLyrics` 按上一次窗口操作结果串行切换歌词。
+- 新增 `tests/taskbar.test.mjs`、`src-tauri/src/taskbar/playback_test.rs`，覆盖冷启动、重复通知、非 Windows、连续开关、单实例子进程、隐藏主窗和静音播放。上述新文件未跟踪，应一并保留。
+
+### 3. 已运行验证与真实结果
+
+- 桌面目录执行 `node --experimental-strip-types --test --test-reporter=spec tests/*.test.mjs`，65 项通过。`.\node_modules\.bin\tsc.cmd -p . --noEmit` 及改为 `-p ../../packages/lx-provider` 均通过。`.\node_modules\.bin\vite.cmd build --base ./ --outDir ./src-tauri/target/taskbar-web-check` 成功，仍有混合导入和大产物警告。
+- 在 `src-tauri` 沿用 `target/recovery-check/windows-qa.ps1` 的工具链、测试清单和目标目录，设 `TAURI_CONFIG` 的 `build.frontendDist` 为 `target/taskbar-web-check`。运行 `cargo test --locked --offline --lib --features tauri/custom-protocol -- taskbar:: desktop_island ios_media:: player:: db::tests net::tests altsearch:: coverart:: history:: mac_update:: resume:: src_url_tests::`，107 通过、5 项默认忽略、24 项未选中。
+- 将上述测试程序分别以 `--ignored --exact <测试名> --nocapture` 运行，5 项全部通过。`taskbar::tests::taskbar_register_isolated_list` 成功注册并清理独立测试菜单。`taskbar::playback_test::taskbar_controls_hidden_player` 以独立标识加载真实主界面和两个静音 WAV，从 5 秒断点起播，歌词连切两次回到关闭，随后通过五次子进程启动验证暂停、下一首、上一首、开关歌词，结束时 `pending=0 restored=true lyrics=false`，主窗口始终隐藏。`desktop_island_cover_opens_hidden_main`、`desktop_island_native_window`、`desktop_island_native_seek` 通过，150% 缩放尺寸正确，静音拖至 60 秒并回拖至 30 秒后播到 30.48 秒。
+- 去掉测试专用 RUSTFLAGS，执行 `cargo build --locked --offline --bin shuyin-desktop --features tauri/custom-protocol` 成功，有 9 条既有未使用代码警告。已核对 `src-tauri/target/win-qa-build/debug/shuyin-desktop.exe` 内嵌这次的脚本、样式、灵动岛页面及原生命令。本机未安装 rustfmt，未执行自动格式化。
+
+### 4. 未完成事项与下一步第一条指令
+
+两项功能本地回归已通过。先运行 `git status --short` 保留既有改动，再根据用户新要求继续。若要做最终实机验收，在有权操作的 Windows 测试环境检查已固定图标上的右键菜单排版及鼠标实点，分别检查应用关闭、最小化和托盘状态。不要自动覆盖安装包。
+
+### 5. 关键约束与已排雷结论
+
+冷启动首次加载期间直接调用切换播放会取消加载，曾实测 `playing=false position=5.00 pending=0`。桌面歌词窗口未预建时同步创建 WebView2 曾卡在第 4 步，改成异步建窗后通过。连点两次歌词开关原本会连续打开，现已串行处理。测试程序缺默认图标资源的警告不影响断言。封面测试通过 WebView2 的命中检测及 DOM 点击执行，菜单注册与转发测试未直接操作用户已固定的图标。只用合成静音数据，未检查真实歌曲听感。保留历史未提交文件及构建工具链，不推送、不触发远程构建或发布。
+
+---
+
+## 历史交接 · QQ 歌词时间与桌面灵动岛跳播
+
+### 1. 当前总目标与验收标准
+
+QQ 逐行歌词在长停顿前不持续慢染，逐字和逐行来源可辨、单曲时间可调，灵动岛松手只跳播一次且播放器实际到达目标，暂停、播放、曲尾回拖和切歌均正常。
+
+### 2. 已完成改动清单
+
+下列路径相对 `code/`，其中桌面文件相对 `code/apps/desktop/`。
+
+- `packages/lx-provider/src/platforms/tx.ts` 的 `getLyric` 兼容字符串成功码、有效数字 ID 和独立明文 QRC。保留原有降级。 `packages/core/src/index.ts` 的 `LyricLine.estimatedDuration` 只代表估计演唱时长。
+- 桌面 `src/lib/online.ts` 的 `estimateQqLines`、`readOnlineLyric` 用相邻中文句的字速限制 QQ 普通行的长空档。 `alignedLyrics` 复核跨平台重复行及偏差中位数，含离线匹配缓存。 `src/lib/smoothClock.ts` 的 `lyricProgress` 和 `src/components/FoliaLyrics.tsx` 共用估算，保留真实行首和字时间。
+- 新增 `src/lib/lyricTiming.ts` 的 `lyricTimingKey`、`withLyricLead`。 `src/lib/useLyricDisplay.ts`、`src/lib/PlayerProvider.tsx`、`src/lib/settings.ts` 按实际曲目、提供方与时间轴特征保存显示提前量。 `src/components/ImmersivePlayer.tsx` 和 `src/styles/immersive.css` 增加「歌词时间」、右键和更多菜单入口，步长 100 毫秒，范围正负 5 秒，可复原。
+- `src/components/DesktopIsland.tsx` 的 `seekTo` 按落点提交一次原生跳播。 `src/lib/islandWindow.ts` 的 `islandSeekTime`、`waitingForIslandSeek` 防旧快照回写。 `src/styles/island.css` 关闭滑轨上默认触摸手势。 `src/App.tsx`、`src/lib/musicDesk.ts` 传递队列下标并校验未装载曲目的操作归属。
+- `src-tauri/src/lib.rs` 的 `seek` 校验可选下标，`desktop_island_native_seek` 通过独立 WebView2 和真实播放器验证静音 WAV，`src-tauri/src/db.rs` 暴露测试专用 WAV 生成器。 `src-tauri/src/player.rs` 的 `PrefetchSource` 用带轮次的空块标记解码末尾，等待缓冲消费期间仍接收回拖，补整块及末尾不足一块的测试。
+- `tests/islandWindow.test.mjs`、`tests/lyricTiming.test.mjs`、`tests/online.test.mjs` 增加落点、旧帧、时间微调、估算、取词和错配用例。保留上轮新增但尚未跟踪的文件。
+
+### 3. 已运行验证与真实结果
+
+- 桌面目录 `node --experimental-strip-types --test --test-reporter=spec tests/*.test.mjs` 62 项通过。 `.\node_modules\.bin\tsc.cmd -p . --noEmit` 和同命令改为 `-p ../../packages/lx-provider` 均通过。 `.\node_modules\.bin\vite.cmd build --base ./ --outDir ./src-tauri/target/island-seek-web-check` 成功，保留混合导入、大文件警告。内存设置及模拟 React 验证连续提前、换歌、换平台、升级、重新挂载和恢复原始时间。 `git diff --check` 通过。
+- 曲尾回拖测试修复前出现 `called Result::unwrap() on an Err value: Disconnected`，修复后通过。沿用下方 Windows QA 工具链，设置 TAURI_CONFIG 的 build.frontendDist 为 `target/island-seek-web-check`。在 `src-tauri` 执行 `cargo test --locked --offline --lib --features tauri/custom-protocol -- desktop_island ios_media:: player:: db::tests net::tests`，84 通过、2 个图形测试默认忽略。移除测试专用 RUSTFLAGS 后 `cargo build --locked --offline --bin shuyin-desktop --features tauri/custom-protocol` 成功，9 条既有未使用代码警告，确认 `target/win-qa-build/debug/shuyin-desktop.exe` 内嵌本次脚本和样式文件名。
+- 单独执行上述测试程序 `--ignored --exact desktop_island_native_seek --nocapture`，本地文件和本机 HTTP Range 模拟流均通过。120 秒静音 WAV，5 秒暂停拖到 60 秒，再恢复播放回拖至 30 秒，分别继续到 30.48 和 30.49 秒。两次操作分别只收到一条跳播。回环模式由临时本机服务提供相同静音 WAV，测试环境变量 `SHUYIN_TEST_RANGE_PORT` 指向其端口，服务已关闭。图标资源警告未影响测试。指针使用合成事件，替代了指针捕获，没有操作用户主窗。
+
+### 4. 未完成事项与下一步第一条指令
+
+先执行 `git status --short` 保护现有工作区。若继续听感验收，用本次 Windows 调试版和有权使用的音频重听用户指出的句子，区分行首晚和句内染色慢，再检查真实鼠标在主窗最小化时回拖的结果。可按用户新需求继续，勿重复已完成的改动。
+
+### 5. 关键约束与已排雷结论
+
+用户反馈的「QQ音乐 · 按行估算」表示当前句是 QQ 自己的逐行词，未取得该句真实字时间。仅核对了脱敏缓存统计，未能按曲目精确定位用户所举样例。其他歌曲的时间差不能用作固定提前量。未验证 QQ 线上原始响应、原曲听感或移动端真机。禁止记录原始歌词、播放地址和凭据，不解密受保护数据。保留旧缓存和所有已有未提交改动，不替换发行包、不触发发布。
+
+---
+
+## 历史交接 · 桌面灵动岛自动隐藏、置顶与收藏
+
+### 1. 当前总目标与验收标准
+
+开启桌面灵动岛后默认在主屏工作区顶边露出 88×8 的小条，悬停平滑展开至 344×136，移开后释放下方点击区域。点图钉常驻 344×44 单行歌词，点爱心切换「我喜欢的音乐」中的收藏。以上为逻辑像素。桌面灵动岛总开关保持原偏好。
+
+### 2. 已完成改动清单
+
+基线为 `27c76f3`（1.0.8 batch8）。本轮修改 10 个已有工程文件，新增 2 个尚未跟踪的文件，另更新根目录 `HANDOFF.md`。尚未提交或发布。以下路径相对 `code/apps/desktop/`。
+
+- `src/components/DesktopIsland.tsx`、`src/components/icons.tsx`、`src/styles/island.css` 新增顶边小条、图钉和爱心，处理悬停、键盘、拖动和减弱动效。控件命中位置固定，收起时隐藏的控件不可操作。
+- `src/lib/islandWindow.ts` 的 `watchIslandBounds` 在展开时先放大原生窗口，收起时等待动画结束，折返会取消旧请求。`tests/islandWindow.test.mjs` 覆盖切换时序和连续 DPI 变化。以上两个文件为新增文件，须一并保留。
+- `src-tauri/src/lib.rs` 的 `IslandMode`、`island_bounds`、`place_island`、`desktop_island_resize`、`set_desktop_island` 实现三种窗口尺寸，Windows 用 SetWindowPos 一次调整位置和大小。新增原生几何和独立 WebView2 测试。
+- `src/App.tsx`、`src/lib/musicDesk.ts` 传递当前曲目收藏、图钉和减弱动效状态。主窗口核对曲目 ID 后复用 `toggleFav(favRecOf(t))`。`src/lib/settings.ts`、`src/lib/uiPrefs.ts`、`src/lib/backup.ts`、`src/pages/SettingsPage.tsx` 让图钉和「设置 → 界面 → 桌面灵动岛 → 鼠标移开时自动隐藏」共用可备份的偏好。
+
+### 3. 已运行验证与真实结果
+
+- 在桌面应用目录运行 `node --experimental-strip-types --test --test-reporter=spec tests/*.test.mjs` 55 项通过，`.\node_modules\.bin\tsc.cmd -p . --noEmit` 通过。Vite 以 `build --base ./ --outDir ./src-tauri/target/island-auto-hide-web-check` 构建成功，保留混合导入和大于 500 kB 的警告。
+- 使用下文的 Windows 本机工具链及测试清单，`cargo test --locked --offline --lib -- desktop_island ios_media:: player:: db::tests` 对应 76 项通过。单独使用 `--features tauri/custom-protocol` 编译并执行 `--ignored --exact desktop_island_native_window --nocapture`，1 项通过。150% 缩放下实测 132×12、516×204、516×66、516×204、132×12，窗口内外尺寸一致且保持置顶。测试程序提示图标资源未找到，不影响断言。
+- 将 TAURI_CONFIG 的 build.frontendDist 设为 `target/island-auto-hide-web-check` 并去掉测试专用 RUSTFLAGS 后，`cargo build --locked --offline --bin shuyin-desktop --features tauri/custom-protocol` 成功，保留 9 条未使用代码警告。已核对 `src-tauri/target/win-qa-build/debug/shuyin-desktop.exe` 内含本次脚本、样式、页面和命令。
+- 浏览器使用合成数据和模拟窗口桥验证动画中间帧、折返、减弱动效、拖动单次跳播、切歌、空曲目、图钉及爱心。早期快速点击曾误跳播，固定命中区域后连续六次复测通过。临时页面与服务已清理。用内存存储及模拟 React 环境另验主窗口动作、在线收藏元数据、切歌旧请求拦截、重新加载偏好及主窗取消收藏。
+
+### 4. 未完成事项与下一步第一条指令
+
+**下一步第一条指令**　先在仓库根目录运行 `git status --short`，核对并保留上述未提交改动及两个新文件，再按用户的新功能需求定位代码、修改并验证。若用户尚未说明要改哪个功能，先询问具体需求。
+
+如新需求涉及灵动岛，可在完整桌面程序中播放自有音频，实际悬停、点图钉及爱心，移开后点小条下方的其他应用，再重启核对常驻偏好与「我喜欢的音乐」。本次 Windows 原生测试只验了位置、尺寸和置顶。未实测跨应用点击、完整播放器重启或 macOS。此前四平台逐字歌词仍缺授权实测样例。
+
+### 5. 关键约束与已排雷结论
+
+本轮只涉及桌面灵动岛，未更改手机端、逐字取词或发行安装包。后续如改动灵动岛，原生与前端的三种尺寸须同步调整。不要只改透明度而保留大窗口。保留现有构建缓存、未跟踪文件和安装包，未获授权不推送或触发发布。
+
+---
+
+## 历史交接 · 四平台逐字歌词与版本匹配（本地开发和回归已完成）
 
 ### 1. 当前总目标与验收标准
 

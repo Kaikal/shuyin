@@ -54,6 +54,7 @@ const BACKUP_KEYS: string[] = [
   KEYS.lyricsWidth,
   KEYS.lyricsBg,
   KEYS.lyricsColor,
+  KEYS.desktopIslandPinned,
   KEYS.foliaFx,
   KEYS.lyricsSolo,
   KEYS.vinylView,

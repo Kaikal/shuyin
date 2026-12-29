@@ -10,6 +10,8 @@
 import { bridge } from './bridge'
 import type { LyricLine } from '@shuyin/core'
 
+const hasTaskbar = bridge.isDesktop && /Windows/i.test(navigator.userAgent)
+
 export interface LyricWindowData {
   title: string
   artist: string
@@ -236,6 +238,25 @@ export const desktopLyrics = {
   /** 托盘菜单动作 */
   onTrayAction(cb: (a: string) => void): () => void {
     return subscribe('tray://action', p => cb((p as { action: string }).action))
+  },
+
+  /** 队列恢复前单独接收「播放」，避免加载中再切换一次变成暂停。 */
+  async takeTaskbarPlay(): Promise<boolean> {
+    if (!hasTaskbar) return false
+    return bridge.invoke<boolean>('take_taskbar_play').catch(() => false)
+  },
+
+  /** 先订阅再取剩余命令，避免两者之间的点击丢失。按顺序处理连续的唤醒。 */
+  onTaskbarAction(cb: (a: string) => void): () => void {
+    if (!hasTaskbar) return () => {}
+    let pending = Promise.resolve()
+    const drain = () => {
+      pending = pending.then(async () => {
+        const actions = await bridge.invoke<string[]>('take_taskbar_actions')
+        for (const action of actions) cb(action)
+      }).catch(() => { /* 主窗口正在退出 */ })
+    }
+    return subscribe('taskbar://pending', drain, drain)
   },
 }
 

@@ -846,7 +846,8 @@ export function createTxApi(client: HttpClient): PlatformApi {
 
     async getLyric(songmid, id, raw) {
       const meta = raw as Record<string, unknown> | undefined
-      const songId = [meta?.songId, meta?.songid, meta?.id, id, songmid].find(v => /^\d+$/.test(String(v)))
+      const songId = [meta?.songId, meta?.songid, meta?.id, id, songmid]
+        .map(v => String(v ?? '').trim()).find(v => /^\d+$/.test(v) && Number(v) > 0)
       const result = await postJson(client, MUSICU, {
         comm: { format: 'json', ct: 24, cv: 0 },
         req_1: {
@@ -858,10 +859,10 @@ export function createTxApi(client: HttpClient): PlatformApi {
         },
       }, { headers: HEADERS, timeout: 2200, retry: 0 }).catch(() => null)
       const reply = result?.req_1
-      if (!result?.code && !reply?.code && reply?.data) {
+      if (Number(result?.code ?? 0) === 0 && Number(reply?.code ?? 0) === 0 && reply?.data) {
         const data = reply.data
         const body = qrcText(lyricText(data.lyric))
-        const words = wordLrc(body, 'qrc')
+        const words = wordLrc(qrcText(lyricText(data.qrc)), 'qrc') || wordLrc(body, 'qrc')
         // 有些响应在同一字段直接降为 LRC，无须再请求旧接口。
         if (words || /^\s*\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\].*\S/m.test(body)) {
           return { lyric: words || body, tlyric: qrcText(lyricText(data.trans)) }

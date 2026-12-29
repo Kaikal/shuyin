@@ -22,7 +22,7 @@ import type { LyricsDoc } from '@shuyin/core'
 import { IconRefresh } from './icons'
 import { LyricSearchForm } from './LyricSearchForm'
 import { lyricsLookDef, useLyricsLook } from '../lib/lyricsLook'
-import { indexAt, lineSpan, lyricTimingLabel, wordPosition, useLyricClock, useLyricFrames } from '../lib/smoothClock'
+import { indexAt, lineSpan, lyricProgress, lyricTimingLabel, wordPosition, useLyricClock, useLyricFrames } from '../lib/smoothClock'
 import { visualWidth } from '../lib/textFit'
 
 interface Props {
@@ -204,7 +204,7 @@ export function FoliaLyrics({ doc, loading, currentTime, playing, progress = 0, 
       // 两个字之间无需点亮下一字。半整数使上一字已唱完、下一字仍等待。
       return i < words.length && t < words[i].start ? i - 0.5 : i
     }
-    const ratio = Math.min(1, Math.max(0, (t - cur.time) / span))
+    const ratio = lyricProgress(cur, t, span)
     return Math.floor(ratio * units.length)
   }
   const activeUnit = unitAt(now)

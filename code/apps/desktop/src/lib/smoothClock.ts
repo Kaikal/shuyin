@@ -119,7 +119,10 @@ export function wordPosition(line: LyricLine, t: number, span: number): number {
 export function lyricProgress(line: LyricLine, t: number, span: number, stops?: number[]): number {
   if (line.time < 0) return 0
   const words = line.words
-  if (!words?.length) return Math.min(1, Math.max(0, (t - line.time) / span))
+  if (!words?.length) {
+    const length = Math.min(span, line.estimatedDuration ?? span)
+    return Math.min(1, Math.max(0, (t - line.time) / length))
+  }
   const pos = wordPosition(line, t, span)
   const i = Math.floor(pos)
   if (i === words.length) return 1

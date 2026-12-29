@@ -3,8 +3,39 @@ import test from 'node:test'
 import { parseLrc } from '../../../packages/core/src/index.ts'
 import { indexAt, lineSpan, lyricProgress, lyricTimingLabel, wordPosition } from '../src/lib/smoothClock.ts'
 import { displayLyrics } from '../src/lib/lyricScript.ts'
+import { clampLyricLead, lyricTimingKey, withLyricLead } from '../src/lib/lyricTiming.ts'
 
 const near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-8, actual + ' ≠ ' + expected)
+
+test('估计的演唱时长只限制逐行染色，不跨下一句，也不改变实际逐字停顿', () => {
+  const row = { time: 22.2, text: '甲乙丙丁戊己庚', estimatedDuration: 2.1 }
+  near(lyricProgress(row, 23.25, 4.89), .5)
+  assert.equal(lyricProgress(row, 25, 4.89), 1)
+  near(lyricProgress(row, 22.7, 1), .5)
+  const [words] = parseLrc('[00:01]<00:01>甲<00:05>')
+  near(lyricProgress({ ...words, estimatedDuration: 1 }, 3, 5), .5)
+})
+
+test('微调只移动显示副本，字时刻和行首一起平移，换歌、换源或升级后不沿用', () => {
+  const plain = '[00:00.10]<00:00.10>甲<00:01.20><00:02>乙<00:03>'
+  const doc = { source: 'online', provider: 'QQ音乐', plain, lines: parseLrc(plain) }
+  const early = withLyricLead(doc, 300)
+  assert.equal(early.plain, plain)
+  assert.equal(early.lines[0].time, 0)
+  assert.equal(early.lines[0].words[0].start, 0)
+  near(early.lines[0].words[0].end, .9)
+  near(early.lines[0].words[1].start, 1.7)
+  near(withLyricLead(doc, -200).lines[0].time, .3)
+  assert.equal(withLyricLead(doc, 0), doc)
+  assert.deepEqual(doc.lines, parseLrc(plain))
+  assert.equal(clampLyricLead(Infinity), 0)
+  assert.equal(clampLyricLead(-7000), -5000)
+  const key = lyricTimingKey('a', doc)
+  assert.notEqual(lyricTimingKey('b', doc), key)
+  assert.notEqual(lyricTimingKey('a', { ...doc, provider: '网易云' }), key)
+  assert.notEqual(lyricTimingKey('a', { ...doc, lines: parseLrc('[00:00.10]甲乙') }), key)
+  assert.equal(lyricTimingKey('a', { ...doc, lines: [{ time: -1, text: '甲' }] }), '')
+})
 
 test('按当前行标明时间精度，缺少末字时间时快句不越过下一行', () => {
   const plain = '[00:01]<00:01>甲<00:01.90>乙\n[00:02]下一行'

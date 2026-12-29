@@ -13,6 +13,7 @@ import {
   type LocalTrack, type LyricsDoc, type QueueState, type RepeatMode,
 } from '@shuyin/core'
 import { bridge, isAndroid, type PlayerStateSnapshot, type ScanProgressPayload, type ScanScope } from './bridge'
+import { desktopLyrics } from './desktopLyrics'
 import { toast } from './toast'
 import { lastKnownPlayerState } from './native/android'
 import { forceOnlineLyrics, loadLyrics, lyricAt } from './lyrics'
@@ -176,6 +177,8 @@ interface PlayerCtx {
   originalLyrics: LyricsDoc | null
   lyricScript: LyricScript
   setLyricScript(script: LyricScript): void
+  lyricLead: number
+  setLyricLead(ms: number): void
   lyricsLoading: boolean
   /** 重新取歌词；force=true 时强制走在线搜索；`q` 是用户手动填的歌名 / 歌手 */
   reloadLyrics(force?: boolean, q?: { title?: string; artist?: string }): void
@@ -1963,7 +1966,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                * 「播一会儿就暂停」的最后一环）。所以这一种**不受 autoResume
                * 开关门槛限制**；普通退出/重启恢复仍按 `wasPlaying && autoResume`。
                */
-              const autoplay = snapNetWait || (wasPlaying && autoResume)
+              // 任务栏冷启动时已经明确要求播放。把意图交给首次加载，避免再切换成暂停。
+              const taskbarPlay = await desktopLyrics.takeTaskbarPlay()
+              const autoplay = taskbarPlay || snapNetWait || (wasPlaying && autoResume)
               restored.current = true
               resumePos.current = pos
               /*
@@ -1976,9 +1981,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                * 真实状态一律等 `player://state` 推上来（第一帧就会到）。
                */
               setSnapshot(s => ({ ...s, position: pos, duration: dur, playing: false }))
-              // 只有时长可信（>5s）的曲目才在启动时预加载：
-              // 0 时长多半是残缺/损坏文件，开机去解码会拉出一串报错。
-              if (dur > 5) {
+              // 仅预加载时长可信的曲目。用户从任务栏主动点播放时允许尝试未知时长。
+              if (dur > 5 || taskbarPlay) {
                 /*
                  * 这里**不要**自己写 `loadedRef`：那个标记的含义是「原生侧确实拉着
                  * 这首歌的音源」，而此刻只是「发出了一次加载请求」——在线曲目还要
@@ -2790,7 +2794,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const audio = lyricAudio?.id === currentId ? lyricAudio.song : undefined
   const lyricSource = currentId && lyricSourceId(currentId, audio)
   const originalLyrics = rawLyrics?.id === lyricSource ? rawLyrics.doc : null
-  const { lyrics, lyricScript, setLyricScript } = useLyricDisplay(originalLyrics)
+  const { lyrics, lyricScript, setLyricScript, lyricLead, setLyricLead } = useLyricDisplay(originalLyrics, lyricSource)
   const lyricsLoading = fetchingLyrics || (!!originalLyrics && !lyrics)
   const curCover = currentTrack(queueState)?.cover ?? null
   curOnlineRef.current = isOnlineTrack(currentTrack(queueState))
@@ -5215,7 +5219,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     setScrubbing: (b: boolean) => { scrubRef.current = b },
     addToQueue, addManyToQueue, reorder, remove, removeTracks, clear, refreshLibrary, scan, rescan, removeTrack,
     lastError, clearError, stopPlayback, lyrics, lyricsLoading, reloadLyrics,
-    originalLyrics, lyricScript, setLyricScript,
+    originalLyrics, lyricScript, setLyricScript, lyricLead, setLyricLead,
     trackError,
     sleep, setSleep, audioGuard, setAudioGuard,
   }), [queueState, playing, duration, volume, scanning, scanProgress, library, libraryVersion, lastScanAt, lastRoots,
@@ -5227,7 +5231,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     addToQueue, addManyToQueue, reorder, remove,
     removeTracks, clear,
     refreshLibrary, scan, rescan, removeTrack, lastError, trackError, clearError, stopPlayback, lyrics, lyricsLoading, reloadLyrics,
-    originalLyrics, lyricScript, setLyricScript,
+    originalLyrics, lyricScript, setLyricScript, lyricLead, setLyricLead,
     sleep, setSleep, audioGuard, setAudioGuard])
 
   return (

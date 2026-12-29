@@ -32,7 +32,7 @@ import {
 } from '../lib/lyricsLayout'
 import { desktopLyrics } from '../lib/desktopLyrics'
 import { musicDesk } from '../lib/musicDesk'
-import { useFoliaFx, useLyricsSolo, useVinylView } from '../lib/uiPrefs'
+import { useFoliaFx, useIslandPinned, useLyricsSolo, useVinylView } from '../lib/uiPrefs'
 import { KEYS, settings } from '../lib/settings'
 import { fetchUpdate, openDownload, openLink, type UpdateInfo } from '../lib/update'
 import { UpdateDialog } from '../components/UpdateDialog'
@@ -516,6 +516,7 @@ export function SettingsPage({ deskOn, onToggleDesk, islandOn, onToggleIsland }:
   const [lyricsSolo, setLyricsSolo] = useLyricsSolo()
   const [foliaFx, setFoliaFx] = useFoliaFx()
   const [vinylView, setVinylView] = useVinylView()
+  const [islandPinned, setIslandPinned] = useIslandPinned()
   const fileRef = useRef<HTMLInputElement>(null)
 
   /* 桌面歌词的尺寸调整收在弹窗里，页面上只留一行当前值 */
@@ -1017,10 +1018,15 @@ export function SettingsPage({ deskOn, onToggleDesk, islandOn, onToggleIsland }:
       <section className="set-group" data-pane="shell" data-sec="desktop-island">
         <h3>桌面灵动岛</h3>
         <div className="set-row">
-          <span className="set-label">在主屏顶部显示歌词</span>
+          <span className="set-label">在主屏顶部显示灵动岛</span>
           <button className="toggle" role="switch" aria-label="桌面灵动岛" aria-checked={islandOn} onClick={onToggleIsland} />
         </div>
-        <p className="set-sub">悬停展开播放控制，点击封面或歌词回到主窗口。可与桌面歌词同时开启。</p>
+        <div className="set-row">
+          <span className="set-label">鼠标移开时自动隐藏</span>
+          <button className="toggle" role="switch" aria-label="灵动岛自动隐藏"
+            aria-checked={!islandPinned} onClick={() => setIslandPinned(!islandPinned)} />
+        </div>
+        <p className="set-sub">鼠标移到顶边的小条上即可展开。点击图钉可常驻单行歌词，点击爱心可收藏当前歌曲。点击封面或歌词回到主窗口。</p>
       </section>
 
       <section className="set-group" data-pane="shell" data-sec="desk">

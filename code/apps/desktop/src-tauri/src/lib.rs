@@ -13,7 +13,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.8.batch8";
+pub const BUILD_TAG: &str = "1.0.8.batch9";
 /// 原生侧跨平台兜底取链（后台 relay / 预取 / 同曲换源共用）
 pub mod altsearch;
 /// 封面小图（原生接歌时给系统卡补封面）
@@ -42,6 +42,8 @@ pub mod wallpaper;
 /// Windows 端分享链接协议注册（`shuyin://song?…`，见模块顶部注释）
 #[cfg(windows)]
 pub mod winscheme;
+#[cfg(windows)]
+mod taskbar;
 #[cfg(not(windows))]
 pub(crate) mod wallpaper {
     /// 非 Windows 占位：壁纸嵌入依赖 Win32 WorkerW（详见 wallpaper.rs），
@@ -3030,7 +3032,11 @@ fn stop(player: State<'_, Player>) {
 }
 
 #[tauri::command]
-fn seek(player: State<'_, Player>, position_secs: f64) {
+fn seek(player: State<'_, Player>, position_secs: f64, expected_index: Option<i64>) -> Result<(), String> {
+    // 独立窗口松手与命令抵达之间可能已切歌。主窗口原有调用不传下标。
+    if expected_index.is_some_and(|index| index != player.state_lite().0) {
+        return Err("曲目已切换".into());
+    }
     player.seek(position_secs);
     /*
      * 系统「正在播放」卡（iOS 锁屏）的进度得跟着走。
@@ -3046,6 +3052,7 @@ fn seek(player: State<'_, Player>, position_secs: f64) {
         let (_, playing, _, dur) = player.state_lite();
         crate::smtc::refresh_state(playing, position_secs.max(0.0), dur);
     }
+    Ok(())
 }
 
 #[tauri::command]
@@ -3521,34 +3528,58 @@ fn decorate_frameless(win: &WebviewWindow) {    let Ok(h) = win.hwnd() else { re
 #[cfg(not(windows))]
 fn decorate_frameless(_win: &WebviewWindow) {}
 
-/// 顶部灵动岛以主屏工作区为准，避开菜单栏和置顶任务栏。
 #[cfg(desktop)]
-fn island_bounds(left: i32, top: i32, width: u32, scale: f64, expanded: bool) -> (i32, i32, u32, u32) {
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum IslandMode {
+    Peek,
+    Pinned,
+    Expanded,
+}
+
+/// 三种形态在主屏工作区顶部共用一个锚点，展开时鼠标仍在窗口内。
+#[cfg(desktop)]
+fn island_bounds(left: i32, top: i32, width: u32, scale: f64, mode: IslandMode) -> (i32, i32, u32, u32) {
     let px = |v: f64| (v * scale).round() as u32;
-    let w = px(344.0).min(width);
-    let h = px(if expanded { 136.0 } else { 44.0 });
-    (left + ((width - w) / 2) as i32, top + px(6.0) as i32, w, h)
+    let (w, h) = match mode {
+        IslandMode::Peek => (88.0, 8.0),
+        IslandMode::Pinned => (344.0, 44.0),
+        IslandMode::Expanded => (344.0, 136.0),
+    };
+    let w = px(w).min(width);
+    (left + ((width - w) / 2) as i32, top, w, px(h))
 }
 
 #[cfg(desktop)]
-fn place_island(win: &WebviewWindow, expanded: bool, dpr: Option<f64>) -> Result<(), String> {
+fn place_island(win: &WebviewWindow, mode: IslandMode, dpr: Option<f64>) -> Result<(), String> {
     let monitor = win.primary_monitor().map_err(|e| e.to_string())?
         .ok_or_else(|| "无法取得主屏幕".to_owned())?;
     let area = monitor.work_area();
     let scale = dpr.filter(|v| (0.5..=8.0).contains(v)).unwrap_or(monitor.scale_factor());
-    let (x, y, w, h) = island_bounds(area.position.x, area.position.y, area.size.width, scale, expanded);
-    // 收起时原生窗口一起缩小，透明区域不会挡住下面的应用。
-    win.set_size(tauri::PhysicalSize::new(w, h)).map_err(|e| e.to_string())?;
-    win.set_position(tauri::PhysicalPosition::new(x, y)).map_err(|e| e.to_string())
+    let (x, y, w, h) = island_bounds(area.position.x, area.position.y, area.size.width, scale, mode);
+    // Windows 一次提交大小和位置，避免窄条先跳到左边、再回到中央，且不抢焦点。
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
+        let hwnd = desk_hwnd(win).ok_or("无法取得灵动岛窗口")?;
+        unsafe {
+            SetWindowPos(hwnd, None, x, y, w as i32, h as i32, SWP_NOACTIVATE | SWP_NOZORDER)
+        }.map_err(|e| e.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        win.set_size(tauri::PhysicalSize::new(w, h)).map_err(|e| e.to_string())?;
+        win.set_position(tauri::PhysicalPosition::new(x, y)).map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(desktop)]
 #[tauri::command]
-fn desktop_island_resize(window: WebviewWindow, expanded: bool, dpr: f64) -> Result<(), String> {
+fn desktop_island_resize(window: WebviewWindow, mode: IslandMode, dpr: f64) -> Result<(), String> {
     if window.label() != "island" {
         return Err("仅灵动岛窗口可调整尺寸".into());
     }
-    place_island(&window, expanded, Some(dpr))
+    place_island(&window, mode, Some(dpr))
 }
 
 #[cfg(desktop)]
@@ -3565,7 +3596,7 @@ fn set_desktop_island(app: &AppHandle, enabled: bool) -> Result<(), String> {
     }
     let win = WebviewWindowBuilder::new(app, "island", WebviewUrl::App("island.html".into()))
         .title("疏音 · 桌面灵动岛")
-        .inner_size(344.0, 44.0)
+        .inner_size(88.0, 8.0)
         .additional_browser_args(browser_args())
         .decorations(false)
         .transparent(true)
@@ -3579,7 +3610,7 @@ fn set_desktop_island(app: &AppHandle, enabled: bool) -> Result<(), String> {
         .visible(false)
         .build()
         .map_err(|e| e.to_string())?;
-    if let Err(e) = place_island(&win, false, None)
+    if let Err(e) = place_island(&win, IslandMode::Peek, None)
         .and_then(|_| win.show().map_err(|e| e.to_string()))
     {
         let _ = win.destroy();
@@ -3603,9 +3634,189 @@ async fn desktop_island_set(app: AppHandle, enabled: bool) -> Result<(), String>
 #[cfg(all(test, desktop))]
 #[test]
 fn desktop_island_stays_centered_when_expanded() {
-    assert_eq!(island_bounds(-1920, 40, 1920, 1.5, false), (-1218, 49, 516, 66));
-    assert_eq!(island_bounds(-1920, 40, 1920, 1.5, true), (-1218, 49, 516, 204));
-    assert_eq!(island_bounds(20, 0, 300, 1.0, false), (20, 6, 300, 44));
+    use IslandMode::*;
+    assert_eq!(island_bounds(-1920, 40, 1920, 1.5, Peek), (-1026, 40, 132, 12));
+    assert_eq!(island_bounds(-1920, 40, 1920, 1.5, Pinned), (-1218, 40, 516, 66));
+    assert_eq!(island_bounds(-1920, 40, 1920, 1.5, Expanded), (-1218, 40, 516, 204));
+    assert_eq!(island_bounds(20, 0, 300, 1.0, Pinned), (20, 0, 300, 44));
+}
+
+#[cfg(all(test, desktop))]
+#[test]
+fn desktop_island_peek_only_covers_the_handle() {
+    let mode = serde_json::from_str::<IslandMode>(r#""peek""#).unwrap();
+    assert_eq!(island_bounds(0, 0, 1920, 1.0, mode), (916, 0, 88, 8));
+    assert_eq!(island_bounds(0, 36, 1537, 1.25, mode), (713, 36, 110, 10));
+    assert_eq!(island_bounds(20, 0, 60, 1.0, mode), (20, 0, 60, 8));
+}
+
+/// 单独运行，使用隔离的应用标识，仅创建灵动岛，不加载用户曲库和偏好。
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "需要 Windows 图形桌面、WebView2 和本地前端构建"]
+fn desktop_island_native_window() {
+    use IslandMode::*;
+    let mut context = tauri::generate_context!();
+    context.config_mut().identifier = "cn.shuyin.island-test".into();
+    let app = tauri::Builder::default().any_thread().build(context).unwrap();
+    let code = app.run_return(|app, event| {
+        if !matches!(event, tauri::RunEvent::Ready) { return; }
+        set_desktop_island(app, true).unwrap();
+        let win = app.get_webview_window("island").unwrap();
+        let monitor = win.primary_monitor().unwrap().unwrap();
+        let area = monitor.work_area();
+        let scale = monitor.scale_factor();
+        for (i, mode) in [Peek, Expanded, Pinned, Expanded, Peek].into_iter().enumerate() {
+            if i != 0 {
+                desktop_island_resize(win.clone(), mode, scale).unwrap();
+            }
+            let want = island_bounds(area.position.x, area.position.y, area.size.width, scale, mode);
+            let pos = win.outer_position().unwrap();
+            let size = win.outer_size().unwrap();
+            println!("island {}x{} @ {scale}", size.width, size.height);
+            assert_eq!((pos.x, pos.y, size.width, size.height), want);
+            assert_eq!(win.inner_size().unwrap(), size);
+            assert!(win.is_always_on_top().unwrap());
+        }
+        set_desktop_island(app, false).unwrap();
+        app.exit(0);
+    });
+    assert_eq!(code, 0);
+}
+
+/// 隔离运行真实的岛窗口、IPC 和解码器，不创建主窗口，不接触用户歌单。
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "需要 Windows 桌面、音频输出及带 tauri/custom-protocol 的前端构建"]
+fn desktop_island_native_seek() {
+    use std::time::Duration;
+    let mut context = tauri::generate_context!();
+    context.config_mut().identifier = "cn.shuyin.island-seek-test".into();
+    let wav = PathBuf::from(format!("target/island-seek-{}.wav", std::process::id()));
+    let player = Player::new().unwrap();
+    // 可选的本机 Range 测试服务只提供同样的 120 秒静音 WAV。
+    let port = std::env::var("SHUYIN_TEST_RANGE_PORT").ok().and_then(|p| p.parse::<u16>().ok());
+    if let Some(port) = port {
+        player.play_url(&format!("http://127.0.0.1:{port}/silence.wav"), 3, 120.0, 5.0, false, 1).unwrap();
+    } else {
+        db::tests::write_test_wav(&wav, 44_100, 120);
+        player.play_from(wav.to_str().unwrap(), 3, 120.0, 5.0, false, 1).unwrap();
+    }
+    let app = tauri::Builder::default().any_thread().manage(player)
+        .invoke_handler(tauri::generate_handler![seek, desktop_island_resize])
+        .build(context).unwrap();
+    let code = app.run_return(|app, event| {
+        if !matches!(event, tauri::RunEvent::Ready) { return; }
+        set_desktop_island(app, true).unwrap();
+        let handle = app.clone();
+        let win = app.get_webview_window("island").unwrap();
+        std::thread::spawn(move || {
+            let player = handle.state::<Player>();
+            let mut stage = 0;
+            for _ in 0..120 {
+                std::thread::sleep(Duration::from_millis(100));
+                let snap = player.peek();
+                if snap.duration < 119.0 || snap.index != 3 { continue; }
+                let _ = handle.emit("desk://data", serde_json::json!({
+                    "key":"test", "index":3, "title":"test", "duration":120, "lines":[],
+                    "playing":snap.playing, "reducedMotion":true,
+                }));
+                let _ = handle.emit("player://state", &snap);
+                if snap.seeking { continue; }
+                match stage {
+                    0 if !snap.playing && (snap.position - 60.0).abs() < 0.5 => {
+                        stage = 1;
+                        player.resume();
+                    }
+                    1 if snap.playing && snap.position > 60.4 => stage = 2,
+                    2 if snap.playing && (30.4..32.0).contains(&snap.position) => {
+                        stage = 3;
+                        break;
+                    }
+                    _ => {}
+                }
+                if stage == 1 { continue; }
+                // 合成指针没有操作系统指针 ID，只替代捕获操作。拖动和提交跑实际组件。
+                let fraction = if stage == 0 { "0.5" } else { "0.25" };
+                let _ = win.eval(r#"(() => {
+                    const slider = document.querySelector('.di-progress')
+                    if (!slider || slider.disabled || slider.dataset.sent === 'RATIO') return
+                    slider.dispatchEvent(new PointerEvent('pointerover', {bubbles:true}))
+                    if (slider.closest('[inert]')) return
+                    slider.dataset.sent = 'RATIO'
+                    slider.setPointerCapture = () => {}
+                    const rect = slider.getBoundingClientRect()
+                    for (const [type,x] of [['pointerdown',0.1],['pointermove',0.4],['pointerup',RATIO]]) {
+                        slider.dispatchEvent(new PointerEvent(type, {
+                            bubbles:true, pointerId:1, clientX:rect.left + rect.width*x,
+                        }))
+                    }
+                })()"#.replace("RATIO", fraction));
+            }
+            println!("island seek stage={stage} position={:.2}", player.peek().position);
+            player.stop();
+            handle.exit(if stage == 3 { 0 } else { 1 });
+        });
+    });
+    if port.is_none() {
+        let _ = std::fs::remove_file(wav);
+    }
+    assert_eq!(code, 0);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "需要 Windows 桌面及带 tauri/custom-protocol 的本地前端构建"]
+fn desktop_island_cover_opens_hidden_main() {
+    let mut context = tauri::generate_context!();
+    context.config_mut().identifier = "cn.shuyin.island-cover-test".into();
+    let app = tauri::Builder::default().any_thread()
+        .invoke_handler(tauri::generate_handler![show_main, desktop_island_resize])
+        .build(context).unwrap();
+    let code = app.run_return(|app, event| {
+        if !matches!(event, tauri::RunEvent::Ready) { return; }
+        let main = WebviewWindowBuilder::new(app, "main", WebviewUrl::External("about:blank".parse().unwrap()))
+            .additional_browser_args(browser_args())
+            .title("疏音 · 窗口测试").visible(false).inner_size(320.0, 140.0).build().unwrap();
+        set_desktop_island(app, true).unwrap();
+        let win = app.get_webview_window("island").unwrap();
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            let mut restored_hidden = false;
+            let mut minimized = false;
+            for _ in 0..70 {
+                std::thread::sleep(Duration::from_millis(100));
+                if restored_hidden && !minimized {
+                    minimized = main.is_minimized().unwrap_or(false);
+                    if !minimized { continue; }
+                }
+                if main.is_visible().unwrap_or(false) && !main.is_minimized().unwrap_or(true) {
+                    if minimized {
+                        handle.exit(0);
+                        return;
+                    }
+                    restored_hidden = true;
+                    // 等唤起主窗后的异步聚焦结束，再单独验证最小化。
+                    std::thread::sleep(Duration::from_millis(150));
+                    let _ = main.minimize();
+                    continue;
+                }
+                let _ = handle.emit("desk://data", serde_json::json!({
+                    "key":"test", "index":0, "lines":[], "title":"test", "pinned":true, "reducedMotion":true,
+                    "cover":"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8'/%3E"
+                }));
+                let _ = win.eval(r#"(() => {
+                    const img = document.querySelector('.di-cover img')
+                    if (!img?.naturalWidth) return
+                    const r = img.getBoundingClientRect()
+                    const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)
+                    if (hit === img) hit.click()
+                })()"#);
+            }
+            handle.exit(1);
+        });
+    });
+    assert_eq!(code, 0);
 }
 
 /// 桌面歌词窗口：透明、无边框、置顶、不进任务栏
@@ -3663,13 +3874,14 @@ fn build_lyrics_window(app: &AppHandle) -> Result<WebviewWindow, String> {
 
 #[cfg(desktop)]
 #[tauri::command]
-fn lyrics_open(app: AppHandle) -> Result<(), String> {
-    // 建 WebView2 窗口必须回到主线程：IPC 线程没有 Win32 消息泵，
-    // WebView2 的环境创建回调永远不会触发，表现就是"点了没反应"（卡死在 build）
+async fn lyrics_open(app: AppHandle) -> Result<(), String> {
+    // 预建失败时需要创建 WebView2。先退出同步 IPC 回调，再交给主线程建窗，
+    // 否则 WebView2 的创建回调无法执行。显示成功后前端才更新歌词开关。
+    let (tx, mut rx) = tauri::async_runtime::channel(1);
     let a = app.clone();
-    app.run_on_main_thread(move || match build_lyrics_window(&a) {
-        Ok(w) => {
-            let _ = w.show();
+    app.run_on_main_thread(move || {
+        let result = build_lyrics_window(&a).and_then(|w| {
+            w.show().map_err(|e| e.to_string())?;
             let _ = w.set_focus();
             append_log(&a, "lyrics.open ok");
             // 用户主动打开 = 要操作它：顺手解锁，避免「打开后怎么点都没反应」的错觉
@@ -3682,18 +3894,19 @@ fn lyrics_open(app: AppHandle) -> Result<(), String> {
                     );
                 }
             }
-        }
-        Err(e) => append_log(&a, &format!("lyrics.open fail {e}")),
-    })
-    .map_err(|e| e.to_string())?;
-    Ok(())
+            Ok(())
+        });
+        if let Err(e) = &result { append_log(&a, &format!("lyrics.open fail {e}")); }
+        let _ = tx.try_send(result);
+    }).map_err(|e| e.to_string())?;
+    rx.recv().await.ok_or_else(|| "桌面歌词窗口操作中断".to_owned())?
 }
 
 #[cfg(desktop)]
 #[tauri::command]
 fn lyrics_hide(app: AppHandle) -> Result<(), String> {
     if let Some(w) = app.get_webview_window("lyrics") {
-        let _ = w.hide();
+        w.hide().map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -3702,10 +3915,7 @@ fn lyrics_hide(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 fn lyrics_close(app: AppHandle) -> Result<(), String> {
     // 只隐藏：窗口预建过一次，销毁后再开要走 WebView2 重建设路（容易卡）
-    if let Some(w) = app.get_webview_window("lyrics") {
-        let _ = w.hide();
-    }
-    Ok(())
+    lyrics_hide(app)
 }
 
 /// 桌面歌词是否开着（前端按钮态用）
@@ -4447,6 +4657,8 @@ pub fn run() {
     #[cfg(desktop)]
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            #[cfg(windows)]
+            if taskbar::dispatch(app, &argv) { return; }
             append_log(app, "single.instance 第二次启动，唤起主窗口");
             /* 分享链接唤起：系统会带 `--deeplink shuyin://song?…`，转交给主进程 */
             #[cfg(windows)]
@@ -4499,6 +4711,8 @@ pub fn run() {
                 append_log(&handle_for_panic, &msg);
             }));
             append_log(app.handle(), "app.start");
+            #[cfg(windows)]
+            taskbar::setup(app.handle());
 
             /*
              * iOS 冷启动「用疏音打开」：URL 是 `ios_openurl` 的观察者收着的
@@ -5360,6 +5574,10 @@ pub fn run() {
             tray_hide,
             #[cfg(desktop)]
             tray_action,
+            #[cfg(windows)]
+            taskbar::take_taskbar_actions,
+            #[cfg(windows)]
+            taskbar::take_taskbar_play,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -5387,7 +5605,10 @@ pub fn run() {
             append_log(app.handle(), &format!("winscheme.register 失败: {e}"));
         }
         /* 冷启动点分享链接：命令行参数在此，早于 WebView 就绪，落盘给前端取走 */
-        handle_deeplink_args(app.handle(), &std::env::args().collect::<Vec<_>>());
+        let argv = std::env::args().collect::<Vec<_>>();
+        if !taskbar::dispatch(app.handle(), &argv) {
+            handle_deeplink_args(app.handle(), &argv);
+        }
     }
 
     app.run(|app_handle, event| on_run_event(app_handle, event));

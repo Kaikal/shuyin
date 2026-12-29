@@ -189,6 +189,7 @@ export const KEYS = {
   lyricsLook: 'ui.lyricsLook',        // 沉浸式歌词观感（流光 / 浮名 / 群唱）
   lyricAlign: 'ui.lyricAlign',        // 播放页右栏歌词对齐（left | center | right）
   lyricScript: 'ui.lyricScript',      // 中文歌词显示为简体、繁体或原文
+  lyricLeads: 'lyrics.leads',        // 按音源及歌词版本记录提前量（毫秒）
   spectrumStyle: 'spectrum.style',     // 频谱样式（柱状 / 电平表 / 音浪 …）
   spectrumPos: 'spectrum.pos',         // 频谱摆放位置（播放条 / 四边 / 封面环绕）
   /** 手机播放页的频谱位置（封面外圈 / 页面底部 / 页面顶部）——和桌面那套位置语义不同，分开存 */
@@ -292,6 +293,7 @@ export const KEYS = {
   /** 音乐桌面：窗口是否开着 */
   deskOn: 'desk.visible',
   desktopIsland: 'desktopIsland.visible',
+  desktopIslandPinned: 'desktopIsland.pinned',
   /** 上次检查更新的时间戳（毫秒），太频繁就不查了 */
   updateLastAt: 'update.lastAt',
   /** 用户点过「以后再说」的那个版本，同一个版本不再弹 */

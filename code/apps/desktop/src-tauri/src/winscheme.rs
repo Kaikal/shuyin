@@ -67,7 +67,7 @@ pub fn register() -> Result<(), String> {
 /// （2026-12-27 实查：注册表里正是 `"\\?\D:\Shuyin\shuyin-desktop.exe" --deeplink "%1"`）。
 /// `env::current_exe()` 本身已经是绝对路径，只需要把可能带上的 `\\?\`
 /// 前缀剥掉（`\\?\UNC\server\share` 还原成 `\\server\share`）。
-fn self_exe() -> Result<PathBuf, String> {
+pub(crate) fn self_exe() -> Result<PathBuf, String> {
     let exe = env::current_exe().map_err(|e| format!("取进程 exe 路径失败: {e}"))?;
     Ok(strip_verbatim(exe))
 }

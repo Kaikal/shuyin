@@ -37,6 +37,10 @@ export const IconSearch = wrap(<><circle cx="7.5" cy="7.5" r="4.7" /><path d="M1
 export const IconSettings = wrap(<><circle cx="8" cy="8" r="2.4" /><path d="M8 1.8v1.6M8 12.6v1.6M2.8 8H1.2M14.8 8h-1.6M4.2 4.2 3 3M13 13l-1.2-1.2M11.8 4.2 13 3M3 13l1.2-1.2" /></>, '0 0 16 16')
 export const IconMusicNote = wrap(<><path d="M6 12.5V4l7-1.4v8.6" /><circle cx="3.8" cy="13" r="2.2" /><circle cx="10.8" cy="11.6" r="2.2" /></>, '0 0 16 16')
 export const IconClose = wrap(<path d="M3.4 3.4 10.6 10.6M10.6 3.4 3.4 10.6" />, '0 0 14 14')
+export const IconPin = wrap(
+  <><path d="M5 2.5h8M6 2.5l-.6 5.2-2.2 2.4v1h11.6v-1l-2.2-2.4-.6-5.2Z" /><path d="M9 11.1v5" /></>,
+  '0 0 18 18',
+)
 export const IconGrip = wrap(<g fill="currentColor" stroke="none"><circle cx="5" cy="3.6" r="1" /><circle cx="9" cy="3.6" r="1" /><circle cx="5" cy="7" r="1" /><circle cx="9" cy="7" r="1" /><circle cx="5" cy="10.4" r="1" /><circle cx="9" cy="10.4" r="1" /></g>, '0 0 14 14')
 export const IconPlus = wrap(<path d="M9 3.2v11.6M3.2 9h11.6" />, '0 0 18 18')
 /** 行尾「更多」：触摸屏上用来替代右键菜单 */

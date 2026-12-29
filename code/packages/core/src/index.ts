@@ -57,6 +57,8 @@ export interface LyricLine {
   time: number
   text: string
   words?: LyricWord[]
+  /** 逐行歌词的估计演唱时长（秒），仅用于染色，不改变换行或跳播时间。 */
+  estimatedDuration?: number
 }
 
 export interface LyricsDoc {

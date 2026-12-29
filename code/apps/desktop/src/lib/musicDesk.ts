@@ -10,7 +10,7 @@
  * **播放进度不走这条通道**：窗口自己订阅 Rust 的 `player://state`（每 250ms 一次），
  * 主窗口最小化、JS 被节流时进度和歌词仍然是准的。这条设计是桌面歌词验证过的。
  */
-import { bridge } from './bridge'
+import { bridge, type PlayerStateSnapshot } from './bridge'
 import type { LyricLine } from '@shuyin/core'
 
 /** `bottom` = 当壁纸（WorkerW 嵌进桌面层，图标保留）/ `top` = 置顶（锁屏期由 Rust 用） */
@@ -19,6 +19,7 @@ export type DeskLayer = 'bottom' | 'top'
 export interface DeskData {
   /** 曲目标识，换歌时窗口用来丢弃上一首的歌词 */
   key: string
+  index: number
   title: string
   artist: string
   album: string
@@ -26,11 +27,17 @@ export interface DeskData {
   cover: string
   duration: number
   playing: boolean
+  favorite: boolean
+  pinned: boolean
+  reducedMotion: boolean
   /** 整份歌词；空数组表示没有歌词，窗口退回显示歌名 */
   lines: LyricLine[]
 }
 
 export type DeskAction = 'ready' | 'playpause' | 'prev' | 'next' | 'seek' | 'close' | 'open-main' | 'close-island'
+  | 'pin-island' | 'favorite'
+
+export type DeskState = Pick<PlayerStateSnapshot, 'playing' | 'position' | 'duration' | 'seeking' | 'index'>
 
 /** 音乐桌面、锁屏与灵动岛共用曲目信息，独立订阅播放位置。 */
 const DESK_WINDOWS = ['musicdesk', 'musiclock', 'island'] as const
@@ -77,9 +84,8 @@ export const musicDesk = {
   },
 
   /** 播放位置 / 是否在播（Rust 侧直接推，主窗口最小化也不断） */
-  onState(cb: (s: { playing: boolean; position: number; duration: number }) => void): () => void {
-    return subscribe('player://state', p =>
-      cb(p as { playing: boolean; position: number; duration: number }))
+  onState(cb: (s: DeskState) => void): () => void {
+    return subscribe('player://state', p => cb(p as DeskState))
   },
 
   /** 窗口里的按钮 → 主窗口执行 */
