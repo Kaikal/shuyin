@@ -2669,6 +2669,8 @@ impl Player {
                             s.play();
                             *sh.started_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                             sh.playing.store(true, Ordering::SeqCst);
+                            // 暂停会使旧预取任务失效，锁屏恢复后要重新检查队头有效期。
+                            spawn_ahead(&sh, &tx_self);
                         } else {
                             /*
                              * 没有可放的 sink：不能把 AudioUnit 空转着。
@@ -3866,7 +3868,7 @@ impl Player {
     /// 「点了下一曲，没有下一曲，歌还停了」——卡在 68.8 秒一动不动。
     pub fn native_next(&self) -> bool {
         self.shared.cancel_recovery();
-        relay_next(&self.shared, &self.tx)
+        relay_next_with_intent(&self.shared, &self.tx, true)
     }
 
     /// 原生自己接上一首。同 [`Player::native_next`]，方向反过来。
@@ -4475,7 +4477,9 @@ fn ready_src(sh: &Shared, index: usize) -> Option<(TrackSrc, f64)> {
                 _ => None,
             };
             if let Some(s) = src {
-                q.remove(pos);
+                // 锁屏手动切到表内的歌也算消费，后续预取从新曲目起算。
+                q.drain(..=pos);
+                sh.pf_base.store(index, Ordering::SeqCst);
                 return Some((s, it.duration));
             }
         }
@@ -4975,7 +4979,12 @@ fn chain_has_pending(
 /// 返回 true = 已经安排上了（同步放本地文件，或起了取链线程），调用方不要再置
 /// `ended`；返回 false = 接不上（没有原料 / 没有宿主），退回老路等前端醒来。
 fn relay_next(sh: &Arc<Shared>, tx: &Sender<Cmd>) -> bool {
-    let ok = relay_dir(sh, tx, 0, Dir::Next, true, false);
+    // 曲终时旧输出已停。不提前切卡，也不套用锁屏手动下一首的单次补试限制。
+    relay_next_with_intent(sh, tx, false)
+}
+
+fn relay_next_with_intent(sh: &Arc<Shared>, tx: &Sender<Cmd>, manual: bool) -> bool {
+    let ok = relay_dir(sh, tx, 0, Dir::Next, manual, false);
     if !ok {
         /* 没安排上：挂起目标作废，下一轮从引擎真实下标重新算 */
         sh.relay_target.store(usize::MAX, Ordering::SeqCst);
@@ -5557,7 +5566,10 @@ fn relay_dir(
         Dir::Next => next_chain_item(chain, from),
         Dir::Prev => prev_chain_item(chain, from),
     };
-    let (scripts, cookies, item) = {
+    let mut from = cur;
+    let mut tries = tries;
+    let ticket = sh.recovery_ticket();
+    let (scripts, cookies, item, ready, local, raw) = loop {
         let Ok(chain) = sh.chain.lock() else { return false };
         /*
          * `same` = 重试**这一首**而不是下一首。
@@ -5569,7 +5581,7 @@ fn relay_dir(
         let it = if same {
             chain.items.iter().find(|i| i.index == cur).cloned()
         } else {
-            step(&chain, cur)
+            step(&chain, from)
         };
         let Some(item) = it else {
             /*
@@ -5584,7 +5596,42 @@ fn relay_dir(
             return false;
         };
 
-        (chain.scripts.clone(), chain.cookies.clone(), item)
+        let can_resolve = !chain.scripts.is_empty() && sh.host.get().is_some();
+        drop(chain);
+        // 锁屏时没有前端消费 ended。缺原料也先查预取和磁盘，再按实际队列顺序
+        // 找后续可用项。重试同曲、手动换曲和断网等待都保留原有目标。
+        let ready = ready_src(sh, item.index);
+        let local = if ready.is_none() {
+            item.path.clone()
+                .filter(|p| !p.is_empty() && std::path::Path::new(p).is_file())
+                .or_else(|| {
+                    if item.id.is_empty() { return None; }
+                    APP.get().and_then(|app| crate::cache_lookup_any(app, &item.id))
+                })
+        } else {
+            None
+        };
+        let raw = if can_resolve && ready.is_none() && local.is_none() {
+            raw_for(&item)
+        } else {
+            None
+        };
+        if sh.recovery_ticket() != ticket {
+            return false;
+        }
+        if ready.is_none() && local.is_none() && raw.is_none() {
+            if same || announce || tries >= RELAY_SKIP_MAX || item.index == cur {
+                return false;
+            }
+            from = item.index;
+            tries += 1;
+            continue;
+        }
+        let Ok(chain) = sh.chain.lock() else { return false };
+        if !chain_has_pending(&chain.items, item.index, &item.id) {
+            return false;
+        }
+        break (chain.scripts.clone(), chain.cookies.clone(), item, ready, local, raw);
     };
 
     /*
@@ -5618,7 +5665,7 @@ fn relay_dir(
      * 两条都是「点下去就换」，把锁屏上下曲从 1~9 秒的等待变成一瞬间
      * （2026-12-06 实报：点了迟迟不换歌，像没点成功）。
      */
-    if let Some((src, dur)) = ready_src(sh, item.index) {
+    if let Some((src, dur)) = ready {
         /*
          * 卡上的歌名**立刻**换成目标曲（用户 2026-12-06：「点上一曲下一曲延时有点高，
          * 不能点了立马切换歌曲信息，就会让人误以为没点成功」）。`mark_pending`
@@ -5655,17 +5702,6 @@ fn relay_dir(
     // 前端递过来的 `path` 只是「递表那一刻」的快照。整张歌单只递一次之后，
     // 之后播着播着才缓存好的歌这里并不知道——所以 `path` 空的时候再问一次磁盘
     // （`cache_lookup_any`）。断网时这一步就是「还能不能接着放」的分界线。
-    let local = item
-        .path
-        .clone()
-        /* 文件得真在：清过缓存 / 用户删了歌，这条路径就是个死地址，别拿去播 */
-        .filter(|p| !p.is_empty() && std::path::Path::new(p).is_file())
-        .or_else(|| {
-            if item.id.is_empty() {
-                return None;
-            }
-            APP.get().and_then(|app| crate::cache_lookup_any(app, &item.id))
-        });
     if let Some(p) = local {
         /* 卡要提前换，旧歌就得同步停（同 ready 那条，见 `HaltForSwitch`） */
         if announce {
@@ -5727,10 +5763,7 @@ fn relay_dir(
      * 平台原始对象存的是「原样 JSON 文本」（`RawValue`），这里只解析这一首。
      * 整张歌单几千首要是都展开成 Value 树，内存能吃掉几十 MB。
      */
-    let Some(raw) = raw_for(&item) else {
-        log_line(&format!("relay 原料解析失败 idx={}", item.index));
-        return false;
-    };
+    let Some(raw) = raw else { return false };
     let Some(host) = sh.host.get().cloned() else { return false };
     if scripts.is_empty() {
         return false;
@@ -6420,14 +6453,45 @@ fn relay_retry_later(sh: Arc<Shared>, tx: Sender<Cmd>, same: bool) {
     });
 }
 
-/// 把探活通过的下一首放进预告表（已有同下标就不重复塞）。
-fn ahead_push(sh: &Shared, item: &crate::srchost::ChainItem, url: String, dur: f64) {
-    let Ok(mut q) = sh.prefetch.lock() else { return };
-    if q.iter().any(|p| p.index == item.index) {
-        return;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AheadPlan {
+    AppendAfter(usize),
+    Refresh { index: usize, original: Instant },
+}
+
+/// 锁屏后 WebView 不再补表。即使队列够长，队头直链也可能在本曲结束前过期。
+fn ahead_plan(sh: &Shared, cur: usize) -> Option<AheadPlan> {
+    let duration = *sh.duration.lock().ok()?;
+    let remaining = (duration - current_position(sh)).max(0.0);
+    let q = sh.prefetch.lock().ok()?;
+    if let Some(head) = q.front() {
+        // 留出切歌时的网络余量，长音频避免刚换完地址就再次刷新。
+        let needed = (remaining + 15.0).min(PF_URL_TTL.as_secs_f64() - 60.0);
+        if head.path.as_deref().unwrap_or_default().is_empty()
+            && head.at.elapsed().as_secs_f64() + needed >= PF_URL_TTL.as_secs_f64()
+        {
+            return Some(AheadPlan::Refresh { index: head.index, original: head.at });
+        }
     }
-    log_line(&format!("ahead -> idx={} \"{}\"", item.index, item.title));
-    q.push_back(PrefetchItem {
+    if q.len() >= 2 { return None; }
+    Some(AheadPlan::AppendAfter(q.back().map_or(cur, |p| p.index)))
+}
+
+fn ahead_push(
+    sh: &Shared, ticket: RecoveryTicket, plan: AheadPlan,
+    item: &crate::srchost::ChainItem, url: String, dur: f64,
+) {
+    // 取链期间可能重排了队列，当前曲目仍在原位，此时仅校验当前下标不够。
+    {
+        let Ok(chain) = sh.chain.lock() else { return };
+        if !chain_has_pending(&chain.items, item.index, &item.id) { return; }
+        if let AheadPlan::AppendAfter(from) = plan {
+            if next_chain_item(&chain, from).map(|it| it.index) != Some(item.index) { return; }
+        }
+    }
+    let Ok(mut q) = sh.prefetch.lock() else { return };
+    if !sh.can_recover(ticket) || !sh.playing.load(Ordering::SeqCst) { return; }
+    let next = PrefetchItem {
         index: item.index,
         id: item.id.clone(),
         path: None,
@@ -6439,7 +6503,22 @@ fn ahead_push(sh: &Shared, item: &crate::srchost::ChainItem, url: String, dur: f
         cover: item.cover.clone(),
         fav: item.fav,
         at: Instant::now(),
-    });
+    };
+    match plan {
+        AheadPlan::Refresh { index, original } => {
+            let Some(head) = q.front_mut() else { return };
+            if head.index != index || head.id != item.id || head.at != original { return; }
+            *head = next;
+        }
+        AheadPlan::AppendAfter(from) => {
+            if q.back().map_or(ticket.index, |p| p.index) != from
+                || q.iter().any(|p| p.index == item.index) { return; }
+            // 原生现场接歌后，空表仍可能记着上一次消费的下标。
+            if q.is_empty() { sh.pf_base.store(ticket.index, Ordering::SeqCst); }
+            q.push_back(next);
+        }
+    }
+    log_line(&format!("ahead -> idx={}", item.index));
 }
 
 /// 起唱之后把下一首的直链先取好（表里已经有货就不动）。
@@ -6449,7 +6528,8 @@ fn ahead_push(sh: &Shared, item: &crate::srchost::ChainItem, url: String, dur: f
 /// 质量比这里高，配额也该优先给它。
 fn spawn_ahead(sh: &Arc<Shared>, tx: &Sender<Cmd>) {
     let Some(host) = sh.host.get().cloned() else { return };
-    let cur = sh.index.load(Ordering::SeqCst);
+    let ticket = sh.recovery_ticket();
+    let cur = ticket.index;
     if cur == usize::MAX {
         return;
     }
@@ -6478,7 +6558,6 @@ fn spawn_ahead(sh: &Arc<Shared>, tx: &Sender<Cmd>) {
         /* 本首已经被探活判死的地址：下一轮取链不要再要它们 */
         let mut dead: Vec<String> = Vec::new();
         /* 表里常备几首：曲终直接接第一首，第二首是「第一首取链失败还能接着接」的余量 */
-        const AHEAD_TARGET: usize = 2;
         /*
          * 3 轮（2026-12-09 从 6 轮再改小）。
          *
@@ -6506,20 +6585,15 @@ fn spawn_ahead(sh: &Arc<Shared>, tx: &Sender<Cmd>) {
              * 「后台一直加载不出来」。这里改成滚动的：不足两首就补一首，
              * 补够两首才收工（前台补上了也直接收，不抢它的配额）。
              */
-            let have = sh2.prefetch.lock().map(|q| q.len()).unwrap_or(0);
-            if have >= AHEAD_TARGET {
-                return;
-            }
-            /* 从表尾往后接；表空就从当前这首的下一首开始 */
-            let from = sh2
-                .prefetch
-                .lock()
-                .ok()
-                .and_then(|q| q.back().map(|p| p.index))
-                .unwrap_or(cur);
+            if !sh2.can_recover(ticket) { return; }
+            let Some(plan) = ahead_plan(&sh2, cur) else { return };
             let (scripts, cookies, item) = {
                 let Ok(chain) = sh2.chain.lock() else { return };
-                let Some(item) = next_chain_item(&chain, from) else { return };
+                let target = match plan {
+                    AheadPlan::AppendAfter(from) => next_chain_item(&chain, from),
+                    AheadPlan::Refresh { index, .. } => chain.items.iter().find(|it| it.index == index).cloned(),
+                };
+                let Some(item) = target else { return };
                 (chain.scripts.clone(), chain.cookies.clone(), item)
             };
             if item.path.is_some() || item.raw.is_none() || scripts.is_empty() {
@@ -6555,7 +6629,7 @@ fn spawn_ahead(sh: &Arc<Shared>, tx: &Sender<Cmd>) {
                             if sh2.index.load(Ordering::SeqCst) != cur {
                                 return;
                             }
-                            ahead_push(&sh2, &item, alt_url, alt_dur);
+                            ahead_push(&sh2, ticket, plan, &item, alt_url, alt_dur);
                             continue;
                         }
                         Err(alt_e) => {
@@ -6634,8 +6708,7 @@ fn spawn_ahead(sh: &Arc<Shared>, tx: &Sender<Cmd>) {
                     continue;
                 }
             };
-            ahead_push(&sh2, &item, url, dur);
-            /* 补到 `AHEAD_TARGET` 首才收工：下一轮会取再往后一首 */
+            ahead_push(&sh2, ticket, plan, &item, url, dur);
             continue;
         }
         let _ = tx2; // 只借通道占位：起唱由曲终那条路负责
@@ -7694,6 +7767,117 @@ mod tests {
             items,
             looping: true,
         }
+    }
+
+    #[test]
+    fn background_refresh_replaces_only_the_expiring_head() {
+        let (p, _) = bare_player();
+        let sh = &p.shared;
+        p.set_chain(chain_payload(vec![item(5), item(2), item(3)]));
+        sh.index.store(5, Ordering::SeqCst);
+        sh.playing.store(true, Ordering::SeqCst);
+        *sh.duration.lock().unwrap() = 220.0;
+        let mut head = pf(2);
+        head.id = item(2).id;
+        head.at = Instant::now() - Duration::from_secs(450);
+        seed(sh, vec![head.clone(), pf(1)], 5);
+        let ticket = sh.recovery_ticket();
+        let plan = ahead_plan(sh, 5).unwrap();
+        assert!(matches!(plan, AheadPlan::Refresh { index: 2, .. }));
+        ahead_push(sh, ticket, plan, &item(2), "fresh".into(), 200.0);
+        assert_eq!(ahead_plan(sh, 5), None);
+        ahead_push(sh, ticket, plan, &item(2), "late".into(), 200.0);
+        assert_eq!(take_next_prefetch(sh).unwrap().url.as_deref(), Some("fresh"));
+        sh.index.store(2, Ordering::SeqCst);
+        assert_eq!(take_next_prefetch(sh).unwrap().index, 1);
+
+        // 文件不受地址寿命影响。暂停或切歌也不能写回之前的取链结果。
+        head.path = Some("local.wav".into());
+        head.url = None;
+        seed(sh, vec![head, pf(1)], 2);
+        assert_eq!(ahead_plan(sh, 2), None);
+        seed(sh, vec![], 2);
+        let ticket = sh.recovery_ticket();
+        p.pause();
+        ahead_push(sh, ticket, AheadPlan::AppendAfter(2), &item(3), "late".into(), 200.0);
+        assert!(sh.prefetch.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore = "需要音频输出，独立运行。无 WebView，仅使用静音 WAV"]
+    fn background_audio_continues_without_webview() {
+        let p = Player::new().unwrap();
+        p.set_background(true);
+        let mut files = vec![];
+        let mut items = vec![];
+        // 非单调的播放顺序，4 由预取接上，跳过缺少原料的 1，2 由原生直接接上。
+        for i in [3, 4, 1, 2] {
+            let mut it = item(i);
+            it.raw = None;
+            it.duration = 2.0;
+            if i != 1 {
+                let wav = std::env::temp_dir().join(format!("sy-bg-{}-{i}.wav", std::process::id()));
+                crate::db::tests::write_test_wav(&wav, 44_100, 2);
+                it.path = Some(wav.to_string_lossy().into_owned());
+                files.push(wav);
+            }
+            items.push(it);
+        }
+        let mut next = pf(4);
+        next.id = items[1].id.clone();
+        next.path = items[1].path.clone();
+        next.url = None;
+        next.duration = 2.0;
+        let first = items[0].path.clone().unwrap();
+        p.set_chain(chain_payload(items));
+        p.set_prefetch(vec![next], Some(3), 0);
+        p.play_from(&first, 3, 2.0, 0.0, true, 1).unwrap();
+        let mut order = vec![];
+        for _ in 0..150 {
+            std::thread::sleep(Duration::from_millis(100));
+            let s = p.peek();
+            if s.playing && s.position > 0.25 && order.last() != Some(&s.index) {
+                order.push(s.index);
+                if order.len() == 4 { break; }
+            }
+        }
+        p.stop();
+        for wav in files { let _ = std::fs::remove_file(wav); }
+        println!("native order: {order:?}");
+        assert_eq!(order, [3, 4, 2, 3]);
+    }
+
+    #[test]
+    fn background_relay_skips_unavailable_items_in_queue_order() {
+        let (p, rx) = bare_player();
+        let sh = &p.shared;
+        sh.index.store(7, Ordering::SeqCst);
+        sh.want_play.store(true, Ordering::SeqCst);
+        sh.app_bg.store(true, Ordering::SeqCst);
+        let mut missing = item(1);
+        missing.raw = None;
+        let mut local = item(2);
+        local.path = Some(std::env::current_exe().unwrap().to_string_lossy().into_owned());
+        p.set_chain(chain_payload(vec![item(7), missing, item(4), local]));
+        // 无 WebView、无脚本，前两首不可用，第三首是本地文件。只核对命令，不解码。
+        assert!(relay_next(sh, &p.tx));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Play { index: 2, autoplay: true, .. })));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn background_prefetch_follows_relay_after_the_old_queue_is_empty() {
+        let (p, _) = bare_player();
+        let sh = &p.shared;
+        sh.index.store(8, Ordering::SeqCst);
+        seed(sh, vec![pf(3)], 8);
+        assert_eq!(take_next_prefetch(sh).unwrap().index, 3);
+        // 3 播完后预取表耗尽，原生接到了 6。此后新补的 0 必须从 6 起算。
+        sh.index.store(6, Ordering::SeqCst);
+        sh.playing.store(true, Ordering::SeqCst);
+        p.set_chain(chain_payload(vec![item(8), item(3), item(6), item(0)]));
+        ahead_push(sh, sh.recovery_ticket(), ahead_plan(sh, 6).unwrap(), &item(0), "test".into(), 200.0);
+        assert_eq!(take_next_prefetch(sh).map(|p| p.index), Some(0));
     }
 
     /// 前端在线取链前点名 pending：want=true 要把暂停态一并纠正成「要播」，

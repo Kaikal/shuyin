@@ -13,7 +13,7 @@ pub mod hotkeys;
 ///
 /// 每次出**诊断包**就把这里改一下。未签名 IPA 由用户自己重签安装，版本号
 /// 又长期不动，光看界面分不出手里这份是不是刚下的——上一轮就白排查了一天。
-pub const BUILD_TAG: &str = "1.0.8.batch9";
+pub const BUILD_TAG: &str = "1.0.8.batch10";
 /// 原生侧跨平台兜底取链（后台 relay / 预取 / 同曲换源共用）
 pub mod altsearch;
 /// 封面小图（原生接歌时给系统卡补封面）
@@ -44,6 +44,8 @@ pub mod wallpaper;
 pub mod winscheme;
 #[cfg(windows)]
 mod taskbar;
+#[cfg(all(test, windows))]
+mod desktop_windows_test;
 #[cfg(not(windows))]
 pub(crate) mod wallpaper {
     /// 非 Windows 占位：壁纸嵌入依赖 Win32 WorkerW（详见 wallpaper.rs），
@@ -3619,16 +3621,25 @@ fn set_desktop_island(app: &AppHandle, enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// 先退出同步 IPC 回调，再在主线程建窗。WebView2 初始化需要消息泵继续运行。
+/// 等待窗口操作完成后再通知调用方，避免首次打开未成功却写入偏好。
 #[cfg(desktop)]
-#[tauri::command]
-async fn desktop_island_set(app: AppHandle, enabled: bool) -> Result<(), String> {
-    // WebView2 必须在主线程创建。等创建结果再更新界面和偏好，失败时不点亮开关。
+async fn on_window_thread(
+    app: AppHandle,
+    operation: impl FnOnce(&AppHandle) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
     let (tx, mut rx) = tauri::async_runtime::channel(1);
     let handle = app.clone();
     app.run_on_main_thread(move || {
-        let _ = tx.try_send(set_desktop_island(&handle, enabled));
+        let _ = tx.try_send(operation(&handle));
     }).map_err(|e| e.to_string())?;
-    rx.recv().await.ok_or_else(|| "灵动岛窗口操作中断".to_owned())?
+    rx.recv().await.ok_or_else(|| "窗口操作中断".to_owned())?
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn desktop_island_set(app: AppHandle, enabled: bool) -> Result<(), String> {
+    on_window_thread(app, move |a| set_desktop_island(a, enabled)).await
 }
 
 #[cfg(all(test, desktop))]
@@ -3838,8 +3849,7 @@ fn build_lyrics_window(app: &AppHandle) -> Result<WebviewWindow, String> {
         .maximizable(false)
         .minimizable(false)
         .focused(false)
-        // 预建窗口一律「建出来就是隐藏的」：否则启动时会在屏幕上闪一下，
-        // 用户看到的就是「开应用闪了好几个窗口然后都不见了」
+        // 定位后再显示。
         .visible(false)
         .build()
         .map_err(|e| format!("创建桌面歌词窗口失败：{e}"))?;
@@ -3875,50 +3885,45 @@ fn build_lyrics_window(app: &AppHandle) -> Result<WebviewWindow, String> {
 #[cfg(desktop)]
 #[tauri::command]
 async fn lyrics_open(app: AppHandle) -> Result<(), String> {
-    // 预建失败时需要创建 WebView2。先退出同步 IPC 回调，再交给主线程建窗，
-    // 否则 WebView2 的创建回调无法执行。显示成功后前端才更新歌词开关。
-    let (tx, mut rx) = tauri::async_runtime::channel(1);
-    let a = app.clone();
-    app.run_on_main_thread(move || {
-        let result = build_lyrics_window(&a).and_then(|w| {
-            w.show().map_err(|e| e.to_string())?;
-            let _ = w.set_focus();
-            append_log(&a, "lyrics.open ok");
-            // 用户主动打开 = 要操作它：顺手解锁，避免「打开后怎么点都没反应」的错觉
-            if let Some(st) = a.try_state::<LyricsState>() {
-                if st.locked.swap(false, Ordering::SeqCst) {
-                    let _ = w.set_ignore_cursor_events(false);
-                    let _ = a.emit(
-                        "lyrics://action",
-                        serde_json::json!({ "action": "lock", "locked": false }),
-                    );
-                }
+    on_window_thread(app, |a| {
+        let w = build_lyrics_window(a)?;
+        w.show().map_err(|e| e.to_string())?;
+        let _ = w.set_focus();
+        append_log(a, "lyrics.open ok");
+        // 主动打开时解锁，避免之前的鼠标穿透状态阻止操作。
+        if let Some(st) = a.try_state::<LyricsState>() {
+            if st.locked.swap(false, Ordering::SeqCst) {
+                let _ = w.set_ignore_cursor_events(false);
+                let _ = a.emit(
+                    "lyrics://action",
+                    serde_json::json!({ "action": "lock", "locked": false }),
+                );
             }
-            Ok(())
-        });
-        if let Err(e) = &result { append_log(&a, &format!("lyrics.open fail {e}")); }
-        let _ = tx.try_send(result);
-    }).map_err(|e| e.to_string())?;
-    rx.recv().await.ok_or_else(|| "桌面歌词窗口操作中断".to_owned())?
+        }
+        Ok(())
+    }).await
 }
 
 #[cfg(desktop)]
-#[tauri::command]
-fn lyrics_hide(app: AppHandle) -> Result<(), String> {
-    if let Some(w) = app.get_webview_window("lyrics") {
-        w.hide().map_err(|e| e.to_string())?;
+fn destroy_auxiliary(app: &AppHandle, label: &str) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window(label) {
+        w.destroy().map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
 #[cfg(desktop)]
 #[tauri::command]
-fn lyrics_close(app: AppHandle) -> Result<(), String> {
-    // 只隐藏：窗口预建过一次，销毁后再开要走 WebView2 重建设路（容易卡）
-    lyrics_hide(app)
+async fn lyrics_hide(app: AppHandle) -> Result<(), String> {
+    on_window_thread(app, |a| destroy_auxiliary(a, "lyrics")).await
 }
 
-/// 桌面歌词是否开着（前端按钮态用）
+#[cfg(desktop)]
+#[tauri::command]
+async fn lyrics_close(app: AppHandle) -> Result<(), String> {
+    lyrics_hide(app).await
+}
+
 #[cfg(desktop)]
 #[tauri::command]
 fn lyrics_visible(app: AppHandle) -> bool {
@@ -3961,17 +3966,7 @@ fn show_main(app: AppHandle) {
 
 /// 建窗口。**必须在主线程**（和桌面歌词同一个理由：IPC 线程没有消息泵）。
 ///
-/// 三个关键属性：
-///   · `always_on_bottom` —— 默认压在所有窗口下面，才谈得上「当桌面壁纸」。
-///     代价是盖住桌面图标；用户点「置顶」可以随时浮上来。
-///   · `skip_taskbar` —— 它是一块背景，不该在任务栏再占一格。
-///   · `focused(false)` —— 打开时不要从主窗口抢走焦点，否则正在打字的输入框会被打断。
-///
-/// **`always_on_bottom` / `always_on_top` 不写在 builder 上，建完再设**。
-/// 写进 builder 时 `build()` 会卡死（v0.5.5 实测：invoke 永不返回、主线程被锁住，
-/// 之后连 `lyrics_visible` 这种纯读命令都超时）。桌面歌词窗口不设这两个属性，
-/// 是这套建窗流程里唯一被线上验证过的组合——所以这里严格照抄它，
-/// 层级放到 `build()` 之后用 `set_always_on_*` 显式设（两个都要设，不能只设一个）。
+/// 先按屏幕尺寸定位隐藏窗口，显示后再用 `apply_desk_layer` 设置壁纸或置顶层级。
 #[cfg(desktop)]
 fn build_desk_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     if let Some(w) = app.get_webview_window("musicdesk") {
@@ -4012,7 +4007,7 @@ fn build_desk_window(app: &AppHandle) -> Result<WebviewWindow, String> {
 /// 音乐桌面也打开了（壁纸层的显示状态被一起改掉），两个功能绑在一起。
 /// 现在各自一个窗口，锁屏开关不影响壁纸，壁纸开关也不影响锁屏。
 ///
-/// 建窗规则照抄 `build_desk_window`（主线程建 `build()` 会死锁，所以同样放在 setup 预建）。
+/// 由异步窗口命令在用户首次进入时创建。
 #[cfg(desktop)]
 fn build_lock_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     if let Some(w) = app.get_webview_window("musiclock") {
@@ -4098,58 +4093,33 @@ fn apply_desk_layer(app: &AppHandle, layer: &str) {
 /// 完全不碰音乐桌面窗口：桌面该是壁纸就继续当壁纸（锁屏窗口全屏置顶会盖住它，
 /// 退出后露出来的还是原来的壁纸，状态没被改过）。
 #[cfg(desktop)]
-fn desk_lock_show(app: &AppHandle) {
-    match app.get_webview_window("musiclock") {
-        Some(w) => {
-            let _ = w.show();
-            let _ = w.set_always_on_top(true);
-            let _ = w.set_focus();
-            let _ = app.emit("desk://autolock", true);
-            append_log(app, "desk.lock show");
-        }
-        None => {
-            // 预建失败（极少见）：换线程补建，别在主线程上等 WebView2
-            let a = app.clone();
-            std::thread::spawn(move || match build_lock_window(&a) {
-                Ok(w) => {
-                    let _ = w.show();
-                    let _ = w.set_always_on_top(true);
-                    let _ = a.emit("desk://autolock", true);
-                    append_log(&a, "desk.lock show (rebuilt)");
-                }
-                Err(e) => append_log(&a, &format!("desk.lock fail {e}")),
-            });
-        }
-    }
-}
-
-/// 「音乐锁屏」退出：只收锁屏窗口，音乐桌面的显示状态原样保留。主线程调用。
-#[cfg(desktop)]
-fn desk_lock_hide(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("musiclock") {
-        let _ = w.set_always_on_top(false);
-        let _ = w.hide();
-    }
-    let _ = app.emit("desk://autolock", false);
-    append_log(app, "desk.lock hide");
+fn desk_lock_show(app: &AppHandle) -> Result<(), String> {
+    let w = build_lock_window(app)?;
+    w.show().map_err(|e| e.to_string())?;
+    let _ = w.set_always_on_top(true);
+    let _ = w.set_focus();
+    let _ = app.emit("desk://autolock", true);
+    append_log(app, "desk.lock show");
+    Ok(())
 }
 
 /// 进入「音乐锁屏」（用户主动：快捷键 / 设置页按钮 / 托盘）。
 #[cfg(desktop)]
 #[tauri::command]
-fn desk_lock_enter(app: AppHandle) -> Result<(), String> {
-    let a = app.clone();
-    app.run_on_main_thread(move || desk_lock_show(&a)).map_err(|e| e.to_string())?;
-    Ok(())
+async fn desk_lock_enter(app: AppHandle) -> Result<(), String> {
+    on_window_thread(app, desk_lock_show).await
 }
 
-/// 退出「音乐锁屏」：前端收到事件后按「进来前是否开着」决定收起或重新嵌回壁纸层。
+/// 退出时只释放独立的锁屏窗口，保留壁纸的层级和显示状态。
 #[cfg(desktop)]
 #[tauri::command]
-fn desk_lock_exit(app: AppHandle) -> Result<(), String> {
-    let a = app.clone();
-    app.run_on_main_thread(move || desk_lock_hide(&a)).map_err(|e| e.to_string())?;
-    Ok(())
+async fn desk_lock_exit(app: AppHandle) -> Result<(), String> {
+    on_window_thread(app, |a| {
+        destroy_auxiliary(a, "musiclock")?;
+        let _ = a.emit("desk://autolock", false);
+        append_log(a, "desk.lock hide");
+        Ok(())
+    }).await
 }
 
 /// 打开某个平台的官方登录窗（目前只有网易云）。
@@ -4176,65 +4146,23 @@ async fn platform_login(app: AppHandle, source: String) -> Result<(), String> {
     }
 }
 
-/// 打开音乐桌面。`layer` = `bottom`（嵌壁纸）/ `top`（浮在最上面）。
-///
-/// **只做 show 和层级，不建窗口**：窗口在 setup 阶段就预建好了。
-/// v0.5.5 实测过在主线程里 `build()` 会死锁——WebView2 的环境创建回调要主线程消息泵，
-/// 而我们正堵在 `recv()` 上等它，表现是「点了没反应，整个应用一起卡死」。
-/// setup 阶段建（同歌词窗 / 托盘窗）没有这个问题，顺带让「打开」秒出。
+/// 打开音乐桌面。先 show 再挂壁纸层，否则 tao 会重写 WS_CHILD，窗口盖住桌面图标。
 #[cfg(desktop)]
 #[tauri::command]
-fn musicdesk_open(app: AppHandle, layer: Option<String>) -> Result<(), String> {
-    let layer = layer.unwrap_or_else(|| "bottom".into());
-    let a = app.clone();
-    app.run_on_main_thread(move || {
-        match a.get_webview_window("musicdesk") {
-            Some(w) => {
-                /*
-                 * **先 show 再挂壁纸层**（顺序不能反）。
-                 *
-                 * tao 的 `show()` 会把窗口 flags 整体重刷：顶层窗口按 WS_POPUP + WS_VISIBLE
-                 * 重写样式。如果先 apply_desk_layer 再 show，刚设好的 WS_CHILD 就被抹掉，
-                 * 窗口变成「有父窗口的弹窗」——Z 序跑到 SHELLDLL_DefView 前面，
-                 * 把整块桌面图标盖住（双击图标自然没反应，用户看到的就是「退回老版本」）。
-                 * 两步都在同一次主线程调用里，中间不出帧，所以看不到闪。
-                 */
-                let _ = w.show();
-                apply_desk_layer(&a, &layer);
-                append_log(&a, "musicdesk.open ok");
-            }
-            None => {
-                // 极端情况（预建失败）：放到独立线程建，别在主线程上等
-                let a2 = a.clone();
-                let layer2 = layer.clone();
-                std::thread::spawn(move || match build_desk_window(&a2) {
-                    Ok(w) => {
-                        // 同 Some 分支：先 show（tao 会重刷样式），再把壁纸层压上去
-                        let _ = w.show();
-                        let a3 = a2.clone();
-                        let a4 = a3.clone();
-                        let l = layer2.clone();
-                        let _ = a3.run_on_main_thread(move || apply_desk_layer(&a4, &l));
-                        append_log(&a2, "musicdesk.rebuild ok");
-                    }
-                    Err(e) => append_log(&a2, &format!("musicdesk.rebuild fail {e}")),
-                });
-                append_log(&a, "musicdesk.open late rebuild");
-            }
-        }
-    })
-    .map_err(|e| e.to_string())?;
-    Ok(())
+async fn musicdesk_open(app: AppHandle, layer: Option<String>) -> Result<(), String> {
+    on_window_thread(app, move |a| {
+        let w = build_desk_window(a)?;
+        w.show().map_err(|e| e.to_string())?;
+        apply_desk_layer(a, layer.as_deref().unwrap_or("bottom"));
+        append_log(a, "musicdesk.open ok");
+        Ok(())
+    }).await
 }
 
 #[cfg(desktop)]
 #[tauri::command]
-fn musicdesk_close(app: AppHandle) -> Result<(), String> {
-    // 和歌词窗口一样只隐藏不销毁：销毁后重建走 WebView2 重建设路，容易卡
-    if let Some(w) = app.get_webview_window("musicdesk") {
-        let _ = w.hide();
-    }
-    Ok(())
+async fn musicdesk_close(app: AppHandle) -> Result<(), String> {
+    on_window_thread(app, |a| destroy_auxiliary(a, "musicdesk")).await
 }
 
 #[cfg(desktop)]
@@ -4276,16 +4204,15 @@ fn quit_app(app: AppHandle) {
 /* 托盘：自绘菜单窗口                                                  */
 /* ------------------------------------------------------------------ */
 
-/// 托盘菜单窗口的几何信息。
-/// 内容是前端按主题排出来的，尺寸只有前端量得准；DPR 也必须由前端报——
-/// Windows 上逻辑尺寸不等于物理像素，窗口要按物理像素开才不会糊 / 被裁。
-pub struct TrayGeom(pub Mutex<(f64, f64, f64)>);
-
-impl Default for TrayGeom {
-    fn default() -> Self {
-        Self(Mutex::new((272.0, 320.0, 1.0)))
-    }
+/// 首次右击创建隐藏菜单，等前端首次测量完再按点击坐标定位，避免高 DPI 下被裁。
+#[derive(Default)]
+struct TrayGeom {
+    size: Option<(u32, u32)>,
+    pending: Option<(f64, f64)>,
 }
+
+#[derive(Default)]
+struct TrayLayout(Mutex<TrayGeom>);
 
 /// 菜单弹出时刻：刚显示时收到的 Focused(false) 可能是系统的瞬态，不能立刻收起
 pub struct TrayShownAt(pub Mutex<Option<Instant>>);
@@ -4397,16 +4324,16 @@ fn tray_fit(app: AppHandle, w: f64, h: f64, dpr: f64) {
     if w < 60.0 || h < 60.0 {
         return;
     }
-    if let Some(st) = app.try_state::<TrayGeom>() {
-        if let Ok(mut g) = st.0.lock() {
-            *g = (w, h, dpr);
-        }
-    }
+    let size = ((w * dpr).round() as u32, (h * dpr).round() as u32);
+    let pending = app.state::<TrayLayout>().0.lock().ok().and_then(|mut g| {
+        g.size = Some(size);
+        g.pending.take()
+    });
     if let Some(win) = app.get_webview_window("tray") {
-        let _ = win.set_size(tauri::PhysicalSize::new(
-            (w * dpr).round() as u32,
-            (h * dpr).round() as u32,
-        ));
+        let _ = win.set_size(tauri::PhysicalSize::new(size.0, size.1));
+        if let Some(at) = pending {
+            present_tray_menu(&app, &win, at, size);
+        }
     }
 }
 
@@ -4458,67 +4385,70 @@ fn build_tray_window(app: &AppHandle) -> Result<WebviewWindow, String> {
 /// 在光标处弹出菜单。
 /// 托盘一般在屏幕右下，所以默认「贴在光标左上」往上长；碰到显示器边缘再夹回来。
 #[cfg(desktop)]
-fn show_tray_menu(app: &AppHandle, at: Option<(f64, f64)>) {
+fn show_tray_menu(app: &AppHandle, at: (f64, f64)) {
     let a = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        let win = match build_tray_window(&a) {
-            Ok(w) => w,
-            Err(e) => {
-                append_log(&a, &format!("tray.menu fail {e}"));
-                return;
+    // 托盘回调本身也可能在 UI 线程，先返回事件循环再创建 WebView2。
+    tauri::async_runtime::spawn(async move {
+        let result = on_window_thread(a.clone(), move |app| {
+            let win = build_tray_window(app)?;
+            let size = {
+                let state = app.state::<TrayLayout>();
+                let mut g = state.0.lock().map_err(|e| e.to_string())?;
+                if g.size.is_none() { g.pending = Some(at); }
+                g.size
+            };
+            if let Some(size) = size {
+                present_tray_menu(app, &win, at, size);
             }
-        };
-        let (w, h, dpr) = a
-            .try_state::<TrayGeom>()
-            .and_then(|s| s.0.lock().ok().map(|g| *g))
-            .unwrap_or((272.0, 320.0, 1.0));
-        let pw = (w * dpr).round() as i32;
-        let ph = (h * dpr).round() as i32;
-        let _ = win.set_size(tauri::PhysicalSize::new(pw.max(1) as u32, ph.max(1) as u32));
-
-        let cursor = at.or_else(|| win.cursor_position().ok().map(|p| (p.x, p.y)));
-        // 先显示再摆位置：隐藏窗口上的 set_position 会被随后的 show 覆盖掉
-        let _ = win.show();
-        if let Some((cx, cy)) = cursor {
-            let mon = a
-                .monitor_from_point(cx, cy)
-                .ok()
-                .flatten()
-                .or_else(|| win.current_monitor().ok().flatten());
-            /*
-             * 两个平台方向相反，不能共用一套：
-             *   Windows 托盘在屏幕右下角，面板要「贴光标往左上长」；
-             *   macOS 在顶部菜单栏，必须「往下长」——照 Windows 那套算出来的
-             *   y 是负数，窗口整个跑到屏幕外，再被边缘夹取顶到菜单栏上，
-             *   把状态栏盖住。
-             */
-            #[cfg(target_os = "macos")]
-            let (mut x, mut y) = (cx.round() as i32 - pw / 2, cy.round() as i32 + 6);
-            #[cfg(not(target_os = "macos"))]
-            let (mut x, mut y) = (cx.round() as i32 - pw + 10, cy.round() as i32 - ph - 10);
-            if let Some(m) = mon {
-                let left = m.position().x;
-                let top = m.position().y;
-                let right = left + m.size().width as i32;
-                let bottom = top + m.size().height as i32;
-                x = x.max(left + 4).min(right - pw - 4);
-                y = y.max(top + 4).min(bottom - ph - 4);
-            }
-            let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
-            append_log(
-                &a,
-                &format!("tray.menu at {x},{y} size {pw}x{ph} cursor {cx},{cy}"),
-            );
+            Ok(())
+        }).await;
+        if let Err(e) = result {
+            append_log(&a, &format!("tray.menu fail {e}"));
         }
-
-        if let Some(st) = a.try_state::<TrayShownAt>() {
-            if let Ok(mut t) = st.0.lock() {
-                *t = Some(Instant::now());
-            }
-        }
-        let _ = win.set_focus();
-        let _ = win.emit("tray://show", ());
     });
+}
+
+#[cfg(desktop)]
+fn present_tray_menu(a: &AppHandle, win: &WebviewWindow, (cx, cy): (f64, f64), size: (u32, u32)) {
+    let (pw, ph) = (size.0 as i32, size.1 as i32);
+    // 先显示再摆位置：隐藏窗口上的 set_position 会被随后的 show 覆盖掉
+    let _ = win.show();
+    let mon = a
+        .monitor_from_point(cx, cy)
+        .ok()
+        .flatten()
+        .or_else(|| win.current_monitor().ok().flatten());
+    /*
+     * 两个平台方向相反，不能共用一套：
+     *   Windows 托盘在屏幕右下角，面板要「贴光标往左上长」；
+     *   macOS 在顶部菜单栏，必须「往下长」——照 Windows 那套算出来的
+     *   y 是负数，窗口整个跑到屏幕外，再被边缘夹取顶到菜单栏上，
+     *   把状态栏盖住。
+     */
+    #[cfg(target_os = "macos")]
+    let (mut x, mut y) = (cx.round() as i32 - pw / 2, cy.round() as i32 + 6);
+    #[cfg(not(target_os = "macos"))]
+    let (mut x, mut y) = (cx.round() as i32 - pw + 10, cy.round() as i32 - ph - 10);
+    if let Some(m) = mon {
+        let left = m.position().x;
+        let top = m.position().y;
+        let right = left + m.size().width as i32;
+        let bottom = top + m.size().height as i32;
+        x = x.max(left + 4).min(right - pw - 4);
+        y = y.max(top + 4).min(bottom - ph - 4);
+    }
+    let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+    append_log(
+        a,
+        &format!("tray.menu at {x},{y} size {pw}x{ph} cursor {cx},{cy}"),
+    );
+    if let Some(st) = a.try_state::<TrayShownAt>() {
+        if let Ok(mut t) = st.0.lock() {
+            *t = Some(Instant::now());
+        }
+    }
+    let _ = win.set_focus();
+    let _ = win.emit("tray://show", ());
 }
 
 #[cfg(desktop)]
@@ -4539,7 +4469,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 button_state: MouseButtonState::Up,
                 position,
                 ..
-            } => show_tray_menu(tray.app_handle(), Some((position.x, position.y))),
+            } => show_tray_menu(tray.app_handle(), (position.x, position.y)),
             _ => {}
         });
 
@@ -4637,7 +4567,11 @@ fn do_tray_action(app: &AppHandle, id: &str) {
            独立的锁屏窗口（musiclock），不碰音乐桌面，然后广播 desk://autolock。 */
         "musiclock" => {
             let a = app.clone();
-            let _ = app.run_on_main_thread(move || desk_lock_show(&a));
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = desk_lock_enter(a.clone()).await {
+                    append_log(&a, &format!("desk.lock fail {e}"));
+                }
+            });
         }
         "quit" => {
             app.state::<QuitFlag>().0.store(true, Ordering::SeqCst);
@@ -4677,7 +4611,7 @@ pub fn run() {
         .manage(LyricsState::default())
         .manage(Boot::default())
         .manage(WindowGeo::default())
-        .manage(TrayGeom::default())
+        .manage(TrayLayout::default())
         .manage(TrayShownAt::default())
         .manage(NowMetaState::default());
 
@@ -4839,9 +4773,7 @@ pub fn run() {
             });
             } // #[cfg(desktop)] 主窗口段结束
 
-            // 先把后端状态装好，再建第二个 webview：
-            // 歌词窗口一加载就会 invoke set_volume / lyrics_is_locked，
-            // 如果 Player 还没 manage，前端会收到 "state not managed" 报错。
+            // 在主窗口恢复播放和打开辅助窗口之前注册后端状态。
             let db = crate::db::init_db(app.handle())?;
             app.manage(db);
 
@@ -4923,53 +4855,10 @@ pub fn run() {
                 }
             }
 
-            // 桌面歌词 / 托盘 / 桌面 / 锁屏窗口：全是桌面专属（移动端没有这些窗口）
+            // 这里只注册系统托盘图标。歌词、托盘菜单、壁纸和锁屏均按需创建，
+            // 已开启的功能由主窗口读到保存的偏好后恢复。
             #[cfg(desktop)]
             {
-            // 桌面歌词窗口一次性预建好（隐藏），之后只做 show/hide：
-            // WebView2 的第二个 webview 在 IPC 线程里建会卡死在环境创建上，
-            // 启动阶段建则没有问题，顺带让「打开歌词」秒出。
-            match build_lyrics_window(app.handle()) {
-                Ok(w) => {
-                    let _ = w.hide();
-                    append_log(app.handle(), "window.lyrics preload ok");
-                }
-                Err(e) => append_log(app.handle(), &format!("window.lyrics preload fail {e}")),
-            }
-
-            // 托盘菜单窗口同样预建：右击托盘要立刻出画面，现建会先闪一下空白
-            match build_tray_window(app.handle()) {
-                Ok(w) => {
-                    let _ = w.hide();
-                    append_log(app.handle(), "window.tray preload ok");
-                }
-                Err(e) => append_log(app.handle(), &format!("window.tray preload fail {e}")),
-            }
-
-            // 音乐桌面窗口同样预建（隐藏，铺满主屏）。
-            // 它比歌词窗更严重：在 IPC 线程 / 主线程回调里同步 build 会**卡死整个应用**
-            // （WebView2 环境创建回调需要主线程消息泵，v0.5.5 实测 invoke 12s 不返回、
-            // 之后所有点击全没反应）。setup 阶段建则没有问题。
-            match build_desk_window(app.handle()) {
-                Ok(w) => {
-                    let _ = w.hide();
-                    append_log(app.handle(), "window.desk preload ok");
-                }
-                Err(e) => append_log(app.handle(), &format!("window.desk preload fail {e}")),
-            }
-
-            // 音乐锁屏窗口也是独立预建窗（和音乐桌面互不干扰），
-            // 快捷键 / 托盘点下去要立刻出画面，不能现建。
-            match build_lock_window(app.handle()) {
-                Ok(w) => {
-                    let _ = w.hide();
-                    append_log(app.handle(), "window.lock preload ok");
-                }
-                Err(e) => append_log(app.handle(), &format!("window.lock preload fail {e}")),
-            }
-
-            // 状态广播线程见下面 `#[cfg(not(target_os = "android"))]` 那段——
-            // 它**不能**留在 desktop 段里：iOS 会因此完全没有播放态推送。
 
             // 调试钩子：SHUYIN_TRAY_DEMO="x,y" 启动后自动在指定屏幕坐标弹出托盘菜单，
             // 方便在没有真实鼠标操作的环境里核对样式（正常启动不会触发）
@@ -4983,7 +4872,7 @@ pub fn run() {
                             xy = (x, y);
                         }
                     }
-                    show_tray_menu(&h, Some(xy));
+                    show_tray_menu(&h, xy);
                 });
             }
 

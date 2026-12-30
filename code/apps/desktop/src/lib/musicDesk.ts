@@ -107,8 +107,7 @@ export const musicDesk = {
   },
 
   /**
-   * 主窗口用：音乐锁屏开始/结束（Rust 的 `desk_lock_show/hide` 广播）。
-   * 开始时要补推一次数据——锁屏窗口平时是藏着的，可能从没接过数据。
+   * 主窗口接收音乐锁屏的开始和结束事件，进入时向新窗口同步数据。
    */
   onAutoLock(cb: (on: boolean) => void): () => void {
     return subscribe('desk://autolock', p => cb(p === true))

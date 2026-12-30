@@ -59,6 +59,18 @@ export function earlyEnd(position: number, duration: number): boolean {
   return duration > 45 && position >= 0 && position + 15 < duration
 }
 
+/** 等下一首超时时，上一首停在曲尾的进度不能证明下一首加载成功。 */
+export function shouldRecoverLoadTimeout(
+  frame: { index: number; playing: boolean; position: number; want?: boolean; pending?: number; endReason?: 'natural' | 'sleep' },
+  target: number,
+): boolean {
+  if (frame.playing || frame.endReason === 'sleep') return false
+  // 原生暂停会撤销待播目标。Android 自然结束也会释放焦点，但仍应继续接歌。
+  if (frame.want === false && frame.endReason !== 'natural') return false
+  if (frame.pending === target || frame.index !== target) return true
+  return frame.position <= 1
+}
+
 /** Load failures may skip to the next queue item unless the failure is network-wide
  * or the user asked to remain paused. The caller handles already-failed items and
  * stops only after a full queue pass. */

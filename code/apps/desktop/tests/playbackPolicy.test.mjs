@@ -3,7 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   cacheLabel, canAdvance, canAutoSkipLoadFailure, earlyEnd, playbackIndex,
-  playbackSource, publishPrefetch, tailCatchUpIndex,
+  playbackSource, publishPrefetch, shouldRecoverLoadTimeout, tailCatchUpIndex,
 } from '../src/lib/playbackPolicy.ts'
 import {
   advance, enqueue, restoreShuffleOrder, skipNext, skipPrev, upcomingTracks,
@@ -94,6 +94,17 @@ test('连续坏源仍继续寻找下一首，只有网络故障或单曲队列�
   assert.equal(canAutoSkipLoadFailure({ network: true, restoring: false, cancelled: false, queueLength: 320, hasNext: true }), false)
   assert.equal(canAutoSkipLoadFailure({ network: false, restoring: true, cancelled: false, queueLength: 320, hasNext: true }), false)
   assert.equal(canAutoSkipLoadFailure({ network: false, restoring: false, cancelled: false, queueLength: 1, hasNext: true }), false)
+})
+
+test('自动接歌超时只采信新曲进度，尊重原生暂停与定时停止', () => {
+  const tail = { index: 3, position: 230, playing: false, want: true }
+  assert.equal(shouldRecoverLoadTimeout(tail, 4), true)
+  assert.equal(shouldRecoverLoadTimeout({ ...tail, pending: 3 }, 3), true)
+  assert.equal(shouldRecoverLoadTimeout({ ...tail, want: false, endReason: 'natural' }, 4), true)
+  assert.equal(shouldRecoverLoadTimeout({ ...tail, index: 4, position: 7 }, 4), false)
+  assert.equal(shouldRecoverLoadTimeout({ ...tail, playing: true }, 4), false)
+  assert.equal(shouldRecoverLoadTimeout({ ...tail, want: false }, 4), false)
+  assert.equal(shouldRecoverLoadTimeout({ ...tail, endReason: 'sleep' }, 4), false)
 })
 
 test('第六首取链未完成时，原生已经收到前五首', async () => {

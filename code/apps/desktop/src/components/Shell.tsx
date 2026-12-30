@@ -786,20 +786,27 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
   const [toastMsg, setToastMsg] = useState<{ text: string; undo?: () => void } | null>(null)
   /** 排序态（设计稿 07）：标题右侧「排序 / 完成」，行尾露出拖动手柄 */
   const [sorting, setSorting] = useState(false)
+  // 保留抽屉外壳做进退场。隐藏时不为整个队列创建行、封面和订阅。
+  const [keepRows, setKeepRows] = useState(false)
+  const renderRows = open || keepRows
 
   /*
    * 关掉播放队列 = 这次排序结束了，下次打开必须是干净的初始态
    * （用户 2026-11-11：「排序状态关闭队列，又打开时，排序状态应该能自动关闭」）。
    *
-   * 关闭时**推后 210ms** 再复位：抽屉退场是 200ms，当场清掉的话
+   * 等抽屉退场（手机 200ms，桌面 280ms）后再复位，当场清掉的话
    * 下滑那半截画面里手柄「啪」地消失、行跟着重排，看着像界面错了一下。
    * 打开时也复位一次兜底——万一上一次是被外部直接改 `open` 关掉的。
    */
   useEffect(() => {
-    if (open) { setSorting(false); return }
-    const t = window.setTimeout(() => setSorting(false), 210)
+    if (open) { setSorting(false); setKeepRows(true); return }
+    if (!keepRows) return
+    const t = window.setTimeout(() => {
+      setSorting(false)
+      setKeepRows(false)
+    }, phone ? 210 : 290)
     return () => window.clearTimeout(t)
-  }, [open])
+  }, [open, keepRows, phone])
   const toastTimer = useRef(0)
   const [removedTop, setRemovedTop] = useState<Map<string, number>>(new Map())
   /** 行内「⋯」/ 长按弹出的底部动作面板（和曲库长按菜单同一套形态） */
@@ -1273,7 +1280,7 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
     { id: 'rm', label: '从队列移除', danger: true, icon: <IconClose width={14} height={14} />, onSelect: () => removeAt(t.id) },
   ], [p.playList, p.addToQueue, q, favs, favToggleOf, dl, showToast, openShareFor, removeAt])
 
-  const total = q.reduce((n, t) => n + t.duration, 0)
+  const total = useMemo(() => q.reduce((n, t) => n + t.duration, 0), [q])
   const curId = cur?.id
   const favIds = favs.ids
 
@@ -1285,7 +1292,7 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
    * 「队列 / 当前曲 / 收藏 / 手机态 / 排序态」不变时**原样复用**，React 直接
    * 跳过整个子树的协调（元素引用相同就 bail out）。
    */
-  const rowsNode = useMemo(() => q.map((t, i) => {
+  const rowsNode = useMemo(() => !renderRows ? null : q.map((t, i) => {
     const isCur = curId === t.id
     const favOn = favIds.has(t.id)
     return (
@@ -1326,7 +1333,7 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
         <span className="grip" aria-hidden="true">
           {phone ? <IconGrip width={20} height={20} /> : <IconGrip />}
         </span>
-        <Cover track={t} size={28} radius={6} />
+        <Cover track={t} size={28} radius={6} lazy />
         <span className="meta">
           <span className="name">{t.title}</span>
           {/* 副标题只留歌手；时长单独一列（2026-12-26 用户要手机端显示时长） */}
@@ -1371,7 +1378,7 @@ export function QueueDrawer({ open, onClose, overPlayer = false }: {
         )}
       </div>
     )
-  }), [q, curId, phone, sorting, favIds, playAt, nextAt, favToggleOf, removeAt, applyFlip, p.reorder])
+  }), [renderRows, q, curId, phone, sorting, favIds, playAt, nextAt, favToggleOf, removeAt, applyFlip, p.reorder])
 
   const clearQueue = async () => {
     if (!q.length || !await confirm({

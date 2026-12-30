@@ -70,6 +70,24 @@ import { resyncScroll } from './lib/scrollFix'
  */
 type PlRef = { source: PlatformSource; id: string; name: string; cover?: string }
 
+/** 保留五个等宽位置，按需挂载内容。访问后保留表单、搜索结果和滚动位置。 */
+function PageSlot({ name, active, near, swipe, children }: {
+  name: Page
+  active: boolean
+  near: boolean
+  swipe: boolean
+  children: React.ReactNode
+}) {
+  const needed = active || (swipe && near)
+  const [mounted, setMounted] = useState(needed)
+  useEffect(() => { if (needed) setMounted(true) }, [needed])
+  return (
+    <section className="page-slot" data-page={name} data-near={near || undefined} data-active={active || undefined}>
+      {(needed || mounted) && children}
+    </section>
+  )
+}
+
 export function App() {
   const th = useTheme()
   /** 形态：桌面 / 平板 / 手机 / 车机（见 lib/shellMode.ts） */
@@ -179,7 +197,10 @@ export function App() {
   const pageTrack = useRef<HTMLDivElement>(null)
   const pageIdx = PAGE_ORDER.indexOf(page as (typeof PAGE_ORDER)[number])
   /** 当前页或左右相邻页：横滑时可能被露出来的两屏必须保持渲染（见 pages.css 的 content-visibility） */
-  const nearSlot = (i: number) => pageIdx >= 0 && Math.abs(i - pageIdx) <= 1
+  const slotProps = (name: Page) => ({
+    name, active: page === name, near: Math.abs(PAGE_ORDER.indexOf(name) - pageIdx) <= 1,
+    swipe: shell === 'phone' || shell === 'tablet',
+  })
   const stepBySwipe = useCallback((dir: -1 | 1) => {
     const i = PAGE_ORDER.indexOf(page as (typeof PAGE_ORDER)[number])
     const next = PAGE_ORDER[i + dir]
@@ -434,7 +455,12 @@ export function App() {
 
   const openDesk = useCallback(async (reveal = true) => {
     // 只有 WorkerW 壁纸一种形态（嵌在桌面图标后面，图标保留、Win+D 收不走）
-    await musicDesk.open('bottom')
+    try {
+      await musicDesk.open('bottom')
+    } catch {
+      toast('音乐桌面打开失败', { bad: true })
+      return
+    }
     setDeskOn(true)
     void settings.set(KEYS.deskOn, true)
     /*
@@ -449,7 +475,12 @@ export function App() {
   }, [])
 
   const closeDesk = useCallback(async () => {
-    await musicDesk.close()
+    try {
+      await musicDesk.close()
+    } catch {
+      toast('音乐桌面关闭失败', { bad: true })
+      return
+    }
     setDeskOn(false)
     void settings.set(KEYS.deskOn, false)
   }, [])
@@ -498,9 +529,7 @@ export function App() {
   }, [deskOn, lockOn, islandOn, p.current?.id, p.current?.cover, p.lyrics, p.snapshot.playing,
     p.queueState.index, favorite, pinned, th.reducedMotion, pushDesk])
 
-  /* 音乐锁屏和音乐桌面是**两件独立的事**（两个不同的窗口）：
-     进锁屏不会打开桌面，退锁屏也不会收起 / 重挂桌面。这里只负责在锁屏刚顶上来的
-     那一刻补推一份数据——锁屏窗口平时藏着，可能从没收到过 `desk://data`。 */
+  /* 音乐锁屏独立于音乐桌面。进入时推一次数据，若新窗口还没订阅，收到 ready 后再同步。 */
   useEffect(() => musicDesk.onAutoLock(on => {
     lockRef.current = on
     setLockOn(on)
@@ -1129,8 +1158,7 @@ export function App() {
        * 一下、新页才来」（用户原话：「下一个进来的没有跟上，有割裂感」）。
        * 摆成一条长条之后，位移就是这条长条的 left 偏移，两边同屏移动。
        *
-       * 五页全部常驻（原先搜索 / 广场就是常驻的，只是把「我的 / 下载 / 设置」
-       * 也改成常驻）：换页时不能卸载内容，否则搜索到一半切走再回来又得重搜。
+       * 触屏提前挂载相邻页，避免横滑时露出空白。已经看过的页面切走后保留。
        */}
       <main className="page-host" ref={pageHost}>
         <div
@@ -1142,7 +1170,7 @@ export function App() {
          * 「我的」常驻挂载（和搜索页同一套思路）：从收藏的歌单点进在线歌单详情、
          * 再返回时，歌单网格的滚动位置和本地曲库的搜索词都还在。
          */}
-        <section className="page-slot" data-page="home" data-near={nearSlot(0) ? 'true' : undefined} data-active={page === 'home' ? 'true' : undefined}>
+        <PageSlot {...slotProps('home')}>
           <div className="page-keep" hidden={!!homeDetail || !!localPl || !!homeLib || homeFav || homeHist}>
             <HomePage
               onOpenDetail={openDetail}
@@ -1192,7 +1220,7 @@ export function App() {
               />
             </div>
           )}
-        </section>
+        </PageSlot>
         {/*
          * 在线搜索**常驻挂载**，只在不可见时隐藏。
          *
@@ -1203,7 +1231,7 @@ export function App() {
          *
          * 歌单详情也是同一套：从详情返回搜索结果时，搜索页的 DOM 和状态都还在。
          */}
-        <section className="page-slot" data-page="search" data-near={nearSlot(1) ? 'true' : undefined} data-active={page === 'search' ? 'true' : undefined}>
+        <PageSlot {...slotProps('search')}>
           <div className="page-keep" hidden={!!searchDetail}>
             <SearchPage onOpenPlaylist={r => setOnlinePl({ ...r, from: 'search' })} />
           </div>
@@ -1217,13 +1245,13 @@ export function App() {
               />
             )}
           </div>
-        </section>
+        </PageSlot>
         {/*
          * 歌单广场**常驻挂载**：切去下载页再回来，翻到第 5 页的列表和滚动位置还在，
          * 不会把人打回第一屏（和在线搜索同一个理由，那一页最贵的是「翻」）。
          * 「导入歌单」是它下面的子页，从广场的按钮进，返回也回广场。
          */}
-        <section className="page-slot" data-page="playlist" data-near={nearSlot(2) ? 'true' : undefined} data-active={page === 'playlist' ? 'true' : undefined}>
+        <PageSlot {...slotProps('playlist')}>
           <div className="page-keep" hidden={plImport || !!squareDetail}>
             <PlaylistSquarePage
               active={page === 'playlist'}
@@ -1248,14 +1276,14 @@ export function App() {
               />
             </div>
           )}
-        </section>
-        <section className="page-slot" data-page="downloads" data-near={nearSlot(3) ? 'true' : undefined} data-active={page === 'downloads' ? 'true' : undefined}>
+        </PageSlot>
+        <PageSlot {...slotProps('downloads')}>
           <DownloadsPage />
-        </section>
-        <section className="page-slot" data-page="settings" data-near={nearSlot(4) ? 'true' : undefined} data-active={page === 'settings' ? 'true' : undefined}>
+        </PageSlot>
+        <PageSlot {...slotProps('settings')}>
           <SettingsPage deskOn={deskOn} onToggleDesk={toggleDesk}
             islandOn={islandOn} onToggleIsland={() => void changeIsland(!islandOn)} />
-        </section>
+        </PageSlot>
         </div>
       </main>
       {/* `idle` = 没在响就不要这条贴边光带（暂停后只剩一条极淡的虚线，像故障）。

@@ -10,6 +10,7 @@
  *
  * 数据：每次弹出（tray://show）重新向 Rust 拉一次状态；播放进度靠 player://state 实时补。
  */
+import '../styles/tray.css'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { fmtTime } from '@shuyin/core'
 import { bridge } from '../lib/bridge'

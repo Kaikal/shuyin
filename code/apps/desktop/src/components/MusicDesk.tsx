@@ -12,6 +12,7 @@
  *   · 歌词逐帧裁切高亮层，和主窗口共用播放时钟。
  *   · 控件 4 秒不动鼠标就淡出；双击背景回主窗口，Esc 收起（与播放页一致）。
  */
+import '../styles/musicdesk.css'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { indexAt, lineSpan, useLyricPaint, useLyricClock, useLyricFrames } from '../lib/smoothClock'
 import { fmtTime } from '@shuyin/core'
@@ -99,15 +100,9 @@ export function MusicDeskWindow({ lock = false }: { lock?: boolean }) {
   const hideTimer = useRef<number | null>(null)
   const fillRef = useRef<HTMLSpanElement>(null)
 
-  /* 窗口 → 数据 */
-  useEffect(() => musicDesk.onData(setData), [])
+  /* 按需建窗时主窗口可能已经推过一次。等订阅注册完再请求当前曲目。 */
+  useEffect(() => musicDesk.onData(setData, () => void musicDesk.action('ready')), [])
   useEffect(() => musicDesk.onState(s => setLive(s)), [])
-
-  /* 窗口刚起来：告诉主窗口「我准备好了」，让它把当前这首补推一次
-     （窗口创建到 WebView 就绪之间，主窗口那一推是收不到的） */
-  useEffect(() => {
-    void musicDesk.action('ready')
-  }, [])
 
   /* 时钟：对齐到下一个整秒再开始 tick，避免秒数跳得忽快忽慢 */
   useEffect(() => {

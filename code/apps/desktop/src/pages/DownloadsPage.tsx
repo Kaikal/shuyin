@@ -63,7 +63,7 @@ export function DownloadsPage() {
       <div key={t.id} className={'dlp-row' + (bad ? ' bad' : '')} data-status={t.status}>
         <div className="dlp-cover">
           {t.cover
-            ? <img src={coverUrlOf(t.cover) ?? ''} alt="" />
+            ? <img src={coverUrlOf(t.cover) ?? ''} alt="" loading="lazy" decoding="async" />
             : <span className="dlp-cover-ph">{t.kind === 'lyric' ? 'LRC' : '♪'}</span>}
         </div>
         <div className="dlp-main">

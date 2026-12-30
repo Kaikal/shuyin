@@ -35,7 +35,7 @@ import { cachedCoverPath, rememberCover, mediaCacheVersion } from './mediaCache'
 import { isIOS } from './shellMode'
 import { installIdleTracking, waitIdle } from './idle'
 import { diag } from './diag'
-import { cacheLabel, canAdvance, canAutoSkipLoadFailure, earlyEnd, playbackIndex, playbackSource, publishPrefetch, tailCatchUpIndex } from './playbackPolicy'
+import { cacheLabel, canAdvance, canAutoSkipLoadFailure, earlyEnd, playbackIndex, playbackSource, publishPrefetch, shouldRecoverLoadTimeout, tailCatchUpIndex } from './playbackPolicy'
 import { lyricsFor } from './playbackLyrics'
 import { lineSpan, lyricProgress } from './smoothClock'
 
@@ -502,7 +502,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    * next 拿旧下标算（98 错跳回 89）、对齐被永久挡死（卡片与声音分家 24 秒）。
    */
   const loadAtWall = useRef(0)
-  const startLoading = useCallback((immediate = false) => {
+  const startLoading = useCallback((immediate: boolean, index: number, seq: number) => {
     loadingRef.current = true
     loadAt.current = performance.now()
     loadAtWall.current = Date.now()
@@ -517,7 +517,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     window.clearTimeout(loadingGuard.current)
     loadingGuard.current = window.setTimeout(() => {
       /*
-       * 15 秒没等到「出声 / 时长 / 报错」：**先跟原生对一次账**。
+       * 20 秒没等到「出声 / 时长 / 报错」：**先跟原生对一次账**。
        *
        * 这一步是必须的：`player://state` 事件一旦断供（订阅没建起来、
        * WebView 被系统冻过一段），前端就再也不知道自己该不该结束加载，
@@ -533,18 +533,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
        * 转圈就永远停在那里、`loadingRef` 永远为 true —— 按钮彻底变死。
        * 这一步以前是同步的两行赋值，改成异步之后必须保住这个性质。
        */
+      if (seq !== onlineSeq.current) return
       loadingRef.current = false
       setLoading(false)
-      void bridge.playerState().then(st => {
-        /*
-         * 原生确实在响（或者进度已经在走）：说明这次加载是成的，只是事件没送到。
-         *
-         * **不能拿 `duration > 0` 当判据**：在线曲目下发时带着平台的
-         * `durationHint`，加载再怎么失败这个时长也一直在，照它判等于永远不判失败。
-         */
-        if (st.playing || st.position > 1) return
-        /* 暂停态那一轮（`autoplay=false`）本来就该没声音，不算失败 */
-        if (autoCancel.current) return
+      if (autoCancel.current || lastLoadOpts.current?.autoplay === false) return
+      void bridge.playerState().catch(() => null).then(st => {
+        // 查询期间用户可能已经切歌或暂停，也可能收到了原生接歌成功的通知。
+        if (seq !== onlineSeq.current || autoCancel.current || loadIndex.current !== index) return
+        if (st && !shouldRecoverLoadTimeout(st, index)) return
         /*
          * 等了二十秒还没出声、没报错、也没进度：**这一首不能就这么僵在这儿**。
          *
@@ -553,9 +549,6 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
          * 进度重载一次（多半是取链 / 建流卡住），还不行就跳下一首。
          */
         setTrackError('加载超时，正在换源重试…')
-        salvageRef.current?.('loadtimeout')
-      }).catch(() => {
-        /* 连原生都问不到：同样按失败处理，别让这一首把播放停住 */
         salvageRef.current?.('loadtimeout')
       })
     }, 20000)
@@ -719,9 +712,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    *
    * 置 true 之后这一轮下发 `autoplay: false`：链照样取、播放器照样建（进度条/时长
    * 都正常），只是不自动起播；用户再点播放走 resume，不用再等一次取链。
-   * 每次 `startLoad` 开头清掉，只影响被暂停的那一轮。
+   * 由明确的播放操作解除，包括原生托盘、锁屏等绕过前端的恢复操作。
    */
   const autoCancel = useRef(false)
+  // 必须先收到这次暂停的确认。点击后迟到的旧播放帧不能撤销暂停。
+  const pausedNativeIndex = useRef<number | null>(null)
   /**
    * 用户意图代号：每按一次（播放 / 暂停 / 换歌）就 +1。
    *
@@ -980,6 +975,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     track: LocalTrack, index: number,
     opts?: StartLoadOpts,
   ) => {
+    silentEnd.current = { key: '', at: 0, seen: false }
+    pausedNativeIndex.current = null
     lazyRestored.current = false
     loadExpect.current = track.duration || 0
     /* 新的一轮确实是前台发起的：之前冻结留下的残值标记作废（这一轮若再挂起会重新立） */
@@ -1020,6 +1017,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     /* 手动换歌 / 上一首 / 下一首都从这里过：把上一次失败排的「3 秒后下一首」撤掉，
        否则用户刚点的新歌会被旧倒计时顶掉 */
     window.clearTimeout(skipTimer.current)
+    skipTimer.current = 0
     /* 新的一轮开始：上一次失败留下的「网络回来再试」作废（用户已经自己换了一首） */
     failRetry.current = null
     /* 上一次「resume 没响」的回查也一并作废：它查的是上一首，不能拿它把新歌顶掉 */
@@ -1044,7 +1042,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     /* 点名：这一首没被原生认账之前，谁都不许把下标对齐回旧歌（见 pendingIndex） */
     pendingIndex.current = index
     pendingAt.current = Date.now()
-    startLoading(online)
+    startLoading(online, index, seq)
     /*
      * **换歌立刻把进度条拉回起点。**
      *
@@ -1335,8 +1333,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
            * 那样 loadfail → 3 秒后跳歌：先跟原生对账（后台 pending 可能已经接到歌），
            * 没接上就按本轮最新目标重试一次取链；重试本身再失败才走正常失败分支。
            */
-          const frozenish = frozenLoad.current?.seq === seq
-            || Date.now() - loadAtWall.current > 12_000
+          // 前台慢请求也可能超过 12 秒。不能把每一次慢失败都当成刚从后台恢复，
+          // 否则重试会不断重新加载同一首，永远走不到跳过不可播曲目的分支。
+          const frozenish = frozenLoad.current?.seq === seq ||
+            ((isAndroid || isIOS) && !why.startsWith('resume-frozen:') && Date.now() - loadAtWall.current > 12_000)
           if (frozenish && !autoCancel.current) {
             const handled = await reconcileFrozenRef.current('reject')
             if (handled || seq !== onlineSeq.current) return
@@ -1661,6 +1661,29 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     return true
   }, [startLoad, stopLoading, commitSnapshot, finishNativeTakeover])
   reconcileFrozenRef.current = reconcileFrozenLoad
+
+  // 托盘和锁屏直接操作原生播放器，不经过 togglePlay。只认同一首已确认
+  // 暂停后重新出声的状态，不能凭加载中、换曲中或暂停前的帧推断用户想播。
+  const observeNativePlayback = (frame: LiveProbe & { endReason?: 'natural' | 'sleep' }) => {
+    const here = curLoad.current
+    if (!here || frame.index !== here.index || here.index !== queueRef.current.index ||
+        loadingRef.current || pendingIndex.current != null || frame.endReason ||
+        !nativeHolds(here.track, frame, here.index)) return
+    if (autoCancel.current) {
+      if (frame.playing === false && frame.want === false) pausedNativeIndex.current = here.index
+      if (pausedNativeIndex.current !== here.index || !frame.playing || frame.want !== true) return
+      pausedNativeIndex.current = null
+      autoCancel.current = false
+      playWant.current = null
+    }
+    // 短曲或刚拖到曲尾时，两次轮询之间可能已经播完，事件帧也要记下实际播放。
+    if (frame.playing && frame.want !== false) {
+      const key = trackKey(here.track)
+      if (silentEnd.current.key !== key || silentEnd.current.at) {
+        silentEnd.current = { key, at: 0, seen: true }
+      }
+    }
+  }
 
   /* 启动：恢复音量/队列 + 拉取曲库 + 订阅事件 */
   useEffect(() => {
@@ -2148,6 +2171,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           if (pi != null && (fidx === pi || p.error)) pendingIndex.current = null
         }
         syncNativeIndexRef.current(p)
+        observeNativePlayback(p)
         if (curOnlineRef.current && p.duration > 5) {
           const expect = loadExpect.current
           const here = curLoad.current
@@ -2592,7 +2616,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
          */
         }
       }
+      const pollEpoch = epochRef.current
       void bridge.playerState().then(st => {
+        if (pollEpoch !== epochRef.current) return
         const cur = snapRef.current
         /*
          * 转圈卡住：原生已经有播放器或已经在出声，说明加载其实成了。
@@ -2606,6 +2632,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         const waiting = loadIndex.current
         const idxOk = waiting == null || typeof st.index !== 'number' || st.index === waiting
         if (loadingRef.current && idxOk && (st.playing || st.duration > 0)) stopLoading()
+        if (st.playing && st.index === pendingIndex.current && nativeHolds(curLoad.current?.track, st, st.index)) {
+          pendingIndex.current = null
+        }
+        observeNativePlayback(st)
         /*
          * **卡死兜底：原生说在播，位置却一直不动。**
          *
@@ -2661,9 +2691,6 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
            */
           const atEnd = st.duration > 0 && st.position >= st.duration - 3
           /* 先记账：这一首真的响过，「曲终没接上」才有资格判 */
-          if (k !== '' && st.playing && !loadingRef.current && silentEnd.current.key !== k) {
-            silentEnd.current = { key: k, at: 0, seen: true }
-          }
           const s = silentEnd.current
           const idle =
             k !== '' &&
@@ -3386,10 +3413,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    * 「当前下标在表里的位置」自己找下一首。只有队列 / 顺序 / 音质真的变了才
    * 重推一次——否则几千首的歌单每换一首就要序列化几 MB，那才是真的卡。
    */
-  const pushChainNow = useCallback(async () => {
+  const chainQuality = useRef('320k')
+  const pushChainNow = useCallback(async (immediate = false) => {
       try {
-        await builtinSource.ready()
-        const quality = await getPreferredQuality()
+        // 锁屏时 WKWebView 可能在下一次设置读取返回前挂起。直接递交现有数据，
+        // 平时再把注册表、音源和音质补齐。无原料的曲目也能按 id 查原生缓存。
+        if (!immediate) {
+          const [quality] = await Promise.all([getPreferredQuality(), builtinSource.ready(), ensureRegistry()])
+          chainQuality.current = quality
+        }
+        const quality = chainQuality.current
         const q = queueRef.current
         /*
          * 走一遍「从当前这首开始的一整张歌单」。
@@ -3438,7 +3471,6 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
          * 这条日志和原生的 `chain recv` 成对看，能立刻分清「前端没发」还是「发太大被丢」。
          */
         const t0 = Date.now()
-        const approx = JSON.stringify(items).length
         await bridge.invoke('native_chain', {
           payload: {
             scripts: nativeScripts(),
@@ -3448,14 +3480,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             loop: true,
           },
         }).then(
-          () => { void bridge.trace(`chain push items=${items.length} ~${approx}字 ${Date.now() - t0}ms`) },
-          (e: unknown) => {
-            void bridge.trace(`chain push 失败 items=${items.length} ~${approx}字 ${Date.now() - t0}ms ${(e as Error)?.message ?? String(e)}`)
+          () => { void bridge.trace(`chain push items=${items.length} ${Date.now() - t0}ms`) },
+          () => {
+            void bridge.trace(`chain push 失败 items=${items.length} ${Date.now() - t0}ms`)
           },
         )
       } catch (e) {
         /* 原料凑不齐不影响正常播放：原生接不上会退回老路 */
-        void bridge.trace(`chain push 出错 ${(e as Error)?.message ?? String(e)}`)
+        void bridge.trace('chain push 出错')
       }
   }, [])
 
@@ -3584,7 +3616,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
          *   · 直链表（buildPrefetch）：要 await 取链，冻结后就跑不完，
          *     能递几首算几首——有它曲终就不用等取链。
          */
-        void pushChainRef.current()
+        void pushChainRef.current(true)
         void buildPrefetchRef.current(queueRef.current)
         return
       }
@@ -4153,6 +4185,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
    * 之后要听歌就正常点一首，`resumeIntent()` 会把暂停锁解开。
    */
   const stopPlayback = useCallback(() => {
+    pausedNativeIndex.current = null
     autoCancel.current = true
     bumpEpoch()
     onlineSeq.current += 1
@@ -4217,6 +4250,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     /* 取链原料同理：旧的原料是上一张歌单的歌，下标会和新队列撞上（见 clearChain） */
     clearChain()
     startLoad(t, rest.index, { why: 'list' })
+    // 点歌后立即锁屏时，500ms 的定时器和 visibilitychange 都可能来不及执行。
+    if (isIOS) void pushChainRef.current(true)
   }, [clearChain])
 
   /**
@@ -4248,6 +4283,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     resumePos.current = 0
     commitQueue(nextState)
     startLoad(track, nextState.index, { why: 'one' })
+    if (isIOS && (at < 0 || nextState.repeat === 'one')) void pushChainRef.current(true)
   }, [])
 
   /**
@@ -4616,6 +4652,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      */
     if (!nowPlaying && (loadingRef.current || (onNative && live?.want === true && live?.playing !== true))) {
       playWant.current = { want: false, until: performance.now() + 800 }
+      pausedNativeIndex.current = null
       autoCancel.current = true
       /* 这一下也是「停」：把失败分支排的自动跳歌 / 自动重试一并撤掉，
          否则转圈停了、3 秒后它又自己换一首继续转（见 startLoad 的 canSkip） */
@@ -4745,6 +4782,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
        * 用户已经按过暂停之后响起来 —— 这就是「暂停了还是会继续播放音乐」。
        * 置上这个标记，那一轮只建播放器不出声（见 autoCancel）。
        */
+      pausedNativeIndex.current = null
       autoCancel.current = true
       /* 暂停 = 别再自动换歌：上一首失败排的 3 秒跳歌倒计时在这里撤掉 */
       window.clearTimeout(skipTimer.current)

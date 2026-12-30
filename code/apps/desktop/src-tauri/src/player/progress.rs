@@ -46,12 +46,14 @@ impl MediaClock {
 pub(super) struct OutputWatch {
     last: Option<(Duration, f64, Instant)>,
     attempted: bool,
+    recovery_start: Option<(Duration, f64)>,
 }
 
 impl OutputWatch {
     /// 重建后重新采基线，保留本次播放已尝试的次数。
     pub(super) fn suspend(&mut self) {
         self.last = None;
+        self.recovery_start = None;
     }
 
     pub(super) fn stalled(&mut self, output: Duration, media: f64, now: Instant) -> bool {
@@ -59,6 +61,19 @@ impl OutputWatch {
             self.last = Some((output, media, now));
             return false;
         };
+        // 同一首可能经历多次独立的设备停顿。重建后要求输出和有效音频均持续
+        // 前进至少 5 秒才允许下一次恢复，避免一直无声时重复重建设备。
+        if self.attempted {
+            if output < prev || media < valid || now.duration_since(since) > Duration::from_secs(1) {
+                self.recovery_start = None;
+            } else if output > prev && media > valid {
+                let (out, pos) = *self.recovery_start.get_or_insert((prev, valid));
+                if output.saturating_sub(out) >= Duration::from_secs(5) && media - pos >= 5.0 {
+                    self.attempted = false;
+                    self.recovery_start = None;
+                }
+            }
+        }
         if output != prev || media != valid {
             // 输出还在吐静音时交给 PrefetchSource 的 12 秒断流处理。
             self.last = Some((output, media, now));
@@ -110,6 +125,22 @@ mod tests {
             }
         }
         assert_eq!(attempts, [54]);
+    }
+
+    #[test]
+    fn a_second_independent_stall_can_recover_after_real_playback() {
+        let mut watch = OutputWatch::default();
+        let now = Instant::now();
+        let mut tick = |t, output, media| watch.stalled(
+            Duration::from_secs(output), media, now + Duration::from_secs(t),
+        );
+        assert!(!tick(0, 0, 0.0));
+        assert!(tick(8, 0, 0.0));
+        for t in 9..=15 { assert!(!tick(t, t - 8, 0.0)); }
+        assert!(!tick(23, 7, 0.0));
+        for t in 24..=30 { assert!(!tick(t, t - 16, (t - 23) as f64)); }
+        assert!(tick(38, 14, 7.0));
+        assert!(!tick(50, 14, 7.0));
     }
 
     #[test]

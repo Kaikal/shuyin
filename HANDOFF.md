@@ -1,8 +1,106 @@
 # 疏音项目交接
 
-**新会话从这里开始**　灵动岛封面唤起主窗口、Windows 任务栏右键控制已完成开发和本地回归，前一轮 QQ 歌词和灵动岛跳播改动均保留。基线 `27c76f3`，全部仍在工作区，未提交、发布或替换安装包。
+**新会话从这里开始**　基线 `3cfb99b`（1.0.8 batch9）。用户从 iPhone 锁屏曲终停播追加到 Android 和 Windows 播放中途停住。本轮已修改、编译并回归共享引擎与 Android 两版。保留下方 iPhone 修复、灵动岛和多端启动内存改动，尚未提交、推送、发版或替换发行安装包。
 
-## 最新交接 · 灵动岛封面与 Windows 任务栏播放控制
+## 最新交接 · Android 和 Windows 播放中断排查
+
+### 1. 当前总目标与验收标准
+
+检查 Android、Windows 及共用引擎的其他平台在播放中途、曲终及重新加载时停住的原因。能从已有断点继续、在独立的输出停滞后再次恢复、按序接歌且不重复切歌，尊重主动暂停、定时停止、断网等待和系统音频焦点。
+
+### 2. 已完成改动清单
+
+以下四个文件是用户追加问题后的修改。上一节 iPhone 的七个代码和测试文件仍保留在工作区，另更新了根目录 `HANDOFF.md`。
+
+- `code/apps/android/android/app/src/main/java/cn/shuyin/player/PlaybackRecovery.kt` 新增 `PrepareProgress.changed/reset`，比较本次和上次的缓冲量及播放位置。固定非零断点不会无限推迟超时检测，切换位置和网络恢复后重新采样。
+- 同目录 `PlaybackService.kt` 的 `armPrepWatch` 使用上述状态，保留原有网络检测、失效批次拦截和失败后接歌路径。
+- `code/apps/android/android/app/src/test/java/cn/shuyin/player/PlaybackRecoveryTest.kt` 新增 `preparationRequiresNewProgressAfterResume`，验证断点不变、缓冲增长、向后拖动和恢复网络。
+- `code/apps/desktop/src-tauri/src/player/progress.rs` 修改 `OutputWatch.stalled/suspend`，重建后输出和有效音频均向前推进至少 5 秒才能再尝试重建。新增 `a_second_independent_stall_can_recover_after_real_playback`，覆盖静音填充、同曲二次停滞和持续故障限次。
+
+### 3. 已运行验证与真实结果
+
+- 在 `code/apps/android/android` 使用本机 JDK 21 和 Gradle 8.10.2，TEST_ASSETS 指向 `code/apps/desktop/src-tauri/target/continuation-web-check` 的绝对路径。执行 `gradle --offline --no-daemon --max-workers=3 -I ../../desktop/src-tauri/target/memory-android/assets.gradle :app:testPhoneDebugUnitTest :app:testCarDebugUnitTest :app:assemblePhoneDebug :app:assembleCarDebug`，结果 `BUILD SUCCESSFUL in 29s`，手机、车机 PlaybackRecoveryTest 的 XML 均为 5 项、0 失败、0 错误。
+- 在 `code/apps/desktop/src-tauri` 用下方 iPhone 小节所述 Windows QA 环境、前端目录及相同 Cargo 测试命令，结果 111 通过、0 失败、7 默认忽略、24 未选中。保留 5 条既有未使用代码警告。`git diff --check` 通过。前端 67 项、两项隔离播放验收结果见下方，在追加修改前运行。当前 Windows 机器没有 Xcode。此轮没有重跑 Android 模拟器、没有真实设备长播，未证明历史停播只有这两个原因。
+
+### 4. 未完成事项与下一步第一条指令
+
+1. 首先运行 `git status --short`，完整保留现有改动，再检查 `PlaybackService.kt` 的 `onCompletion`、`setPrefetch` 和 `takePrefetch`，结合 `PlayerProvider.tsx` 的 `buildPrefetch`、`silentEnd` 与 `bridge.onPlayerEvent`，复现 Android 锁屏后 6 条预取全部消费、WebView 挂起、延迟补表或错过唯一 ended 通知时的行为。检查自然曲终是否只被消费一次，不能在手动暂停、定时停止、失去焦点、切歌或换队列后自行起播。
+2. 使用独立只读 Android 35 模拟器重新运行手机和车机的 `PlaybackServiceTest`，增加耗尽预取和断点卡住的回归。Windows 用单独的测试程序验证同曲两次输出设备中断，另测最小化、睡眠恢复、长播和断网。不要操作用户的真实播放队列。
+3. 在有 Xcode 和 Apple SDK 的 Mac 上继续下方 iPhone 锁屏长播验收，同时检查 macOS 的音频路由切换。不运行可能自动发布的远程流程。
+
+### 5. 关键约束与已排雷结论
+
+桌面端主要靠前端接曲终，iOS 可原生取链，Android 播放服务只有有限预取。Android 的预取耗尽分支会释放焦点、设 endReason 为 natural 并发出一次 ended，若此时 WebView 挂起仍有停播风险，本轮没有将它当成已在用户设备复现的结论。安卓本次修的是准备阶段非零断点掩盖停滞，不能代替对已 READY 后持续缓冲的验证。Windows 同一故障不能无限次重建设备，补静音不算有效恢复。不记录曲名、播放地址、账号或脚本，不更改锁文件、版本、安装包及原有工具链。
+
+---
+
+## 历史交接 · iPhone 锁屏自动播放下一首
+
+### 1. 当前总目标与验收标准
+
+用户明确问题发生在 iPhone 锁屏后，一曲结束未自动播放下一首。锁屏后应独立按队列接歌，预取耗尽、地址过期、单首缺原料也要尝试可播放的后续曲目，解锁不重复切歌，主动暂停及定时停止保持静音。
+
+### 2. 已完成改动清单
+
+以下路径相对 `code/apps/desktop/`。
+
+- `src/lib/PlayerProvider.tsx` 的 `pushChainNow`、`playList`、`playOne` 和锁屏回调先用现有数据发送队列，常规发送等待注册表和音质就绪。`observeNativePlayback` 根据同曲暂停确认和原生恢复状态解除前端暂停标记，曲终轮询也使用事件确认的出声记录。修正旧歌尾帧导致的加载超时误判，限制慢请求重复触发冻结恢复。
+- `src/lib/online.ts` 的 `nativeChainItem` 在原料缺失时保留缓存 ID 与顺序，换源后匹配实际平台。`src/lib/playbackPolicy.ts` 新增 `shouldRecoverLoadTimeout`。对应测试在 `tests/online.test.mjs`、`tests/playbackPolicy.test.mjs`。
+- `src-tauri/src/player.rs` 的 `ahead_plan`、`ahead_push`、`spawn_ahead` 预判队头直链到曲尾时的有效期，原位更新、校验迟到结果，空表补入时重置起点，恢复播放时重查。`ready_src` 维护手动消费后的起点。`relay_next_with_intent` 和 `relay_dir` 区分手动和自动接歌，缺原料时检查本地与缓存，按现有自动补试上限寻找后续可用项。新增四个 background 测试。
+- `src-tauri/src/taskbar/playback_test.rs` 扩展隐藏主窗的跨入口恢复、漏发曲终及定时停止测试。根目录 `HANDOFF.md` 记录本轮进度。
+
+### 3. 已运行验证与真实结果
+
+- 改前实测空表补入后 `left: None / right: Some(0)`，缺原料时 `assertion failed: relay_next(sh, &p.tx)`，前端丢失缺原料曲目。隐藏主窗从托盘恢复后停在 `step=9 index=0 playing=false position=60.00`。这些用例修复后通过。
+- 桌面目录 `.\node_modules\.bin\tsc.cmd -p . --noEmit` 通过，`node --experimental-strip-types --test --test-reporter=spec tests/*.test.mjs` 67 通过，`.\node_modules\.bin\vite.cmd build --base ./ --outDir ./src-tauri/target/continuation-web-check` 成功，仍有混合导入和大产物警告。
+- 在 `src-tauri` 复用 `target/recovery-check/windows-qa.ps1` 的临时 MSVC 环境及清单，TAURI_CONFIG 的 build.frontendDist 为 `target/continuation-web-check`。`cargo test --locked --offline --lib --features tauri/custom-protocol -- taskbar:: desktop_island desktop_windows_test ios_media:: player:: db::tests net::tests altsearch:: coverart:: history:: mac_update:: resume:: src_url_tests:: --quiet` 共 110 通过、7 默认忽略、24 未选中。测试程序另用 `--ignored --exact <测试名> --nocapture` 分别跑 `player::tests::background_audio_continues_without_webview` 与 `taskbar::playback_test::taskbar_controls_hidden_player`，均通过。无 WebView 时真实静音 WAV 顺序 3 → 4 → 2 → 3。隐藏主窗实测恢复后自动接第 2 首，漏掉曲终通知可回绕，播完本首停止保持 7 秒。测试图标资源警告不影响断言。
+
+### 4. 未完成事项与下一步第一条指令
+
+1. 在有 Xcode 和 Apple SDK 的 Mac 上先执行 `git status --short`，保留全部既有改动，在 `code/apps/desktop/src-tauri` 运行 `cargo test --locked --lib player::` 并本地构建 iOS 调试版。
+2. 用 iPhone 播放有权使用的音频，分别验证刚点播放立即锁屏、锁屏超过 10 分钟且超过 6 首、随机回绕、缓存与在线混合、手动暂停恢复、定时停止及解锁对齐。
+3. 如仍有停播，核对脱敏后的队列下标、预取剩余量、原生接歌结果和系统中断事件。没有授权不发布。
+
+### 5. 关键约束与已排雷结论
+
+Windows 测试覆盖共享 Rust 引擎和前端，不能替代 iOS 系统挂起、音频会话和真实网络验收。历史日志中有四条预取地址一起过期的记录，不能据此断言本次设备的唯一原因。保持 10 分钟直链期限、断网等待和有限跳过策略。锁屏后不依赖 JS 定时器。不要输出歌曲、链接、脚本或凭据，不清理现有构建环境，不触发远程构建。
+
+---
+
+## 历史交接 · 桌面灵动岛关闭和启动内存
+
+### 1. 当前总目标与验收标准
+
+灵动岛在自动隐藏或置顶时点击 × 均可关闭，主窗隐藏时也要保存开关状态。减少桌面端和手机、车机的启动内存，同时保留队列恢复、窗口重开、页面切换和播放控制。
+
+### 2. 已完成改动清单
+
+以下路径相对 `code/apps/desktop/`。保留新文件 `src/MainWindow.tsx` 和 `src-tauri/src/desktop_windows_test.rs`。
+
+- `src/styles/island.css` 的 `.di-levels` 不再接收指针，`.di-close` 位于装饰层上方，收起时禁止点击。
+- `src-tauri/src/lib.rs` 的 `run` 删除四个隐藏窗口的预建。通过 `on_window_thread` 异步调度歌词、音乐桌面、音乐锁屏和灵动岛。歌词、桌面与锁屏关闭时经 `destroy_auxiliary` 释放。托盘图标仍在启动时注册，菜单首次打开由 `tray_fit` 测量、`present_tray_menu` 定位，之后复用菜单。
+- `src/main.tsx`、`src/MainWindow.tsx`、`src/components/DesktopLyrics.tsx`、`src/components/TrayMenu.tsx`、`src/components/MusicDesk.tsx` 按窗口拆分入口与样式。音乐桌面在订阅完成后发送 ready。`src/lib/musicDesk.ts` 同步更新说明。
+- `src/App.tsx` 的 `PageSlot` 按需挂载，触屏保留相邻页，已访问页面保留状态。音乐桌面开关失败时提示。`src/styles/pages.css` 更新说明。`src/components/Shell.tsx` 的 `QueueDrawer` 在退场后释放列表，未打开时保留数据和外壳。`src/components/Cover.tsx`、`src/pages/DownloadsPage.tsx` 延迟加载队列和下载封面。
+- `src-tauri/src/desktop_windows_test.rs` 新增 `startup_and_auxiliary_windows` 隔离回归测试。根目录 `HANDOFF.md` 记录本轮进展。
+
+### 3. 已运行验证与真实结果
+
+- 桌面目录运行 `.\node_modules\.bin\tsc.cmd -p . --noEmit` 通过，`node --experimental-strip-types --test --test-reporter=spec tests/*.test.mjs` 65 项通过。`.\node_modules\.bin\vite.cmd build --base ./ --outDir ./src-tauri/target/memory-web-check` 成功，仍有大文件警告。`git diff --check` 通过。
+- `src-tauri` 使用 `target/recovery-check/windows-qa.ps1` 的临时编译环境，TAURI_CONFIG 的 build.frontendDist 设为 `target/memory-web-check`。`cargo test --locked --offline --lib --features tauri/custom-protocol -- taskbar:: desktop_island desktop_windows_test ios_media:: player:: db::tests net::tests altsearch:: coverart:: history:: mac_update:: resume:: src_url_tests::` 通过 107 项，默认忽略 6 项，筛除 24 项。用同一测试程序 `--ignored --exact <名称> --nocapture` 分别跑 `desktop_windows_test::startup_and_auxiliary_windows`、`desktop_island_native_window`、`desktop_island_cover_opens_hidden_main`、`desktop_island_native_seek`、`taskbar::playback_test::taskbar_controls_hidden_player` 均通过。移除测试 RUSTFLAGS 后 `cargo build --locked --offline --bin shuyin-desktop --features tauri/custom-protocol` 通过，有 9 条既有警告，确认 `target/win-qa-build/debug/shuyin-desktop.exe` 嵌入所查 13 个资源。
+- Windows 隔离 WebView2 测试使用相同主窗尺寸和条件模拟原启动流程及优化后流程，统计测试进程树在第 8 秒的 WorkingSetPrivate 总和。空队列 288.4 → 121.1 MiB，500 条无封面虚拟曲目 449.9 → 122.5 MiB，窗口 5 → 1，进程 11 → 7。500 条的 DOM 元素 10673 → 319，隐藏队列行 500 → 0。实测覆盖展开动画结束后的中心命中和合成点击、主窗隐藏时开关写回、两次队列开合、各辅助窗开关重用。音乐桌面测试用置顶模式，未挂载系统壁纸层。
+- Android 用 JDK 21、Gradle 8.10.2 离线执行 `:app:assemblePhoneDebug :app:assembleCarDebug :app:testPhoneDebugUnitTest :app:testCarDebugUnitTest`，两种调试包均构建成功，单测各 4 项通过。通过临时 Gradle 初始化脚本分别打入新旧前端，临时测试与 APK 位于 `src-tauri/target/memory-android/`。只读离线 Android 35 模拟器用 InstrumentationTestRunner 注入 500 条模拟队列，冷启 9 秒后以 `dumpsys meminfo` 汇总应用与新增 WebView 渲染进程的 PSS，三次中位数手机 258.4 → 187.0 MiB，车机 225.0 → 197.2 MiB。手机和车机开关队列、切页与按需挂载通过，模拟器已关闭。
+
+### 4. 未完成事项与下一步第一条指令
+
+本次需求已完成本地验证。新会话先运行 `git status --short` 并保留已有文件。若继续做实机验收，优先在用户允许的 Windows 环境核对原有曲库下的启动内存和真实鼠标点击，再用 Mac 与 iOS 真机验证辅助窗和触屏横滑。没有发布指令时不要触发远程构建。
+
+### 5. 关键约束与已排雷结论
+
+改前命中栈为 `I → SPAN.di-levels → path → svg → BUTTON.di-close`，透明装饰仍拦截点击，直接调用按钮 click 会漏掉故障。WebView2 创建不能堵在同步 IPC 中。Android 初次采样报 `ps: bad NAME`，已改用 `ps -A` 匹配新增渲染进程。手机首次断言误以为固定从首页启动，实际恢复歌单广场，按真实活动页及左右邻页判断后通过。Windows 私有工作集与 Android PSS 只适合同平台前后比较，不能预估用户设备的绝对值。未做 Apple 原生编译和真机测试。请保留已有构建工具链和未跟踪文件，不记录用户曲目、播放地址或凭据。
+
+---
+
+## 历史交接 · 灵动岛封面与 Windows 任务栏播放控制
 
 ### 1. 当前总目标与验收标准
 

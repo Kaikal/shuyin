@@ -29,11 +29,12 @@ function bust(u: string, n: number): string {
  * 黑胶唱片的标签是「盘径的 58%」，盘径本身跟着窗口变，用固定 px 的封面
  * 在窄窗里会溢出被裁、在宽窗里又缩成一小块，只有百分比才跟得上。
  */
-export function Cover({ track, size, radius, fill }: {
+export function Cover({ track, size, radius, fill, lazy }: {
   track: LocalTrack
   size: number
   radius?: number
   fill?: boolean
+  lazy?: boolean
 }) {
   const grad = useMemo(() => {
     let h = 0
@@ -132,6 +133,7 @@ export function Cover({ track, size, radius, fill }: {
         /* key=url：换歌时让 <img> 重建，别复用上一首的节点——
            复用时 `src` 换掉的瞬间会先画一帧旧图，窄封面还会闪一下拉伸 */
         key={src}
+        loading={lazy ? 'lazy' : undefined} decoding="async"
         src={src} alt="" width={size} height={size}
         onError={retry}
         /* 安卓壳抽不到内嵌封面时回的是 **1×1 全透明 PNG**（见 Bridge.kt：宁可给张透明图

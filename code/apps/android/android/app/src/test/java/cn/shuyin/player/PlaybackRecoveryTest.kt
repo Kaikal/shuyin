@@ -6,6 +6,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackRecoveryTest {
+    @org.junit.Test
+    fun preparationRequiresNewProgressAfterResume() {
+        val progress = PrepareProgress()
+        org.junit.Assert.assertFalse(progress.changed(0, 0))
+        org.junit.Assert.assertTrue(progress.changed(42000, 42000))
+        org.junit.Assert.assertFalse(progress.changed(42000, 42000))
+        org.junit.Assert.assertTrue(progress.changed(45000, 42000))
+        org.junit.Assert.assertTrue(progress.changed(8000, 8000))
+        org.junit.Assert.assertFalse(progress.changed(8000, 8000))
+        progress.reset()
+        org.junit.Assert.assertTrue(progress.changed(8000, 8000))
+        org.junit.Assert.assertFalse(progress.changed(8000, 8000))
+    }
+
     private val headset = HeadsetKey(8, "A")
 
     @Test fun earlyEndCoversFirstSecondsButNotTail() {

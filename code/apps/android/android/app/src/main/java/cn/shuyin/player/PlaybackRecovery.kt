@@ -1,5 +1,23 @@
 package cn.shuyin.player
 
+/** 从断点重新准备时，播放器在 READY 前也可能一直报告同一个非零位置。 */
+internal class PrepareProgress {
+    private var buffer = 0L
+    private var position = 0L
+
+    fun changed(bufferMs: Long, positionMs: Long): Boolean {
+        val moved = bufferMs > buffer || positionMs != position
+        buffer = bufferMs
+        position = positionMs
+        return moved
+    }
+
+    fun reset() {
+        buffer = -1L
+        position = -1L
+    }
+}
+
 internal fun earlyEnd(position: Double, duration: Double) =
     duration > 45.0 && position >= 0.0 && position + 15.0 < duration
 

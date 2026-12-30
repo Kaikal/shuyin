@@ -737,26 +737,25 @@ class PlaybackService : Service() {
      * 一眼，涨了就再排一轮，连续一轮没涨才交给 [onPrepTimeout] 收尸。
      */
     private fun armPrepWatch(player: AudioEngine, watch: Int) {
-        var lastBuf = 0
+        val progress = PrepareProgress()
         val tick = object : Runnable {
             override fun run() {
                 if (destroyed || watch != prepWatch || mp !== player || prepared) return
                 /*
                  * 已知断网：ExoPlayer 正按 NetTolerantPolicy 自己重试，这不是卡死。
                  * 继续等网回来（[netWatch] 会重新 prepare），期间不杀播放器；
-                 * `lastBuf = -1` 让网回来后的第一次检查先重新取样，别拿断网前的
+                 * 重置基线让网回来后的第一次检查先重新取样，别拿断网前的
                  * 旧进度把刚重启的加载误判成「没涨」。
                  */
                 if (netStall) {
-                    lastBuf = -1
+                    progress.reset()
                     main.postDelayed(this, PREP_TIMEOUT_MS)
                     return
                 }
                 val buf = try { player.bufferedPositionMs } catch (_: Throwable) { -1 }
                 val pos = try { player.currentPosition } catch (_: Throwable) { 0 }
                 /* 还在往前缓冲（或者已经拖到别的位置）：不是卡死，只是慢 */
-                if (buf > lastBuf || pos > 0) {
-                    lastBuf = buf
+                if (progress.changed(buf.toLong(), pos.toLong())) {
                     main.postDelayed(this, PREP_TIMEOUT_MS)
                     return
                 }
@@ -776,7 +775,7 @@ class PlaybackService : Service() {
                 if (NetHealth.suspended()) {
                     prepNetWait = true
                     LockScreen.trace("prep wait idx=$index 网络被系统挂起，继续等不杀播放器 (buffered=$buf pos=${pos / 1000}s)")
-                    lastBuf = -1
+                    progress.reset()
                     main.postDelayed(this, PREP_TIMEOUT_MS)
                     return
                 }
@@ -809,7 +808,7 @@ class PlaybackService : Service() {
                 if (blocked) {
                     prepNetWait = true
                     LockScreen.trace("prep wait idx=$index DNS 瞬间失败，网络被系统挂起，继续等不杀播放器")
-                    /* 重新排一轮（lastBuf 从 0 起，下一拍没涨会再探一次） */
+                    /* 重新排一轮，下一拍没涨会再探一次 */
                     armPrepWatch(player, watch)
                     return@post
                 }

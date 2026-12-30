@@ -58,13 +58,24 @@ fn taskbar_controls_hidden_player() {
             let player = handle.state::<Player>();
             let mut step = 0;
             let mut first_play = None;
-            for _ in 0..60 {
+            let mut dropped_end = false;
+            let mut sleeping_since = None;
+            for _ in 0..120 {
                 std::thread::sleep(Duration::from_millis(250));
-                let s = player.peek();
+                // 和正式广播一样，曲终只发一次。
+                let s = player.snapshot();
                 if s.duration == 0.0 { continue; }
-                let _ = handle.emit("player://state", &s);
+                if step == 10 && s.index == 1 && s.ended {
+                    // 模拟 WebView 漏收一次性曲终通知，必须由轮询接回第 0 首。
+                    dropped_end = true;
+                } else {
+                    let _ = handle.emit("player://state", &s);
+                }
                 if main.is_visible().unwrap_or(true) { break; }
                 if s.playing { first_play.get_or_insert(s.position); }
+                if s.ended {
+                    println!("end index={} want={} step={step}", s.index, s.want);
+                }
                 let action = match step {
                     0 if s.index == 0 && s.playing && s.position > 5.2
                         && store.get("lyrics.visible") == Some(false.into())
@@ -73,7 +84,38 @@ fn taskbar_controls_hidden_player() {
                     2 if s.index == 1 && s.playing => "prev",
                     3 if s.index == 0 && s.playing => "lyrics",
                     4 if lyrics_visible(handle.clone()) => "lyrics",
-                    5 if !lyrics_visible(handle.clone()) => { step += 1; break; }
+                    5 if !lyrics_visible(handle.clone()) => "playpause",
+                    // 任务栏由前端暂停，托盘直接调用原生恢复。继续播放到曲尾应接上下一首。
+                    6 if !s.playing && !s.want => { step += 1; continue; }
+                    7 if !s.playing && !s.want => {
+                        crate::do_tray_action(&handle, "playpause");
+                        step += 1;
+                        continue;
+                    }
+                    8 if s.index == 0 && s.playing && s.want => {
+                        player.seek(58.0);
+                        step += 1;
+                        continue;
+                    }
+                    9 if s.index == 1 && s.playing && s.position > 0.3 => {
+                        println!("continued at index=1 position={:.2}", s.position);
+                        player.seek(59.0);
+                        step += 1;
+                        continue;
+                    }
+                    10 if dropped_end && s.index == 0 && s.playing && s.position > 0.3 => {
+                        println!("poll recovered index=0 position={:.2}", s.position);
+                        crate::sleep::set_end_of_track();
+                        player.seek(59.0);
+                        step += 1;
+                        continue;
+                    }
+                    11 if s.end_reason == Some("sleep") && !s.playing && !s.want && s.index == 0 => {
+                        let since = sleeping_since.get_or_insert_with(std::time::Instant::now);
+                        if since.elapsed() >= Duration::from_secs(7) { step += 1; break; }
+                        continue;
+                    }
+                    11 if sleeping_since.is_some() => break,
                     _ => continue,
                 };
                 println!("taskbar {action} index={} playing={} position={:.2}", s.index, s.playing, s.position);
@@ -90,7 +132,7 @@ fn taskbar_controls_hidden_player() {
             let visible = lyrics_visible(handle.clone());
             println!("taskbar step={step} index={index} playing={playing} position={position:.2} pending={pending} restored={restored} lyrics={visible}");
             player.stop();
-            handle.exit(if step == 6 && pending == 0 && restored && !visible { 0 } else { 1 });
+            handle.exit(if step == 12 && pending == 0 && restored && !visible { 0 } else { 1 });
         });
     });
     for path in wav { let _ = std::fs::remove_file(path); }

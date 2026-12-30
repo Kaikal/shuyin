@@ -2441,8 +2441,8 @@ export function nativeCookies(): Record<string, string> {
 /**
  * 单首曲目的取链原料。返回 null = 原生接不了这首（本地文件另有 path，不走这里）。
  *
- * `raw` 拿不到（注册表被挤掉、还没搜过）时不要硬塞空对象：空对象会让脚本
- * 拼出一个错地址，失败得比「直接告诉原生没有」更晚。
+ * 注册表里没有原料时仍保留 id 和位置，原生可按 id 查整曲缓存。
+ * raw 为 null 时不能交给音源脚本。
  */
 export function nativeChainItem(
   track: { id: string; path?: string; duration?: number; title?: string; artist?: string; album?: string; cover?: string | null },
@@ -2453,19 +2453,18 @@ export function nativeChainItem(
   const platform = platformOfTrackId(track.id)
   if (!platform) return null
   const song = effectiveSong(track.id)
-  if (!song?.raw) return null
   return {
     index,
     /* 原生拿它去缓存目录里找现成文件：断网时这是「还能不能接着放」的关键 */
     id: track.id,
-    platform,
+    platform: song?.source ?? platform,
     quality,
-    raw: JSON.stringify(enrichMusicInfo(song.raw)),
-    duration: song.interval || track.duration || 0,
-    title: track.title ?? song.name ?? '',
-    artist: track.artist ?? song.singer?.join('/') ?? '',
-    album: track.album ?? song.albumName ?? '',
-    cover: normalizeCoverUrl(track.cover ?? song.img) ?? '',
+    raw: song?.raw ? JSON.stringify(enrichMusicInfo(song.raw)) : null,
+    duration: song?.interval || track.duration || 0,
+    title: track.title ?? song?.name ?? '',
+    artist: track.artist ?? song?.singer?.join('/') ?? '',
+    album: track.album ?? song?.albumName ?? '',
+    cover: normalizeCoverUrl(track.cover ?? song?.img) ?? '',
     /* 原生接歌推卡时要填这颗 ♡ */
     fav,
   }

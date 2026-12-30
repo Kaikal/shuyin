@@ -1,31 +1,6 @@
-import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { App } from './App'
-import { DesktopLyricsWindow } from './components/DesktopLyrics'
-import { DesktopIslandWindow } from './components/DesktopIsland'
-import { MusicDeskWindow } from './components/MusicDesk'
-import { TrayMenuWindow } from './components/TrayMenu'
-import { PlayerProvider } from './lib/PlayerProvider'
-import { DownloadsProvider } from './lib/DownloadsProvider'
-import { PlaylistsProvider } from './lib/localPlaylists'
-import { ThemeProvider } from './lib/ThemeProvider'
 import { diag, installGlobalDiagnostics } from './lib/diag'
 import './styles/global.css'
-import './styles/shell.css'
-import './styles/pages.css'
-import './styles/home.css'
-import './styles/splash.css'
-import './styles/immersive.css'
-import './styles/playlist.css'
-import './styles/search.css'
-import './styles/square.css'
-import './styles/musicdesk.css'
-import './styles/tray.css'
-import './styles/login.css'
-// 形态适配必须最后引：它要覆盖上面这些桌面布局
-import './styles/mobile.css'
-// 设计交付包（Android/design-handoff）：触屏三形态的最终版式，必须排在 mobile.css 之后
-import './styles/handoff.css'
 
 /**
  * 一个 main.tsx 承载六个窗口：
@@ -74,35 +49,30 @@ document.addEventListener('contextmenu', e => {
   // capture 阶段就拦：万一哪天某个组件在冒泡链上把事件吃了，系统菜单也不会再弹出来
 }, true)
 
-createRoot(document.getElementById('root')!).render(
-  isLyricsWindow ? (
-    <ThemeProvider>
-      <DesktopLyricsWindow />
-    </ThemeProvider>
-  ) : surface === 'island' ? (
-    <DesktopIslandWindow />
-  ) : isMusicDeskWindow ? (
-    <MusicDeskWindow />
-  ) : isMusicLockWindow ? (
-    <MusicDeskWindow lock />
-  ) : isTrayWindow ? (
-    <ThemeProvider>
-      <TrayMenuWindow />
-    </ThemeProvider>
-  ) : (
-    <StrictMode>
-      <ThemeProvider>
-        <PlayerProvider>
-          <DownloadsProvider>
-            <PlaylistsProvider>
-              <App />
-            </PlaylistsProvider>
-          </DownloadsProvider>
-        </PlayerProvider>
-      </ThemeProvider>
-    </StrictMode>
-  ),
-)
+// 每个 WebView 只加载自己使用的界面和样式，辅助窗不初始化主应用及音源模块。
+async function renderWindow() {
+  const root = createRoot(document.getElementById('root')!)
+  if (surface === 'island') {
+    const { DesktopIslandWindow } = await import('./components/DesktopIsland')
+    root.render(<DesktopIslandWindow />)
+  } else if (isMusicDeskWindow || isMusicLockWindow) {
+    const { MusicDeskWindow } = await import('./components/MusicDesk')
+    root.render(<MusicDeskWindow lock={isMusicLockWindow} />)
+  } else if (isLyricsWindow || isTrayWindow) {
+    const { ThemeProvider } = await import('./lib/ThemeProvider')
+    if (isLyricsWindow) {
+      const { DesktopLyricsWindow } = await import('./components/DesktopLyrics')
+      root.render(<ThemeProvider><DesktopLyricsWindow /></ThemeProvider>)
+    } else {
+      const { TrayMenuWindow } = await import('./components/TrayMenu')
+      root.render(<ThemeProvider><TrayMenuWindow /></ThemeProvider>)
+    }
+  } else {
+    const { MainWindow } = await import('./MainWindow')
+    root.render(<MainWindow />)
+  }
+  diag('render.' + surface)
+}
 
-diag('render.' + surface)
+void renderWindow()
 

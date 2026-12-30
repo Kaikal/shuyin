@@ -210,6 +210,16 @@ async function setup(t, { search = {}, request, probe, qualitys = ['128k'], lyri
   return { online, calls, play, track }
 }
 
+test('iOS 锁屏接歌保留没有取链原料的缓存曲目及其队列位置', async t => {
+  const { online } = await setup(t, {})
+  const track = { id: 'online:tx:offline', title: 'test', duration: 180 }
+  const item = online.nativeChainItem(track, 7, '320k')
+  assert.equal(item?.index, 7)
+  assert.equal(item.id, track.id)
+  assert.equal(item.duration, track.duration)
+  assert.equal(item.raw, null)
+})
+
 // 逐步推进虚拟时间，让每次定时器后的 Promise 回调跑完再继续。
 async function advance(t, ms) {
   await setImmediate()

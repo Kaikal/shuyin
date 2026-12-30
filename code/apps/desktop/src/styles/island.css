@@ -125,9 +125,11 @@
 .di-fill { position: absolute; inset: 0; color: var(--di-accent); clip-path: inset(0 100% 0 0); }
 .di-end { display: grid; }
 .di-levels, .di-close { grid-area: 1 / 1; transition: opacity 150ms ease; }
-.di-levels { justify-content: center; width: 32px; gap: 2px; color: var(--di-accent); opacity: 0; }
+/* 与关闭按钮占同一个格子，透明的音量柱也会参与命中测试。 */
+.di-levels { pointer-events: none; justify-content: center; width: 32px; gap: 2px; color: var(--di-accent); opacity: 0; }
+.di-close { z-index: 1; }
 .desktop-island[data-mode='pinned'] .di-levels { opacity: 1; }
-.desktop-island:not([data-mode='expanded']) .di-close { opacity: 0; }
+.desktop-island:not([data-mode='expanded']) .di-close { opacity: 0; pointer-events: none; }
 .di-levels i { width: 2px; height: 5px; border-radius: 2px; background: currentColor; }
 .desktop-island[data-mode='pinned'][data-playing='true'] .di-levels i { height: 15px; animation: di-level .65s ease-in-out var(--delay, 0s) infinite alternate; }
 .di-levels i:nth-child(2n) { --delay: -.42s; }

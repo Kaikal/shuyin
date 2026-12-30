@@ -15,6 +15,7 @@
  *   - 滚轮调字号，悬停条上 A− / A+ 也能调
  *   - 悬停出控制条；锁定后鼠标穿透，解锁入口在托盘菜单的「锁定桌面歌词」
  */
+import '../styles/immersive.css'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { desktopLyrics, type LyricDocData, type LyricWindowData } from '../lib/desktopLyrics'
 import { LYRIC_COLORS, lyricColorName, type LyricsColorId } from '../lib/lyricsColor'
