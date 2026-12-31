@@ -2,7 +2,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  cacheLabel, canAdvance, canAutoSkipLoadFailure, earlyEnd, playbackIndex,
+  cacheLabel, canAdvance, canAutoSkipLoadFailure, earlyEnd, networkRetryDelay, playbackIndex,
   playbackSource, publishPrefetch, shouldRecoverLoadTimeout, tailCatchUpIndex,
 } from '../src/lib/playbackPolicy.ts'
 import {
@@ -140,4 +140,10 @@ test('预取跳过单首坏源继续交付后面的曲目，队列变更丢弃�
     assert.equal(n, invalidate ? 1 : 2)
     assert.deepEqual(sent, invalidate ? [[1]] : [[1], [1, 3]])
   }
+})
+
+test('安卓在没有恢复事件时退避重试，其他平台仍只重试两次', () => {
+  assert.deepEqual([0, 1, 2, 3, 4, 5].map(n => networkRetryDelay(true, n)),
+    [6000, 6000, 25000, 60000, 120000, Infinity])
+  assert.equal(networkRetryDelay(false, 2), Infinity)
 })

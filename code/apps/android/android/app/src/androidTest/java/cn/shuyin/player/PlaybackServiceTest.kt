@@ -3,6 +3,7 @@
 package cn.shuyin.player
 
 import android.content.Intent
+import android.os.PowerManager
 import android.os.SystemClock
 import android.test.InstrumentationTestCase
 import org.json.JSONArray
@@ -28,6 +29,26 @@ class PlaybackServiceTest : InstrumentationTestCase() {
             .putInt(16).putShort(1).putShort(1).putInt(8000).putInt(16000)
             .putShort(2).putShort(16).put("data".toByteArray()).putInt(bytes)
         wav.writeBytes(buffer.array())
+    }
+
+    fun testCachedEndBridgesNetworkWaitAndPauseReleasesIt() {
+        send(PlaybackService.ACT_PLAY_FILE, index = 31)
+        awaitState("cached playback") { it.optBoolean("playing") && it.optInt("index") == 31 }
+        val service = checkNotNull(PlaybackService.instance)
+        val lock = PlaybackService::class.java.getDeclaredField("cpuLock").apply { isAccessible = true }
+        fun held() = (lock.get(service) as? PowerManager.WakeLock)?.isHeld == true
+        assertFalse(held())
+        awaitState("empty prefetch") { it.optString("endReason") == "natural" }
+        assertTrue(held())
+        service.onPendingTarget(4L, true)
+        instrumentation.waitForIdleSync()
+        assertTrue(held())
+        send(PlaybackService.ACT_PAUSE)
+        awaitState("cancel transition") { !it.has("endReason") && !it.optBoolean("want") }
+        assertFalse(held())
+        send(PlaybackService.ACT_PLAY_FILE, index = 32, autoplay = false)
+        awaitState("paused replacement") { it.optInt("index") == 32 && !it.optBoolean("playing") }
+        assertFalse(held())
     }
 
     private fun send(action: String, index: Int = 0, autoplay: Boolean = true) {

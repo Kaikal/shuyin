@@ -74,7 +74,7 @@ export function titleMismatch(a: string | null | undefined, b: string | null | u
  */
 const STRONG_TAGS: Array<[string, RegExp]> = [
   /* 英文缩写必须卡边界：不卡的话 "Adjust" / "Alive" 会被当成 DJ / Live 版 */
-  ['dj', /(?:^|[^a-z])d\s*j(?![a-z])|咚鼓|弹鼓|慢摇|车载|抖音|越南鼓|社会摇|电音/i],
+  ['dj', /(?:^|[^a-z])d\s*j(?![a-z])|咚鼓|弹鼓|慢摇|车载|抖音|越南鼓|社会摇|电音|电摇|电子版|舞曲版|蹦迪|重低音|(?:^|[^a-z])(?:edm|phonk|club\s*mix)(?![a-z])/i],
   ['remix', /remix|re\s*mix|混音|改编|加速版|降调|升调|8d|环绕声?/i],
   ['acoustic', /(?:^|[^a-z])acoustic(?![a-z])|不插电|钢琴版|吉他版|纯人声|清唱/i],
   ['instrumental', /伴奏|纯音乐|纯享|消音|instrumental|off\s?vocal|karaoke/i],
@@ -119,8 +119,19 @@ export function versionMismatch(a: string | null | undefined, b: string | null |
   const ta = versionTags(a)
   const tb = versionTags(b)
   if (!ta.length && !tb.length) return false
-  if (ta.length && tb.length) return !ta.some(x => tb.includes(x))
+  // 同为现场版也不能让「Live + DJ」冒充普通 Live。
+  if (ta.length && tb.length) {
+    const dance = (tags: string[]) => tags.includes('dj') || tags.includes('remix')
+    if (dance(ta) !== dance(tb)) return true
+    return !ta.some(x => tb.includes(x))
+  }
   return (ta.length ? ta : tb).some(x => HARD_TAGS.has(x))
+}
+
+// 有的聚合地址只在 ARTIST 中署名 DJ 或混音者。原曲歌手本身带 DJ 时保留。
+export function unexpectedDanceMix(title: string, artist: string, expected: string, singers: string): boolean {
+  const dance = (text: string) => versionTags(text).some(x => x === 'dj' || x === 'remix')
+  return !!expected && !!singers && dance(artist) && !dance(expected) && !dance(singers) && !dance(title)
 }
 
 /** 歌词匹配保留括号里的版本、场次、速度和翻唱信息，比播放取链更严格。 */

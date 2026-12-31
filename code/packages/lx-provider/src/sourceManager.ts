@@ -91,7 +91,7 @@ export interface SourceManagerOptions {
    * 必须**随调用传**、不能放模块级共享变量：现在多个平台是同时开跑的，
    * 共享变量会被别的平台覆盖，校验就会拿着错的时长去判。
    */
-  verify?: (url: string, expect?: { duration?: number; title?: string }) => Promise<void>
+  verify?: (url: string, expect?: { duration?: number; title?: string; artist?: string }) => Promise<void>
   /**
    * 隐藏兜底音源的脚本文本（随应用发布，可按远程更新覆盖）。
    *
@@ -193,7 +193,7 @@ export class SourceManager {
   private loadedOnce = false
   /** 正在跑的这一轮装载（完成即 resolve，永不 reject）。取链前要等它 */
   private pendingLoad: Promise<void> | null = null
-  private verify?: (url: string, expect?: { duration?: number; title?: string }) => Promise<void>
+  private verify?: (url: string, expect?: { duration?: number; title?: string; artist?: string }) => Promise<void>
   private fallbackCode?: () => string | null
   /**
    * 要扫描的音源目录。
@@ -560,7 +560,7 @@ export class SourceManager {
     musicInfo: unknown,
     quality = '320k',
     opts: {
-      exclude?: string[]; sourceId?: string; expectDuration?: number; expectTitle?: string
+      exclude?: string[]; sourceId?: string; expectDuration?: number; expectTitle?: string; expectArtist?: string
       allowUnverified?: boolean
       /** 已切歌或其他平台已成功时抛出，停止后续请求并原样传给调用方。 */
       bail?: () => void
@@ -669,7 +669,7 @@ export class SourceManager {
         if (!active() || started >= tries.length) return
         const src = tries[started++]
         pending++
-        this.trySource(platform, src, musicInfo, quality, active, opts.expectDuration, opts.expectTitle).then(
+        this.trySource(platform, src, musicInfo, quality, active, opts.expectDuration, opts.expectTitle, opts.expectArtist).then(
           hit => {
             if (!hit || !active()) return
             done = true
@@ -747,6 +747,7 @@ export class SourceManager {
     active: () => boolean,
     expectDuration?: number,
     expectTitle?: string,
+    expectArtist?: string,
   ): Promise<{ url: string; sourceId: string; sourceName: string; quality: string } | undefined> {
     const sup = src.supports.find(x => x.source === platform)
     const wanted = pickQuality(sup?.qualitys ?? [], quality)
@@ -767,13 +768,13 @@ export class SourceManager {
       if (!active()) return
       let url = ''
       try {
-        url = await loaded.requestMusicUrl(platform, info, q, this.timeoutMs)
+        url = await loaded.requestMusicUrl(platform, info, q, this.timeoutMs, active)
         if (!active()) return
         if (!/^https?:\/\//i.test(url)) throw new Error(`返回了非法的播放地址：${String(url).slice(0, 60)}`)
         // 出链成功不代表能播：落地验一次，坏的当这一档失败，继续降档/换源
         if (this.verify) {
           await withTimeout(
-            this.verify(url, { duration: expectDuration, title: expectTitle }),
+            this.verify(url, { duration: expectDuration, title: expectTitle, artist: expectArtist }),
             /**
              * 4 秒。正常直链的探测（Range 16KB）都在 1 秒内回来；要等更久的，
              * 多半是服务器慢响应或者干脆连不上——这时降档/换源比继续等更划算。

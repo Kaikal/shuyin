@@ -518,6 +518,9 @@ html[data-shell='phone'] .imm[data-settled='false'] .imm-bg {
  * 几乎看不出在动，只剩淡入淡出；再大就会把下面的首页整片露出来。
  */
 html[data-shell='phone'] .imm {
+  /* 放大的 .imm-bg 会超出屏幕约 23%。hidden 仍会在输入框聚焦时滚动整个
+     播放页，clip 只裁剪，不保留偏移。翻页和歌词滚动由各自的子层处理。 */
+  overflow: clip;
   transform: translateY(64px);
   /*
    * 关闭态**停在原位、只留 0.004 的不透明度**，不是 `opacity: 0`。
@@ -1080,7 +1083,7 @@ html[data-imm-instant='1'] .imm {
  * 以前只写了前者，播放页用的是后者——于是手机上的空态完全是桌面排版，
  * 标题、说明、按钮、两个输入框全摞在一条窄带里互相压着（「看不清字」的观感一半来自这里）。
  *
- * 统一成竖排三行：`暂无歌词` / 一个胶囊按钮 / 展开后的搜索表单。
+ * 歌词区只保留「暂无歌词」和搜索入口。表单在弹窗里，不受上下渐隐影响。
  * 说明那行（「已检查同名 .lrc 文件…」）在手机上不显示——它讲的是我们做过什么，
  * 用户在这一屏只需要知道「没有词」和「能去搜」。
  */
@@ -1122,58 +1125,59 @@ html[data-shell='phone'] .lyrics-empty .ghost-btn {
   color: var(--hd-text-1);
 }
 
-/*
- * 展开后的搜索表单：手机上的歌词带只有 50~70 高（设计稿就是一条窄带），
- * 两行（输入 26 + 动作 34 + 间距）放不下，动作行会被 `overflow:hidden` 裁掉。
- * 所以压成**一行**：歌名 / 歌手 / 搜索 / 取消，全部 30 高。
- */
-html[data-shell='phone'] .folia-empty .lyr-search,
-html[data-shell='phone'] .lyrics-empty .lyr-search {
-  width: 100%;
-  max-width: 340px;
-  margin: 4px 0 0;
+/* 只让歌词搜索弹窗跟随可见视口。横屏键盘占满大半屏时，内容仍可滚动。 */
+html[data-shell='phone'] .lyr-search-layer .modal-scrim {
+  top: var(--lyr-top, 0px);
+  bottom: auto;
+  height: var(--lyr-height, 100%);
+  padding-top: max(12px, var(--safe-top) - var(--lyr-top, 0px));
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  container-type: size;
+}
+html[data-shell='phone'] .lyr-search-layer .modal-card {
+  max-height: 100%;
+  max-width: 480px;
+}
+html[data-shell='phone'] .lyr-search-layer .lyr-search {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 6px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  margin: 0;
+  max-width: 100%;
 }
-html[data-shell='phone'] .folia-empty .lyr-search .text-input,
-html[data-shell='phone'] .lyrics-empty .lyr-search .text-input {
-  height: 30px;
-  min-width: 0;
-  padding: 0 9px;
-  font-size: 12px;
-  border-radius: 999px;
-  background: var(--hd-surface-2);
-  border: 1px solid var(--hd-line-strong);
-  color: var(--hd-text-1);
+html[data-shell='phone'] .lyr-search-layer .text-input {
+  width: 100%;
+  height: 44px;
+  padding: 0 12px;
+  /* 小于 16px 会触发部分 iOS WebView 聚焦放大。 */
+  font-size: 16px;
 }
-html[data-shell='phone'] .folia-empty .lyr-search-act,
-html[data-shell='phone'] .lyrics-empty .lyr-search-act {
-  display: flex;
-  align-items: center;
-  gap: 2px;
+html[data-shell='phone'] .lyr-search-layer .lyr-search-act {
+  grid-column: 1 / -1;
+  gap: 12px;
 }
-html[data-shell='phone'] .folia-empty .lyr-search-act .ghost-btn,
-html[data-shell='phone'] .lyrics-empty .lyr-search-act .ghost-btn {
-  height: 30px;
-  padding: 0 11px;
-  font-size: 12px;
-  color: #fff;
-  border: 0;
-  border-radius: 999px;
-  background: var(--hd-accent);
+html[data-shell='phone'] .lyr-search-layer .lyr-search-act button {
+  height: 42px;
+  font-size: 15px;
 }
-html[data-shell='phone'] .folia-empty .lyr-search-act .link-btn,
-html[data-shell='phone'] .lyrics-empty .lyr-search-act .link-btn {
-  height: 30px;
-  padding: 0 6px;
-  font-size: 12px;
-  color: var(--hd-text-3);
+html[data-shell='phone'] .lyr-search-layer .primary-btn {
+  flex: 1;
+  justify-content: center;
 }
-/* 展开搜索时把「暂无歌词」收起来：那条窄带只够一样东西 */
-html[data-shell='phone'] .lyrics-empty[data-searching='true'] .t,
-html[data-shell='phone'] .folia-empty[data-searching='true'] .t { display: none; }
+/* 键盘弹出时布局视口可能仍有整屏高，按弹窗实际可用高度改成两列。 */
+@container (max-height: 250px) {
+  html[data-shell='phone'] .lyr-search-layer .modal-head {
+    align-items: center;
+    padding: 0 8px 0 16px;
+  }
+  html[data-shell='phone'] .lyr-search-layer .modal-body {
+    padding: 6px 12px 10px;
+  }
+  html[data-shell='phone'] .lyr-search-layer .lyr-search {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+}
 
 /* 6. 进度：轨道 4、圆点 12、时间 11 */
 html[data-shell='phone'] .imm-progress {

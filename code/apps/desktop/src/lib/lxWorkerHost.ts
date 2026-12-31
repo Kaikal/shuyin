@@ -16,7 +16,7 @@
 import type {
   HttpClient, LxHostAdapter, LxInitPayload, LxLoadedScript, PlatformSource,
 } from '@shuyin/lx-provider'
-import { invoke, isNative } from './bridge'
+import { invoke, isAndroid, isNative } from './bridge'
 import { buildWorkerSource } from './lxWorkerBoot'
 
 /* ------------------------------------------------------------------ */
@@ -24,6 +24,7 @@ import { buildWorkerSource } from './lxWorkerBoot'
 /* ------------------------------------------------------------------ */
 
 interface Pending {
+  active: () => boolean
   resolve: (v: any) => void
   reject: (e: Error) => void
   timer: ReturnType<typeof setTimeout>
@@ -50,6 +51,52 @@ export function createLxWorkerHost(opts: LxWorkerHostOptions): LxHostAdapter {
   const entries = new Map<string, Entry>()
   const maxLogs = opts.maxLogs ?? 200
 
+  // 安卓原生只有 24 个网络线程。给平台搜索、探活和登录留出 8 个，
+  // 脚本的并行请求在这里等，过期后不会继续占用原生队列。
+  const running = new Map<Entry, number>()
+  const waiting: { entry: Entry; active: () => boolean; start: () => void; cancel: () => void }[] = []
+  let busy = 0
+  function drain() {
+    for (let i = 0; i < waiting.length;) {
+      const job = waiting[i]
+      if (!job.active()) {
+        waiting.splice(i, 1)
+        job.cancel()
+        continue
+      }
+      const n = running.get(job.entry) ?? 0
+      if (busy >= 16 || n >= 5) { i++; continue }
+      waiting.splice(i, 1)
+      running.set(job.entry, n + 1)
+      busy++
+      job.start()
+    }
+  }
+
+  function workerHttp(entry: Entry, url: string, options: any, initializing: boolean) {
+    if (!isAndroid) return runHttp(url, options)
+    // 同一 Worker 可同时服务不同平台。只允许请求到达时仍在等结果的调用为它续命。
+    const owners = [...entry.pending.values()]
+    const until = Date.now() + 3500
+    const active = () => Date.now() < until && (initializing || owners.some(p => p.active()))
+    return new Promise<Awaited<ReturnType<typeof runHttp>>>((resolve, reject) => {
+      const cancel = () => reject(new Error('音源请求已过期'))
+      if (!active() || waiting.filter(job => job.entry === entry).length >= 24) return cancel()
+      const start = () => {
+        const timeout = Math.min(Number(options?.timeout) || 4500, 4500)
+        runHttp(url, { ...options, timeout }).then(resolve, reject).finally(() => {
+          busy--
+          const n = (running.get(entry) ?? 1) - 1
+          if (n) running.set(entry, n)
+          else running.delete(entry)
+          drain()
+        })
+      }
+      waiting.push({ entry, active, cancel, start })
+      drain()
+    })
+  }
+
   async function runHttp(url: string, o: any) {
     const res = await opts.client.request({
       url,
@@ -67,6 +114,7 @@ export function createLxWorkerHost(opts: LxWorkerHostOptions): LxHostAdapter {
   }
 
   function spawn(id: string, code: string): Promise<Entry> {
+    let initializing = true
     const blobUrl = URL.createObjectURL(new Blob([buildWorkerSource(code)], { type: 'text/javascript' }))
     const worker = new Worker(blobUrl)
 
@@ -94,6 +142,7 @@ export function createLxWorkerHost(opts: LxWorkerHostOptions): LxHostAdapter {
         const m = ev.data || {}
         switch (m.type) {
           case 'inited': {
+            initializing = false
             clearTimeout(timer)
             entry.inited = (m.payload ?? { sources: {} }) as LxInitPayload
             resolve(entry)
@@ -111,7 +160,7 @@ export function createLxWorkerHost(opts: LxWorkerHostOptions): LxHostAdapter {
             break
           }
           case 'http': {
-            runHttp(String(m.url), m.options)
+            workerHttp(entry, String(m.url), m.options, initializing)
               .then(response => worker.postMessage({ type: 'http-res', id: m.id, response }))
               .catch(e => worker.postMessage({
                 type: 'http-res',
@@ -124,6 +173,7 @@ export function createLxWorkerHost(opts: LxWorkerHostOptions): LxHostAdapter {
             const p = entry.pending.get(m.id)
             if (!p) break
             entry.pending.delete(m.id)
+            drain()
             clearTimeout(p.timer)
             if (m.ok) p.resolve(String(m.value ?? ''))
             else p.reject(new Error(String(m.error ?? '音源取链失败')))
@@ -145,14 +195,19 @@ export function createLxWorkerHost(opts: LxWorkerHostOptions): LxHostAdapter {
         musicInfo: unknown,
         quality: string,
         timeoutMs = 8_000,
+        active = () => true,
       ): Promise<string> {
         const id = ++entry.seq
+        const deadline = Date.now() + timeoutMs
         return new Promise<string>((resolve, reject) => {
           const timer = setTimeout(() => {
             entry.pending.delete(id)
+            drain()
             reject(new Error(`音源 ${Math.round(timeoutMs / 1000)}s 内没有返回播放地址`))
           }, timeoutMs)
-          entry.pending.set(id, { resolve, reject, timer })
+          entry.pending.set(id, { resolve, reject, timer,
+            active: () => entry.pending.has(id) && Date.now() < deadline && active(),
+          })
           try {
             worker.postMessage({
               type: 'call',
@@ -200,6 +255,7 @@ export function createLxWorkerHost(opts: LxWorkerHostOptions): LxHostAdapter {
         p.reject(new Error('音源已卸载'))
       }
       entry.pending.clear()
+      drain()
       entry.worker.terminate()
       URL.revokeObjectURL(entry.blobUrl)
     },

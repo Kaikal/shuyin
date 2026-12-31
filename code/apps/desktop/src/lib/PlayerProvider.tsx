@@ -15,7 +15,7 @@ import {
 import { bridge, isAndroid, type PlayerStateSnapshot, type ScanProgressPayload, type ScanScope } from './bridge'
 import { desktopLyrics } from './desktopLyrics'
 import { toast } from './toast'
-import { lastKnownPlayerState } from './native/android'
+import { lastKnownPlayerState, onNative } from './native/android'
 import { forceOnlineLyrics, loadLyrics, lyricAt } from './lyrics'
 import type { LyricScript } from './lyricScript'
 import { useLyricDisplay } from './useLyricDisplay'
@@ -35,7 +35,7 @@ import { cachedCoverPath, rememberCover, mediaCacheVersion } from './mediaCache'
 import { isIOS } from './shellMode'
 import { installIdleTracking, waitIdle } from './idle'
 import { diag } from './diag'
-import { cacheLabel, canAdvance, canAutoSkipLoadFailure, earlyEnd, playbackIndex, playbackSource, publishPrefetch, shouldRecoverLoadTimeout, tailCatchUpIndex } from './playbackPolicy'
+import { cacheLabel, canAdvance, canAutoSkipLoadFailure, earlyEnd, networkRetryDelay, playbackIndex, playbackSource, publishPrefetch, shouldRecoverLoadTimeout, tailCatchUpIndex } from './playbackPolicy'
 import { lyricsFor } from './playbackLyrics'
 import { lineSpan, lyricProgress } from './smoothClock'
 
@@ -826,7 +826,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       lastGoodQualityRef.current = play.quality
       noteQualityWorks(track.id, play.quality)
     }
-    pendingCache.current = play ? { id: track.id, play, replace } : null
+    pendingCache.current = play && !play.unverified ? { id: track.id, play, replace } : null
   }, [])
 
   // 原生接歌、前台接管、恢复会话均可能绕过 startLoad。
@@ -1194,7 +1194,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
      */
     const cacheLookup: Promise<string | null> = opts?.bypassCache
       ? Promise.resolve(null)
-      : cachedAudio(track.id, effectiveSong(track.id)?.interval || track.duration || 0, effectiveSong(track.id)?.name || track.title || '')
+      : cachedAudio(track.id, effectiveSong(track.id)?.interval || track.duration || 0, track.title || effectiveSong(track.id)?.name || '', track.artist)
     void cacheLookup.then(hit => {
       if (seq !== onlineSeq.current) return
       if (hit) {
@@ -1470,7 +1470,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
            */
           /* 非网络失败要继续找下一首。只有明确的网络故障才交给看门狗
              在网络恢复后重试，避免坏歌被重复装载并把自动切歌锁住。 */
-          failRetry.current = netDown ? { track, index, at: Date.now(), n: 0 } : null
+          failRetry.current = netDown && opts?.autoplay !== false && !autoCancel.current
+            ? { track, index, at: Date.now(), n: 0 } : null
           if (netDown) {
             /* 网的问题不是歌的问题：salvage 的重试额度还回去，网回来是全新的一轮 */
             rescue.current = { key: '', n: 0 }
@@ -2549,6 +2550,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       void bridge.trace('netback 额度重置，准备重试 idx=' + f.index)
     }
     window.addEventListener('online', netBack)
+    const offNetBack = isAndroid ? onNative('network://available', netBack) : undefined
     /*
      * 「回到前台」也算网络回来。
      *
@@ -2579,41 +2581,22 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
     const dog = window.setInterval(() => {
       if (!hydrated.current) return
-      /*
-       * 断网期间取链失败的那一首：网回来了自己再试。
-       *
-       * 为什么要跟看门狗绑在一起、而不是只听 `window 'online'`：安卓 WebView 的
-       * `online` 事件在「换了 WiFi / 热点恢复 / 飞行模式关掉」这几种情况下未必发，
-       * 而 `navigator.onLine` 又常常一直是 true（它只看有没有网卡，不看到不到外网）。
-       * 所以这里退一步：**间隔 6 秒、最多两次**的无脑重试。真没网时也就是两条
-       * 注定超时的请求，比「用户以为 App 坏了」便宜得多。
-       */
+      // 重试前确认队列仍指向同一首。额度耗尽保留记录，供联网通知恢复。
       const f = failRetry.current
-      if (f && !loadingRef.current && !playWant.current && !autoCancel.current && Date.now() - f.at > 6000) {
-        /*
-         * 已经响起来了就别再「重试」：原生等网成功后会把这一首自己接上
-         * （netWatch / 探活 / 回前台重开），这时再 startLoad 一遍等于把刚出声的
-         * 歌从头重放。
-         */
-        if (snapRef.current.playing && queueRef.current.index === f.index) {
+      if (f && !loadingRef.current && !playWant.current && !autoCancel.current) {
+        const queue = queueRef.current
+        if (snapRef.current.playing || queue.index !== f.index || queue.queue[f.index]?.id !== f.track.id) {
           failRetry.current = null
         } else {
-        const k = trackKey(f.track)
-        if (retryTries.current.key !== k) retryTries.current = { key: k, n: 0 }
-        if (retryTries.current.n < 2) {
-          retryTries.current.n += 1
-          failRetry.current = null
-          void bridge.trace(`retry ${retryTries.current.n}/2 idx=${f.index} why=net`)
-          startLoad(f.track, f.index, { why: 'retry-net' })
-          return
-        }
-        /*
-         * 额度用完了**不要**把记录删掉。
-         *
-         * 真机上「断网几分钟再连回来」才是最常见的形状：两次轮询（十几秒）早就打空了，
-         * 这时网才回来。删掉记录等于彻底放弃那一首，用户还是得自己再点一遍。
-         * 留着它，等 `online` 事件 / `navigator.onLine` 翻转时把额度还回去再试。
-         */
+          const k = trackKey(f.track)
+          if (retryTries.current.key !== k) retryTries.current = { key: k, n: 0 }
+          if (Date.now() - f.at >= networkRetryDelay(isAndroid, retryTries.current.n)) {
+            retryTries.current.n += 1
+            failRetry.current = null
+            void bridge.trace(`retry ${retryTries.current.n} idx=${f.index} why=net`)
+            startLoad(f.track, f.index, { why: 'retry-net' })
+            return
+          }
         }
       }
       const pollEpoch = epochRef.current
@@ -2770,6 +2753,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       window.clearInterval(dog)
       document.removeEventListener('visibilitychange', onVis)
       window.removeEventListener('online', netBack)
+      offNetBack?.()
       offAppResume()
       unsubs.forEach(u => u())
     }
@@ -3038,10 +3022,20 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const buildPrefetch = useCallback(async (base: QueueState, opts?: { force?: boolean }) => {
     // 仅移动端依赖原生在 WebView 挂起期间接续播放。
     if (!isAndroid && !isIOS) return
+    // 取当前歌曲优先，尤其避免加载失败后每次切歌都再启动六首的预取。
+    const resolving = () => isAndroid && (loadingRef.current || !!failRetry.current)
+    if (resolving()) return
     const key = queueFingerprint(base)
     if (key !== queueFingerprint(queueRef.current) || (pfBusy.current && key === pfRunningKey.current)) return
     const seq = ++prefetchSeq.current
-    const current = () => seq === prefetchSeq.current && queueFingerprint(queueRef.current) === key
+    let checked = queueRef.current
+    const current = () => {
+      if (resolving() || seq !== prefetchSeq.current) return false
+      if (checked === queueRef.current) return true
+      if (queueFingerprint(queueRef.current) !== key) return false
+      checked = queueRef.current
+      return true
+    }
     pfBusy.current = true
     pfRunningKey.current = key
     try {
@@ -3077,6 +3071,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         return
       }
       // 串行取链，每就绪一首即交付连续前缀，不让慢请求阻塞第一首。
+      let networkFailures = 0
       const sent = await publishPrefetch(plan, current, async ({ index, track: t }) => {
         /*
          * 封面要么给**本地已落盘的绝对路径**，要么给网址，但绝不给空串。
@@ -3134,13 +3129,18 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           const hit = await cachedAudio(
             t.id,
             effectiveSong(t.id)?.interval || t.duration || 0,
-            effectiveSong(t.id)?.name || t.title || '',
+            t.title || effectiveSong(t.id)?.name || '', t.artist,
           ).catch(() => null)
           if (!current()) return null
           if (hit) return { ...head, path: hit }
-          const r = await resolvePlayUrl(t, { quality: qualityPickRef.current.get(t.id), cancel: () => !current() })
+          // 连续网络失败后本轮只交付本地文件和缓存，避免六首一起挤压网络。
+          if (isAndroid && networkFailures >= 2) return null
+          const r = await resolvePlayUrl(t, { prefetch: true, quality: qualityPickRef.current.get(t.id), cancel: () => !current() })
+          networkFailures = 0
+          void bridge.trace(`pf ready idx=${index} platform=${r.platform} q=${r.quality} sw=${r.switched ? 1 : 0}`)
           return { ...head, url: r.url, duration: r.duration || head.duration }
-        } catch {
+        } catch (e) {
+          networkFailures = isNetworkFailure(e instanceof Error ? e.message : String(e)) ? networkFailures + 1 : 0
           if (current()) void bridge.trace(`pf 取链失败 idx=${index}`)
           return null
         }
@@ -3152,6 +3152,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       if (!current()) return
       void bridge.trace(`pf plan base=${base.index} n=${plan.length} send=${sent}`)
       pfGap.current = sent > 0 ? 12_000 : 60_000
+      // 慢请求本身可能已耗尽整个间隔，从完成时重新计时。
+      if (isAndroid) pfBeatAt.current = Date.now()
       if (sent === plan.length && sent > 0) {
         pfSentSig.current = sig
         pfSentAt.current = Date.now()
@@ -3170,7 +3172,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
        *     歌词晚一步到不影响出声，晚很多步才影响卡上有没有词；
        *   · 拉不到就跳过（原生那边还有自己找 lrclib 的一条兜底）。
        */
-      void pushLyricsForPlan(lyricPlan, current)
+      if (!isAndroid || networkFailures < 2) void pushLyricsForPlan(lyricPlan, current)
     } finally {
       if (seq === prefetchSeq.current) {
         pfBusy.current = false

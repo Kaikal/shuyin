@@ -385,7 +385,7 @@ export interface LxHostAdapter {
 export interface LxLoadedScript {
   inited: LxInitPayload
   /** 向脚本要一个播放链接，返回 Promise<string> */
-  requestMusicUrl(source: PlatformSource, musicInfo: unknown, quality: string, timeoutMs?: number): Promise<string>
+  requestMusicUrl(source: PlatformSource, musicInfo: unknown, quality: string, timeoutMs?: number, active?: () => boolean): Promise<string>
   /** 脚本自己吐出来的日志（调试用） */
   logs: string[]
 }

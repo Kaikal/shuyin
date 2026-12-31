@@ -85,6 +85,12 @@ export function canAutoSkipLoadFailure(opts: {
     opts.queueLength > 1 && opts.hasNext
 }
 
+// Doze 可能只冻结了现有连接，网络恢复时既没有切换网卡，也没有 online 事件。
+export function networkRetryDelay(android: boolean, attempts: number): number {
+  if (attempts < 2) return 6000
+  return android ? [25_000, 60_000, 120_000][attempts - 2] ?? Infinity : Infinity
+}
+
 /** 原生按 FIFO 消费。单首取链失败时跳过该曲目，继续交付后面的可播曲目，
  * 这样移动端息屏后仍有机会自动接上下一首。 */
 export async function publishPrefetch<T, R>(

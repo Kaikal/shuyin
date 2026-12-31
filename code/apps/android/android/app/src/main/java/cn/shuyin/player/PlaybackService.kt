@@ -563,6 +563,7 @@ class PlaybackService : Service() {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
+                    emit?.invoke("network://available", "{}")
                     val wait = netWait ?: return
                     main.post { resumeAfterNet(wait, "callback") }
                 }
@@ -1098,7 +1099,8 @@ class PlaybackService : Service() {
          * 下一首直链、上一首已经停了，ExoPlayer 的 WAKE_MODE 锁不在手上）。
          * 本地文件则顺手把锁放掉（见 `keepNetAlive`）。
          */
-        keepNetAlive(trackUrl != null)
+        finishTransition()
+        keepNetAlive(trackUrl != null && autoplay)
         wantPlay = autoplay
         /* 真要放了：上一次「用户按暂停」的记号不再代表当前意图 */
         if (autoplay) pauseAt = 0L
@@ -1234,6 +1236,7 @@ class PlaybackService : Service() {
                 SleepTimer.clear()
                 cancelAutomaticResume()
                 endReason = "sleep"
+                keepNetAlive(false)
                 wantPlay = false
                 endedFlag = false
                 abandonFocus()
@@ -1298,6 +1301,7 @@ class PlaybackService : Service() {
                          * 而且下一条焦点丢失回调会把 focusLost 写脏）。
                          */
                         endReason = "natural"
+                        holdTransition()
                         endedFlag = true
                         wantPlay = false
                         abandonFocus()
@@ -1509,6 +1513,7 @@ class PlaybackService : Service() {
         cancelAutomaticResume()
         endReason = null
         wantPlay = false
+        holdTransition()
         LockScreen.trace("halt[switch] e=$epoch why=$why idx=$index want=$wantPlay")
         safe { mp?.pause() }
         abandonFocus()
@@ -1557,6 +1562,37 @@ class PlaybackService : Service() {
     private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
     private var cpuLock: android.os.PowerManager.WakeLock? = null
 
+    // 缓存文件播完后 ExoPlayer 会放锁。给 WebView 取链及短暂退避留一个有上限的窗口。
+    private var transitioning = false
+    private val releaseTransition = Runnable {
+        transitioning = false
+        keepNetAlive(wantPlay && trackUrl != null)
+    }
+
+    private fun finishTransition() {
+        main.removeCallbacks(releaseTransition)
+        transitioning = false
+    }
+
+    private fun holdTransition() {
+        main.removeCallbacks(releaseTransition)
+        transitioning = true
+        keepNetAlive(true)
+        main.postDelayed(releaseTransition, 45_000L)
+    }
+
+    fun onPendingTarget(epoch: Long, want: Boolean) {
+        main.post {
+            if (destroyed || (epoch > 0 && epoch < intentEpoch)) return@post
+            if (trackUrl != null && wantPlay) return@post
+            if (want && endReason != "sleep") holdTransition()
+            else {
+                finishTransition()
+                keepNetAlive(false)
+            }
+        }
+    }
+
     /**
      * 在线播放会话期间持有 WiFi + CPU 锁。
      *
@@ -1568,9 +1604,8 @@ class PlaybackService : Service() {
      * 网易云一起失败），表填不上，播完就停 —— 用户说的「播着播着就停止」。
      * 播本地缓存不受影响，正因为那不需要网（用户的观察完全对得上）。
      *
-     * 所以按「当前曲是不是远程源」持锁，**跟 playing 无关**：切歌间隙 playing
-     * 本来就是 false，而那正是最需要网的时候。`stopPlayback()`（队列清空 / 用户
-     * 主动停）才放。
+     * 在线起播、播放和断网恢复期间持锁，缓存曲终与等待取链只短暂持锁。
+     * 暂停、定时停止、切回缓存或服务销毁时释放。
      */
     private fun keepNetAlive(on: Boolean) {
         if (on) {
@@ -1600,6 +1635,7 @@ class PlaybackService : Service() {
     }
 
     private fun stopPlayback() {
+        finishTransition()
         endReason = null
         wantPlay = false
         endedFlag = false
@@ -1867,6 +1903,10 @@ class PlaybackService : Service() {
     /* ---------------- 状态 ---------------- */
 
     private fun push() {
+        // 包括音频焦点拒绝和 prepare 失败等早退分支，避免暂停后遗留在线锁。
+        if (!transitioning && !wantPlay && (cpuLock?.isHeld == true || wifiLock?.isHeld == true)) {
+            keepNetAlive(false)
+        }
         val p = mp
         val playing = try { p?.active == true } catch (_: Exception) { false }
         val onScreen = screenOn()
@@ -2014,6 +2054,8 @@ class PlaybackService : Service() {
      */
     private fun checkSleep() {
         if (!SleepTimer.due()) return
+        finishTransition()
+        keepNetAlive(false)
         SleepTimer.clear()
         endReason = "sleep"
         cancelAutomaticResume()
@@ -2690,6 +2732,8 @@ class PlaybackService : Service() {
      * 播放器还不存在 / 还没 prepared（首包前、正在取链）时仍然交给前端走完整链路。
      */
     private fun setPlayingInService(want: Boolean, fromFocus: Boolean = false, auto: Boolean = false) {
+        finishTransition()
+        keepNetAlive(want && trackUrl != null)
         endReason = null
         if (fromFocus && want && netStall) {
             wantPlay = true
@@ -2970,7 +3014,7 @@ class PlaybackService : Service() {
          */
         FloatingLyrics.setPlaying(playing)
         /* 灵动岛：播放期间常驻、暂停宽限后撤窗（真值同样以播放器为准） */
-        DynamicIsland.onPlaying(this, playing)
+        DynamicIsland.onPlaying(this, playing, art?.takeIf { artLoadedFor == metaCover })
         val n = buildNotification(playing)
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(1, n)
@@ -3490,6 +3534,8 @@ class PlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        finishTransition()
+        keepNetAlive(false)
         /* 服务要没了：迟到的看门狗 / 自救定时器一律不许再拉起播放 */
         destroyed = true
         prepWatch += 1

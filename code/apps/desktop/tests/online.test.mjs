@@ -660,3 +660,78 @@ test('原平台返回试听、搜索只找到不同版本时仍然拒绝播放',
   await assert.rejects(play(), /暂时取不到/)
   assert.ok(calls.every(([p]) => p === 'kg'))
 })
+
+test('时长软失败不能绕过版本校验，文件与目标同名也要排除混音署名', async t => {
+  let tag = { title: '模拟曲目 (EDM)', artist: '测试歌手' }
+  const { play, online } = await setup(t, {
+    request: noop,
+    probe: async () => ({ status: 206, duration: 218, ...tag }),
+  })
+  assert.equal(online.isNetworkFailure('暂时取不到音源（搜索超时；网络请求太密集，稍后重试）'), true)
+  await assert.rejects(play())
+  tag = { title: '模拟曲目', artist: 'DJ 测试' }
+  await assert.rejects(play())
+  assert.equal(titleMatch.versionMismatch('牡丹亭 (Live)', '牡丹亭 (Live EDM)'), true)
+  assert.equal(titleMatch.versionMismatch('牡丹亭', '牡丹亭（舞曲版）'), true)
+  assert.equal(titleMatch.versionMismatch('牡丹亭（电音版）', '牡丹亭 (EDM)'), false)
+  assert.equal(titleMatch.unexpectedDanceMix('某首歌', 'DJ 甲', '某首歌', 'DJ 甲'), false)
+})
+
+test('未校验的手动地址不进入自动接歌或复用缓存', async t => {
+  let duration = 218
+  const { play, calls } = await setup(t, {
+    request: noop,
+    probe: async () => ({ status: 206, duration }),
+  })
+  assert.equal((await play()).unverified, true)
+  await assert.rejects(play({ prefetch: true }))
+  duration = 200
+  assert.equal((await play({ prefetch: true })).unverified, undefined)
+  assert.equal(calls.length, 5)
+})
+
+test('安卓脚本请求并发受限，切歌后过期请求不会挤入网络线程池', async t => {
+  const workers = []
+  class Worker {
+    constructor() {
+      workers.push(this)
+      queueMicrotask(() => this.message({ type: 'inited' }))
+    }
+    postMessage() {}
+    terminate() {}
+    message(data) { this.onmessage({ data }) }
+  }
+  const previous = globalThis.Worker
+  globalThis.Worker = Worker
+  t.after(() => {
+    if (previous) globalThis.Worker = previous
+    else delete globalThis.Worker
+  })
+  const { createLxWorkerHost } = compile('../src/lib/lxWorkerHost.ts')({
+    './bridge': { isAndroid: true },
+    './lxWorkerBoot': { buildWorkerSource: () => '' },
+  })
+  const releases = []
+  const requests = []
+  const host = createLxWorkerHost({ client: { request: opts => new Promise(resolve => {
+    requests.push(opts)
+    releases.push(() => resolve(ok({})))
+  }) } })
+  let active = true
+  const jobs = []
+  for (let i = 0; i < 6; i++) {
+    const script = await host.load({ id: String(i), code: '' })
+    jobs.push(script.requestMusicUrl('kg', {}, '128k', 8000, () => active))
+    for (let id = 0; id < 24; id++) workers[i].message({ type: 'http', id, url: String(i) })
+  }
+  assert.equal(requests.length, 16)
+  assert.equal(requests.filter(r => r.url === '0').length, 5)
+  assert.ok(requests.every(r => r.timeout <= 4500))
+  active = false
+  for (const release of releases) release()
+  await setImmediate()
+  for (const worker of workers) worker.message({ type: 'call-res', id: 1, ok: true })
+  await Promise.all(jobs)
+  assert.equal(requests.length, 16)
+  for (let i = 0; i < workers.length; i++) await host.dispose(String(i))
+})

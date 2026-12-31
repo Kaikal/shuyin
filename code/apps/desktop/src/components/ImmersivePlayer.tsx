@@ -23,6 +23,7 @@ import { Cover } from './Cover'
 import { DiscSpectrum } from './DiscSpectrum'
 import { LyricsView } from './LyricsView'
 import { FoliaLyrics } from './FoliaLyrics'
+import { LyricSearch } from './LyricSearchForm'
 import { CoverRing } from './SpectrumLayer'
 import { ProgressControl } from './Shell'
 import { ActionSheet } from './ActionSheet'
@@ -97,9 +98,13 @@ function PlayerLyrics({ folia, live, immersive, phone, align }: {
 
   const props = {
     doc: p.lyrics, loading: p.lyricsLoading, currentTime: position, playing, live,
-    trackTitle: p.current?.title, trackArtist: p.current?.artist,
     onSeek: seekToLine,
-    onSearchOnline: (q: { title: string; artist: string }) => p.reloadLyrics(true, q),
+    // 切歌或离开歌词页就卸载输入框，避免键盘跟着焦点移到屏幕外的下一页。
+    search: live && (
+      <LyricSearch key={p.current?.id} phone={phone}
+        title={p.current?.title ?? ''} artist={p.current?.artist ?? ''}
+        onSubmit={q => p.reloadLyrics(true, q)} />
+    ),
   }
   return folia
     ? <FoliaLyrics {...props} progress={duration > 0 ? position / duration : 0} flat={phone} />
@@ -872,26 +877,36 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
      （华为平板上「Swimming」正好缺一半）。转屏既不发 visibilitychange
      也不发 focus，得自己听 resize / orientationchange。
 
-     但 resize 在手机上很吵（软键盘、地址栏收缩），每次都写 transform 会
-     把正在跑的翻页动画打断，所以只在「一页宽真的变了」时才对齐。 */
+     宽度判断只过滤 resize 噪声。手势中断后回到前台，宽度通常没变。 */
   useEffect(() => {
     if (!mobile || !open) return
     let lastW = mpW()
-    const sync = () => {
-      const w = mpW()
-      if (Math.abs(w - lastW) < 1) return
-      lastW = w
-      mpPlace(pager === 'lyric' ? -w : 0, 0)
+    const sync = (width: number) => {
+      lastW = width
+      if (mpDrag.current?.axis === 'y' && mpDrag.current.zone === 'stage') mpLift(0)
+      mpDrag.current = null
+      mpPlace(pager === 'lyric' ? -width : 0)
     }
+    const resume = () => sync(mpW())
     /* 转屏时 orientationchange 早于布局完成，读到的还是旧宽度；等一帧再量 */
-    const onShift = () => requestAnimationFrame(sync)
-    document.addEventListener('visibilitychange', sync)
-    window.addEventListener('focus', sync)
+    let frame = 0
+    const onShift = () => {
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => {
+        const w = mpW()
+        if (Math.abs(w - lastW) >= 1) sync(w)
+      })
+    }
+    document.addEventListener('visibilitychange', resume)
+    window.addEventListener('focus', resume)
+    window.addEventListener('pageshow', resume)
     window.addEventListener('resize', onShift)
     window.addEventListener('orientationchange', onShift)
     return () => {
-      document.removeEventListener('visibilitychange', sync)
-      window.removeEventListener('focus', sync)
+      cancelAnimationFrame(frame)
+      document.removeEventListener('visibilitychange', resume)
+      window.removeEventListener('focus', resume)
+      window.removeEventListener('pageshow', resume)
       window.removeEventListener('resize', onShift)
       window.removeEventListener('orientationchange', onShift)
     }
@@ -1201,8 +1216,8 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
   useEffect(() => {
     if (!open) return
     const prev = document.activeElement as HTMLElement | null
-    rootRef.current?.focus()
-    return () => prev?.focus?.()
+    rootRef.current?.focus({ preventScroll: true })
+    return () => prev?.focus?.({ preventScroll: true })
   }, [open])
 
   /* L 键切换「只留歌词」，鼠标党用右上角的按钮；F 键切 Folia 动效 */
@@ -2042,7 +2057,7 @@ export function ImmersivePlayer({ open, onClose, onOpenDetail, onOpenQueue, onTo
                       <span className="lyr-err-t">{p.trackError}</span>
                     </div>
                   ) : (
-                    <PlayerLyrics folia={foliaFx} live={open && pager === 'lyric'} immersive phone align={lyrAlign} />
+                    <PlayerLyrics folia={foliaFx} live={open && (twoCol || pager === 'lyric')} immersive phone align={lyrAlign} />
                   )}
                 </div>
               </section>

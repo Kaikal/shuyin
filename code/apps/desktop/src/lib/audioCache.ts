@@ -19,7 +19,7 @@ import { bridge, isDesktop } from './bridge'
 import { waitIdle } from './idle'
 import { clearMediaIndex, mediaIndexPaths } from './mediaCache'
 import { settings } from './settings'
-import { titleMismatch, versionMismatch } from './titleMatch'
+import { titleMismatch, unexpectedDanceMix, versionMismatch } from './titleMatch'
 import type { SearchSong } from '@shuyin/lx-provider'
 
 interface CacheEntry {
@@ -103,7 +103,7 @@ function extOf(url: string): string {
  * 都命中缓存，压根不出网，`verify` 一次都不会跑——用户听到的就是「标题写着花海，
  * 声音是邓紫棋唯一」，而且怎么重开都还是它。只有把文件本身读一遍才能发现。
  */
-export async function cachedAudio(trackId: string, expectSec = 0, expectTitle = ''): Promise<string | null> {
+export async function cachedAudio(trackId: string, expectSec = 0, expectTitle = '', expectArtist = ''): Promise<string | null> {
   await boot()
   const e = index.get(trackId)
   if (!e) return null
@@ -140,7 +140,8 @@ export async function cachedAudio(trackId: string, expectSec = 0, expectTitle = 
   if (expectTitle) {
     const t = await bridge.localAudioTags(p).catch(() => ({ title: '', artist: '' }))
     /* 版本也要判：缓存里那一份可能是 DJ 版 / 伴奏，名字明明「包含」原版歌名 */
-    if (titleMismatch(t.title, expectTitle) || versionMismatch(t.title, expectTitle)) return dropWrong()
+    if (titleMismatch(t.title, expectTitle) || versionMismatch(t.title, expectTitle) ||
+        unexpectedDanceMix(t.title, t.artist, expectTitle, expectArtist)) return dropWrong()
   }
   return p
 }

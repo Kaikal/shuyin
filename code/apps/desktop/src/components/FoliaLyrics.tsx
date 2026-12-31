@@ -19,8 +19,6 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { LyricsDoc } from '@shuyin/core'
-import { IconRefresh } from './icons'
-import { LyricSearchForm } from './LyricSearchForm'
 import { lyricsLookDef, useLyricsLook } from '../lib/lyricsLook'
 import { indexAt, lineSpan, lyricProgress, lyricTimingLabel, wordPosition, useLyricClock, useLyricFrames } from '../lib/smoothClock'
 import { visualWidth } from '../lib/textFit'
@@ -33,11 +31,7 @@ interface Props {
   /** 0~1，驱动背景光晕漂移 */
   progress?: number
   onSeek?(t: number): void
-  /** 点了「在线搜索歌词」并提交歌名/歌手后才触发：q 是用户改过的关键词 */
-  onSearchOnline?(q: { title: string; artist: string }): void
-  /** 预填到搜索框里的当前曲目信息 */
-  trackTitle?: string
-  trackArtist?: string
+  search?: React.ReactNode
   /**
    * 这块歌词现在看不看得见（默认 true）：看不见就停止逐帧更新。
    * 不叫 active：组件里 `active` 已经是「当前句下标」。
@@ -104,15 +98,13 @@ function rand(seed: number): number {
   return x - Math.floor(x)
 }
 
-export function FoliaLyrics({ doc, loading, currentTime, playing, progress = 0, onSeek, onSearchOnline, trackTitle, trackArtist, live = true, flat = false }: Props) {
+export function FoliaLyrics({ doc, loading, currentTime, playing, progress = 0, onSeek, search, live = true, flat = false }: Props) {
   const [lookId] = useLyricsLook()
   const look = lyricsLookDef(lookId)
   const boxRef = useRef<HTMLDivElement>(null)
   const [box, setBox] = useState({ w: 900, h: 420 })
   /** 滚轮临时偏移（正 = 往后看） */
   const [off, setOff] = useState(0)
-  /** 空态里「在线搜索歌词」点开后才显示歌名/歌手输入框 */
-  const [searching, setSearching] = useState(false)
   const holdRef = useRef(0)
   /** 还没凑满一句的滚轮残余：见 onWheel 的累积 */
   const wheelAcc = useRef(0)
@@ -288,22 +280,10 @@ export function FoliaLyrics({ doc, loading, currentTime, playing, progress = 0, 
   if (!lines.length) {
     return (
       <div className="folia" ref={boxRef}>
-        <div className="folia-empty" data-searching={searching ? 'true' : undefined}>
+        <div className="folia-empty">
           <div className="t">暂无歌词</div>
           <div className="s">已检查同名 .lrc 文件与内嵌歌词标签</div>
-          {onSearchOnline && (searching ? (
-            /* 点了「在线搜索歌词」才展开：歌名 / 歌手都能改，预填当前曲目 */
-            <LyricSearchForm
-              title={trackTitle ?? ''}
-              artist={trackArtist ?? ''}
-              onSubmit={q => { setSearching(false); onSearchOnline(q) }}
-              onCancel={() => setSearching(false)}
-            />
-          ) : (
-            <button className="ghost-btn" onClick={() => setSearching(true)}>
-              <IconRefresh width={13} height={13} /> 在线搜索歌词
-            </button>
-          ))}
+          {search}
         </div>
       </div>
     )

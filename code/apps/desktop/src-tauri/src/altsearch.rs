@@ -13,8 +13,7 @@
 //!   · 按分数从高到低最多试 3 个候选，再把候选平台的归一化 `raw` 交给音源脚本
 //!     `host.resolve` 取链。
 //!
-//! 只负责「找到另一平台的歌并取到链接」；探活、试听检测、切卡仍由 `player.rs`
-//! 调用的外层统一处理，避免两套判定分叉。
+//! 每条候选交给 `player.rs` 的统一校验逻辑。网页、试听或错版不能挡住后面的候选。
 
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -53,7 +52,6 @@ struct Target {
 struct SearchHit {
     platform: &'static str,
     name: String,
-    singers: Vec<String>,
     interval: f64,
     raw: Value,
     score: f64,
@@ -421,7 +419,8 @@ fn version_tags(s: &str) -> Vec<&'static str> {
     push(
         "dj",
         has_dj_word(&l)
-            || ["咚鼓", "弹鼓", "慢摇", "车载", "抖音", "越南鼓", "社会摇", "电音"]
+            || ["edm", "phonk", "club mix", "clubmix"].iter().any(|word| ascii_word_match(&l, word))
+            || ["咚鼓", "弹鼓", "慢摇", "车载", "抖音", "越南鼓", "社会摇", "电音", "电摇", "电子版", "舞曲版", "蹦迪", "重低音"]
                 .iter()
                 .any(|n| l.contains(n)),
     );
@@ -445,7 +444,17 @@ fn version_tags(s: &str) -> Vec<&'static str> {
 }
 
 /// 与 `titleMatch.ts::versionMismatch` 相同。
-fn version_mismatch(a: &str, b: &str) -> bool {
+fn dance_mix(tags: &[&str]) -> bool {
+    tags.contains(&"dj") || tags.contains(&"remix")
+}
+
+pub(crate) fn unexpected_dance_mix(title: &str, artist: &str, want: &str, singers: &str) -> bool {
+    !want.trim().is_empty() && !singers.trim().is_empty()
+        && dance_mix(&version_tags(artist)) && !dance_mix(&version_tags(title))
+        && !dance_mix(&version_tags(want)) && !dance_mix(&version_tags(singers))
+}
+
+pub(crate) fn version_mismatch(a: &str, b: &str) -> bool {
     if a.trim().is_empty() || b.trim().is_empty() {
         return false;
     }
@@ -455,7 +464,7 @@ fn version_mismatch(a: &str, b: &str) -> bool {
         return false;
     }
     if !ta.is_empty() && !tb.is_empty() {
-        return !ta.iter().any(|x| tb.contains(x));
+        return dance_mix(&ta) != dance_mix(&tb) || !ta.iter().any(|x| tb.contains(x));
     }
     let hard = ["dj", "remix", "instrumental", "live"];
     let one = if !ta.is_empty() { ta } else { tb };
@@ -494,7 +503,9 @@ fn score_match(target: &Target, cand_name: &str, cand_singers: &[String], cand_i
     if is_instrumental(cand_name) {
         s -= 45.0;
     }
-    if version_mismatch(cand_name, &target.name) {
+    if version_mismatch(cand_name, &target.name)
+        || unexpected_dance_mix(cand_name, &cand_singers.join(" / "), &target.name, &target.singers.join(" / "))
+    {
         s -= 70.0;
     }
     s
@@ -925,7 +936,6 @@ fn search_once(
             best = Some(SearchHit {
                 platform: plat,
                 name,
-                singers,
                 interval,
                 raw,
                 score: sc,
@@ -984,6 +994,7 @@ pub fn resolve(
     quality: &str,
     budget_ms: u64,
     deny: &[String],
+    probe: impl FnMut(&str) -> Result<f64, String>,
 ) -> Result<ResolvedAlt, String> {
     if scripts.is_empty() {
         return Err("没有可用音源脚本".into());
@@ -1063,34 +1074,47 @@ pub fn resolve(
         ));
     }
 
-    let total = hits.len().min(MAX_ALT_TRIES);
+    resolve_hits(hits, duration, budget_ms, deny, |hit, left, excluded| {
+        host.resolve_excluding(scripts, hit.platform, quality, &hit.raw, cookies, left, excluded)
+    }, probe)
+}
+
+fn resolve_hits(
+    hits: Vec<SearchHit>,
+    duration: f64,
+    budget_ms: u64,
+    deny: &[String],
+    mut fetch: impl FnMut(&SearchHit, u64, &[String]) -> Result<String, String>,
+    mut probe: impl FnMut(&str) -> Result<f64, String>,
+) -> Result<ResolvedAlt, String> {
+    let mut excluded = deny.to_vec();
     let t0 = Instant::now();
     let mut resolve_errors: Vec<String> = Vec::new();
-    for hit in hits.into_iter().take(total) {
+    for hit in hits.into_iter().take(MAX_ALT_TRIES) {
         let elapsed = t0.elapsed().as_millis() as u64;
         if elapsed >= budget_ms {
             break;
         }
-        let left = (budget_ms - elapsed).min(ALT_RESOLVE_BUDGET_MS).max(1_500);
+        let left = (budget_ms - elapsed).min(ALT_RESOLVE_BUDGET_MS);
+        if left < 1_500 { break; }
         crate::player::log(&format!(
-            "跨平台兜底：命中 {} \"{}\" / {}（{}分，{}s） -> 取链",
+            "跨平台兜底：命中 {}（{}分，{}s） -> 取链",
             hit.platform,
-            hit.name,
-            hit.singers.join("/"),
             hit.score.round() as i64,
             hit.interval.round() as i64
         ));
-        match host.resolve_excluding(
-            scripts,
-            hit.platform,
-            quality,
-            &hit.raw,
-            cookies,
-            left,
-            deny,
-        ) {
-            Ok(url) if !url.is_empty() => {
-                let secs = if hit.interval > 0.0 { hit.interval } else { duration };
+        match fetch(&hit, left, &excluded) {
+            Ok(url) if !url.is_empty() && !excluded.contains(&url) => {
+                let secs = match probe(&url) {
+                    Ok(d) if d > 0.0 => d,
+                    Ok(_) if hit.interval > 0.0 => hit.interval,
+                    Ok(_) => duration,
+                    Err(e) => {
+                        excluded.push(url);
+                        resolve_errors.push(format!("{}探活失败：{}", platform_name(hit.platform), short_err(&e)));
+                        continue;
+                    }
+                };
                 return Ok(ResolvedAlt {
                     url,
                     platform: hit.platform,
@@ -1098,7 +1122,7 @@ pub fn resolve(
                     duration: secs,
                 });
             }
-            Ok(_) => resolve_errors.push(format!("{}返回了空地址", platform_name(hit.platform))),
+            Ok(_) => resolve_errors.push(format!("{}返回空地址或重复地址", platform_name(hit.platform))),
             Err(e) => resolve_errors.push(format!("{}{}", platform_name(hit.platform), short_err(&e))),
         }
     }
@@ -1119,6 +1143,29 @@ pub fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bad_audio_does_not_hide_a_playable_alternative() {
+        let hits = ["kw", "wy", "tx"].map(|platform| SearchHit {
+            platform, name: String::new(), interval: 180.0, raw: Value::Null, score: 90.0,
+        });
+        let mut checked = Vec::new();
+        let result = resolve_hits(
+            hits.into(), 180.0, 9_000, &["original".into()],
+            |hit, _, excluded| {
+                assert_eq!(excluded[0], "original");
+                if hit.platform != "kw" { assert_eq!(excluded[1], "html"); }
+                Ok(if hit.platform == "tx" { "full" } else { "html" }.into())
+            },
+            |url| {
+                checked.push(url.to_owned());
+                if url == "html" { Err("不是音频".into()) } else { Ok(181.0) }
+            },
+        ).unwrap();
+        assert_eq!(checked, ["html", "full"]);
+        assert_eq!(result.platform, "tx");
+        assert_eq!(result.duration, 181.0);
+    }
 
     fn target(name: &str, singers: &[&str], interval: f64) -> Target {
         Target {

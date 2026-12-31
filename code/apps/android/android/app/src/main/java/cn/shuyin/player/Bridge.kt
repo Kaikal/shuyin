@@ -148,7 +148,7 @@ class Bridge(private val web: WebView) {
      */
     private val CONTROL = setOf(
         "pause", "resume", "stop", "seek", "set_volume",
-        "play_file", "play_url", "player_state", "spectrum",
+        "play_file", "play_url", "player_state", "spectrum", "set_pending_target", "clear_pending_target",
     )
 
     /** 下载进度表：dest → [已写, 总量] */
@@ -231,9 +231,17 @@ class Bridge(private val web: WebView) {
         if (cmd in NETWORK && netSeq.incrementAndGet() % 32 == 0) {
             LockScreen.trace("net q=${netExec.queue.size} active=${netExec.activeCount} done=${netSeq.get()}")
         }
+        val queuedAt = android.os.SystemClock.elapsedRealtime()
         try {
             lane.execute {
                 try {
+                    if (cmd in NETWORK) {
+                        val budget = if (cmd == "probe_audio_url") 4000
+                            else args.optJSONObject("req")?.optInt("timeout", 10000) ?: 10000
+                        if (android.os.SystemClock.elapsedRealtime() - queuedAt >= budget.coerceIn(1000, 10000)) {
+                            throw IllegalStateException("网络队列超时")
+                        }
+                    }
                     /* 交互命令加一把「同时只许一个」的锁：系统只认最后一次 ActivityResult */
                     val out = if (cmd in INTERACTIVE) uiLane { dispatch(cmd, args) } else dispatch(cmd, args)
                     reply(id, true, encode(out))
@@ -329,20 +337,19 @@ class Bridge(private val web: WebView) {
             )
             null
         }
-        /*
-         * 待播目标（对应 iOS/Rust 的 pending 后台接力）：安卓端 WebView 锁屏时
-         * 不会被整页挂起，且原生没有内嵌 QuickJS 音源宿主、拿不到取链能力，
-         * 后台接力仍由 JS 的 resolvePlayUrl 完成；这里只留痕并回成功，让前端
-         * 统一调用不报错。回前台冻结残值由 JS visibilitychange 收口重试。
-         */
+        // 安卓取链在 WebView，播放器从缓存切到在线曲目时也需要短暂保活。
         "set_pending_target" -> {
+            val epoch = a.optLong("epoch", 0L)
+            val want = a.optBoolean("want", true)
+            PlaybackService.instance?.onPendingTarget(epoch, want)
             LockScreen.trace(
                 "pending set idx=${a.optInt("index", -1)} ep=${a.optLong("epoch", 0L)}" +
-                    " want=${a.optBoolean("want", true)} id=${a.optString("id", "")} (js-driven)",
+                    " want=$want (js-driven)",
             )
             null
         }
         "clear_pending_target" -> {
+            if (a.optBoolean("resetRelay")) PlaybackService.instance?.onPendingTarget(0, false)
             LockScreen.trace("pending clear resetRelay=${a.optBoolean("resetRelay", false)}")
             null
         }

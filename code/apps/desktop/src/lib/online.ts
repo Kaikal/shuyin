@@ -23,7 +23,7 @@ import { createLxWorkerHost } from './lxWorkerHost'
 import { bridge } from './bridge'
 import { KEYS, settings } from './settings'
 import { bootPlatformAccounts, cookieOf, setProfileLoader, accountOf } from './platformAccount'
-import { bareTitle, lyricName, sameLyricVersion, titleMismatch, versionMismatch } from './titleMatch'
+import { bareTitle, lyricName, sameLyricVersion, titleMismatch, unexpectedDanceMix, versionMismatch } from './titleMatch'
 import { normalizeCoverUrl } from './coverHost'
 import * as sourceHealth from './sourceHealth'
 import { createBuiltinSource } from './builtinSource'
@@ -168,6 +168,17 @@ export const sourceManager = new SourceManager({
      * 还有少数干脆不回状态（0），那些不能当失败。
      */
     if (info.status >= 400) throw new Error(`直链返回 HTTP ${info.status}（地址可能已过期）`)
+    // 明确的错曲、错版优先于所有软失败，否则时长偏差会把它当作可用的备用地址。
+    const title = info.title?.trim() ?? ''
+    const expected = exp?.title ?? ''
+    if (titleMismatch(title, expected)) throw new Error('音源给的是另一首歌')
+    if (versionMismatch(title, expected) ||
+        unexpectedDanceMix(title, info.artist ?? '', expected, exp?.artist ?? '')) {
+      throw new Error('音源给的是另一个版本')
+    }
+    if (/^text\/|json|xml/i.test(info.contentType ?? '') || info.got === 0) {
+      throw new Error('直链没有返回音频')
+    }
     /*
      * 下面的失败分「软」「硬」两类，这个区分决定了**网络慢的时候能不能出声**：
      *
@@ -208,35 +219,6 @@ export const sourceManager = new SourceManager({
        */
       if (info.duration < want * 0.6) throw new Error(msg)
       throw new SoftVerifyError(url, '', msg)
-    }
-    /*
-     * 最后一道：**音频文件自己写的歌名**。
-     *
-     * 时长拦不住「长度几乎一样的两首歌」。实测栽过两次：
-     *   · 《花海》→ 邓紫棋《唯一》（253.7 秒）
-     *   · 《孤勇者》（256 秒）→ 还是《唯一》（253.7 秒，差 2.3 秒，稳稳在 6% 容差里）
-     * 两次都是某个音源把这条 id 解析成了别处的文件，校验全绿、耳机里是另一首歌。
-     *
-     * 文件里带着 TITLE 就是硬证据。只在**两边都有正经歌名**且互相完全不包含时判失败：
-     *   · 标签是空的（大量 m4a / 无标签源）→ 跳过，不误杀
-     *   · 「花海」vs「花海 (DJ 阿若版)」→ 去掉括号后缀后互相包含 → 放行
-     *   · 「孤勇者」vs「唯一」→ 完全不沾边 → 判失败，让降级链换下一档 / 换源
-     */
-    const tagTitle = (info.title || '').trim()
-    if (titleMismatch(tagTitle, exp?.title)) {
-      throw new Error(`音源给的不是这首歌（文件里写的是《${tagTitle}》）`)
-    }
-    /*
-     * 最后一道之二：**版本**。
-     *
-     * 上面那条只比「核心歌名」——括号里的东西整块被丢掉，于是
-     * 《寂寞才说爱》和《寂寞才说爱 (DJ版)》被当成同一首。用户 2026-11 报的就是
-     * 「日推点原版，出来的是 DJ 版，歌词还全对不上」。
-     * 文件标签里写着 DJ / 混音 / 伴奏，而我们要的是原版 → 判失败，让降级链
-     * 换源、换平台（跨平台那条会按版本扣分，挑到真正的原版）。
-     */
-    if (versionMismatch(tagTitle, exp?.title)) {
-      throw new Error(`音源给的是另一个版本（文件里写的是《${tagTitle}》，要的是《${exp?.title ?? '原版'}》）`)
     }
   },
 })
@@ -1272,7 +1254,8 @@ function scoreMatch(
    * 以前按 -45 算过：DJ 版靠「歌名完全一致 + 歌手一致 + 时长接近」能拿 73，
    * 照样过线被选中——等于没拦。现在落到 48，稳稳出局。
    */
-  if (versionMismatch(cand.name, target.name)) s -= 70
+  if (versionMismatch(cand.name, target.name) ||
+      unexpectedDanceMix(cand.name, cand.singer.join(' / '), target.name, target.singer.join(' / '))) s -= 70
   return s
 }
 
@@ -1533,7 +1516,8 @@ async function searchElsewhere(
     try {
       const r = await sourceManager.getMusicUrl(h.platform, h.song.raw, startingQuality(h.song, quality), {
         expectDuration: h.song.interval || song.interval || 0,
-        expectTitle: h.song.name,
+        expectTitle: song.name,
+        expectArtist: song.singer.join(' / '),
         budgetMs,
         bail: () => {
           bail()
@@ -1631,7 +1615,7 @@ const NETISH = /超时|timeout|resolve host|无法连接|连接被|网络|断开
  */
 export function isNetworkFailure(msg: string): boolean {
   if (!msg) return false
-  if (/网络不稳|恢复后会自动重试/.test(msg)) return true
+  if (/网络不稳|恢复后会自动重试|网络请求太密集|网络队列超时/.test(msg)) return true
   if (/Unable to resolve host|No address associated|Failed to connect|EAI_AGAIN|ENOTFOUND|ENETUNREACH|UnknownHost/i.test(msg)) return true
   /* 多家平台同时超时 = 网断了 / 被挂起，而不是某一家抽风 */
   return (msg.match(/超时|timeout|timed out/gi) || []).length >= 2
@@ -1862,6 +1846,7 @@ export async function resolvePlayUrl(
      * 不传 —— 下载是「用户明确排进队列的任务」，不该被切歌顶掉。
      */
     cancel?: () => boolean
+    prefetch?: boolean
   } = {},
 ): Promise<ResolvedPlay> {
   /*
@@ -1930,7 +1915,7 @@ export async function resolvePlayUrl(
       lyricSong: extra.matched ?? song,
     }
     if (r.unverified) out.unverified = true
-    if (canReuse(opts)) urlCache.set(key, { ...out, at: Date.now() })
+    if (!r.unverified && canReuse(opts)) urlCache.set(key, { ...out, at: Date.now() })
     return out
   }
 
@@ -1995,7 +1980,8 @@ export async function resolvePlayUrl(
           bail: checkActive,
           exclude: opts.exclude,
           expectDuration: known.interval || wantDur,
-          expectTitle: known.name,
+          expectTitle: song.name,
+          expectArtist: song.singer.join(' / '),
         })
         return { kind: 'known', r, platform: known.source, dur: known.interval || wantDur }
       } catch (e) {
@@ -2017,6 +2003,7 @@ export async function resolvePlayUrl(
         sourceId: opts.sourceId,
         expectDuration: wantDur,
         expectTitle: song.name,
+        expectArtist: song.singer.join(' / '),
       })
       return { kind: 'own', r, platform: song.source, dur: wantDur }
     })()))
@@ -2085,7 +2072,8 @@ export async function resolvePlayUrl(
           sourceId: opts.sourceId,
           expectDuration: wantDur,
           expectTitle: song.name,
-          allowUnverified: true,
+          expectArtist: song.singer.join(' / '),
+          allowUnverified: !opts.prefetch,
           budgetMs: Math.min(6_000, left),
         })
         // allowUnverified 允许软校验兜底，重试直接通过校验的地址同样有效。

@@ -5,7 +5,9 @@
 //! `Player` 句柄（Send + Sync），通过 mpsc 发命令、通过共享原子量读状态。
 
 mod progress;
+mod relay_recovery;
 use progress::{MediaClock, OutputWatch};
+use relay_recovery::relay_retry_later;
 use rodio::mixer::Mixer;
 use rodio::{Decoder, OutputStreamBuilder, Sink, Source};
 use rustfft::num_complex::Complex;
@@ -957,7 +959,9 @@ impl Iterator for PrefetchSource {
                     if started {
                         log_line("预取欠载：等解码/网络数据（吐静音撑住）");
                     }
-                    self.hold = PF_HOLD;
+                    // 包括本次返回在内必须补完整声道帧，否则每次欠载都可能令左右声道错位。
+                    let channels = u32::from(self.channels);
+                    self.hold = PF_HOLD.div_ceil(channels) * channels - 1;
                     // 进入欠载：这一采样先按未衰减的斜坡吐出去，后面的 hold 分支持续降
                     return Some(self.last * self.ramp);
                 }
@@ -1145,6 +1149,7 @@ pub struct Shared {
     pub auto: AtomicI64,
     /// 前端递来的预告表（FIFO）：曲终就取队头自己放
     pub prefetch: Mutex<VecDeque<PrefetchItem>>,
+    prefetch_changed: std::sync::Condvar,
     /// 这张预告表是**从哪个下标算起**的（`next_prefetch` 递过来的 base）。
     ///
     /// 为什么必须有：表是 FIFO，原生曲终无脑取队头。用户连着点了两下「下一首」
@@ -1208,11 +1213,8 @@ pub struct Shared {
     /// 又回到暂停。把这个状态直接答给前端，它就能当场决定要不要重新加载，
     /// 而不是等 900ms 的回查超时再推倒重来（用户听到的就是「咔一下、转圈、又从头放」）。
     pub has_sink: AtomicBool,
-    /// 后台「取链全失败 → 过一会儿再试」的重试线程是否已经在跑。
-    ///
-    /// 防重复：一次失败会从好几个地方触发重试（曲终兜底、加载失败兜底），
-    /// 不挡一下就会同时起一堆线程对着同一个平台猛打。
-    pub relay_retrying: AtomicBool,
+    /// 同一代只排一次重试。旧的等待线程不能拦住新一轮接歌。
+    retry_generation: AtomicU64,
     /// iOS：音频会话被别的 App / 来电打断过，输出流（AudioUnit）已被系统停用。
     ///
     /// cpal 0.16 的 iOS host 根本不监听 AVAudioSession 中断，rodio 的
@@ -1353,16 +1355,7 @@ pub struct Shared {
     /// 但引擎还在放上一首，`sh.index` 还没动。这期间用户再按一次下一曲，
     /// 不能还从旧下标算，否则两下只前进一首、中间那首被跳过。
     pub relay_target: AtomicUsize,
-    /// relay 这一轮已经试到第几首（失败后下一轮从这里**往后**接）。
-    ///
-    /// 2026-12-18 实锤的死循环：relay 对 idx=17/18/19/20 四首连续失败，
-    /// 整轮全废时把 `relay_target` 清成 MAX；15 秒后 `relay_retry_later`
-    /// 从 `sh.index`（最后成功出声的 16）重新算，于是又取 17→18→19→20，
-    /// 每轮 51 秒、永远不往前挪一步。用户听到的就是「播一会儿就停，
-    /// 停了再也不动」。游标记住「试到哪儿了」，下一轮从它往后接。
-    ///
-    /// 只在 relay 失败链里用：成功出声 / 用户重新点歌 / 换队列都会清掉，
-    /// 不会把用户按的「下一曲」带偏。
+    /// 仅自动接歌连续失败时，记住最后失败的位置。后续检查范围固定，失败不移动它。
     pub relay_cursor: AtomicUsize,
     /// 当前有几条 relay 取链线程还在飞（0 = 没有）。
     ///
@@ -1454,6 +1447,7 @@ impl Default for Shared {
             ended: AtomicBool::new(false),
             auto: AtomicI64::new(-1),
             prefetch: Mutex::new(VecDeque::new()),
+            prefetch_changed: std::sync::Condvar::new(),
             pf_base: AtomicUsize::new(usize::MAX),
             seeking: AtomicBool::new(false),
             error: Mutex::new(None),
@@ -1468,7 +1462,7 @@ impl Default for Shared {
             epoch_reset_at: AtomicU64::new(0),
             relayed: AtomicI64::new(-1),
             has_sink: AtomicBool::new(false),
-            relay_retrying: AtomicBool::new(false),
+            retry_generation: AtomicU64::new(u64::MAX),
             relay_waiting: AtomicBool::new(false),
             pending_target: AtomicUsize::new(usize::MAX),
             pending_epoch: AtomicU64::new(0),
@@ -2190,7 +2184,7 @@ impl Player {
                                 sh.ended.store(true, Ordering::SeqCst);
                                 crate::resume::mark_net_wait(true);
                                 crate::resume::mark_stalled(false);
-                                relay_retry_later(sh.clone(), tx_self.clone(), true);
+                                relay_retry_later(sh.clone(), tx_self.clone(), sh.load_gen.load(Ordering::SeqCst));
                             } else if expired
                                 && allow_rebind(&sh, index)
                                 && rebind_same_track(&sh, &tx_self, index, Some(&path), None)
@@ -2601,6 +2595,8 @@ impl Player {
                              * 醒来看到 `pause_at` 有值就收手，重试一次后又停）。
                              */
                             *sh.pause_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            sh.want_play.store(true, Ordering::SeqCst);
+                            sh.pause_hold_until.store(0, Ordering::SeqCst);
                             sh.relay_target.store(pend, Ordering::SeqCst);
                             if relay_dir(&sh, &tx_self, 0, Dir::Next, true, true) {
                                 continue;
@@ -3411,7 +3407,7 @@ impl Player {
                                      * 等源自愈）：不用再补刀，也别把看门狗跑成空转。
                                      */
                                     if sh3.ended.load(Ordering::SeqCst)
-                                        || sh3.relay_retrying.load(Ordering::SeqCst)
+                                        || sh3.retry_generation.load(Ordering::SeqCst) == gen3
                                     {
                                         return;
                                     }
@@ -3582,7 +3578,8 @@ impl Player {
             let has_pending = pending_idx != usize::MAX
                 && chain_has_pending(&payload.items, pending_idx, &pending_id);
             let has_relay = relay_idx != usize::MAX
-                && chain_has_pending(&payload.items, relay_idx, "");
+                && chain_has_pending(&payload.items, relay_idx, c.items.iter()
+                    .find(|it| it.index == relay_idx).map_or("", |it| it.id.as_str()));
             *c = payload;
             (same, empty, has_pending, has_relay)
         };
@@ -3658,6 +3655,7 @@ impl Player {
             q.extend(items);
             sh.pf_base.store(base, Ordering::SeqCst);
         }
+        sh.prefetch_changed.notify_all();
     }
 
     /// 用户按的暂停（界面 / 锁屏卡 / 耳机线控 / 托盘 / 画中画那颗键）。
@@ -4891,14 +4889,6 @@ fn epoch_stale(sh: &Shared, epoch: u64) -> bool {
         reset_at > 0 && now_ms().saturating_sub(reset_at) < EPOCH_RESET_GRACE_MS;
     epoch < latest && !just_reset
 }
-/// 全失败之后自愈重试：轮数（跨轮次累计，不再是每轮重开的假预算）与间隔。
-///
-/// · 非断网（歌/源此刻没货）：首轮已经连试 4 首（`RELAY_SKIP_MAX + 1`），
-///   后续自愈每轮只再试 1 首、10 轮 × 15 秒（含取链时间约 4~5 分钟），
-///   既不会几秒钟把整张歌单吃空，也能等过源簇几分钟的抖动；
-/// · 断网等待：12 轮 × 30 秒 ≈ 6 分钟（地铁过隧道 / 进车库够用）。
-const RELAY_RETRY_MAX: usize = 10;
-const RELAY_RETRY_SECS: u64 = 15;
 /// 断网/全源失效等待的最大自愈轮数。
 ///
 /// 30 × 30s ≈ 15 分钟：地铁隧道、电梯、地下车库，或者音源站整体抽风一两轮，
@@ -5024,24 +5014,21 @@ fn alt_resolve_playable(
         quality,
         9_000,
         deny,
+        |url| probe_full_track(url, item),
     )?;
-    match probe_audio_retry(&alt.url, 2) {
+    log_line(&format!(
+        "跨平台兜底成功 idx={} {} -> {}", item.index, item.platform, alt.platform
+    ));
+    Ok((alt.url, alt.duration))
+}
+
+fn probe_full_track(url: &str, item: &crate::srchost::ChainItem) -> Result<f64, String> {
+    match probe_audio_retry(url, 2, item) {
         Ok(p) if p.got >= 8 * 1024 && !looks_like_trial(&p, item.duration) => {
-            let dur = if p.duration > 0.0 {
-                p.duration
-            } else if alt.duration > 0.0 {
-                alt.duration
-            } else {
-                item.duration
-            };
-            log_line(&format!(
-                "跨平台兜底成功 idx={} \"{}\" {} -> {}（{}/{}B）",
-                item.index, item.title, item.platform, alt.platform, p.content_type, p.got
-            ));
-            Ok((alt.url, dur))
+            Ok(p.duration)
         }
-        Ok(p) => Err(format!("跨平台候选探活太短或试听 {}B", p.got)),
-        Err(e) => Err(format!("跨平台候选探活失败：{e}")),
+        Ok(p) => Err(format!("太短或试听 {}B", p.got)),
+        Err(e) => Err(e),
     }
 }
 
@@ -5215,7 +5202,7 @@ fn respawn_from_other_source(
                     });
                 } else if !relay_next(&sh2, &tx2) {
                     sh2.ended.store(true, Ordering::SeqCst);
-                    relay_retry_later(sh2.clone(), tx2.clone(), true);
+                    relay_retry_later(sh2.clone(), tx2.clone(), gen);
                 }
             }
         }
@@ -5250,6 +5237,23 @@ fn allow_rebind(sh: &Shared, index: usize) -> bool {
     true
 }
 
+// 和前端同步，在备用地址进入预取表或复用列表之前检查文件标签。
+fn check_probe_track(p: &crate::net::ProbeAudio, item: &crate::srchost::ChainItem) -> Result<(), String> {
+    if crate::ios_media::title_mismatch(&p.title, &item.title)
+        || crate::altsearch::version_mismatch(&p.title, &item.title)
+        || crate::altsearch::unexpected_dance_mix(&p.title, &p.artist, &item.title, &item.artist)
+    {
+        return Err("音频文件与目标曲目或版本不符".into());
+    }
+    let want = item.duration;
+    if want >= 45.0 && p.duration > 0.0 && !looks_like_trial(p, want)
+        && (p.duration - want).abs() > (want * 0.06).max(10.0)
+    {
+        return Err("音频文件时长与目标曲目不符".into());
+    }
+    Ok(())
+}
+
 /// 探活一次可能死在「连接复用失效」上，这种**必须重试**。
 ///
 /// 2026-12-11 的日志里有一整条链路是这样的：
@@ -5260,11 +5264,18 @@ fn allow_rebind(sh: &Shared, index: usize) -> bool {
 ///
 /// 只对链路类错误重试：`403` / `不是音频` / `试听片段` 重试多少次都是同一个结果，
 /// 那些交给上层换源。
-fn probe_audio_retry(url: &str, tries: usize) -> Result<crate::net::ProbeAudio, String> {
+fn probe_audio_retry(
+    url: &str,
+    tries: usize,
+    item: &crate::srchost::ChainItem,
+) -> Result<crate::net::ProbeAudio, String> {
     let mut last = String::new();
     for i in 0..tries.max(1) {
         match crate::net::probe_audio(url) {
-            Ok(p) => return Ok(p),
+            Ok(p) => {
+                check_probe_track(&p, item)?;
+                return Ok(p);
+            }
             Err(e) => {
                 let retry = link_retryable(&e);
                 last = e;
@@ -5471,7 +5482,9 @@ fn rebind_same_track(
                     "play 失败 idx={index} 同曲换源失败：{why} -> 试跨平台兜底"
                 ));
                 let q_alt = crate::srchost::cap_quality(&item.quality, LIVE_CAP);
-                match alt_resolve_playable(&host, &scripts, &cookies, &item, &q_alt, &deny) {
+                let alt = alt_resolve_playable(&host, &scripts, &cookies, &item, &q_alt, &deny);
+                if sh2.load_gen.load(Ordering::SeqCst) != gen { return; }
+                match alt {
                     Ok((url, dur)) => {
                         log_line(&format!("play 失败 idx={index} 跨平台兜底成功（{dur:.0}s）"));
                         let _ = tx2.send(Cmd::Play {
@@ -5499,7 +5512,9 @@ fn rebind_same_track(
          * 取到链 ≠ 能播：这条新地址照样可能是 404 / 一页 HTML / 试听片段。
          * 探活一次（16KB / 4 秒），过了才喂给播放器。
          */
-        match probe_audio_retry(&url, 2) {
+        let probe = probe_audio_retry(&url, 2, &item);
+        if sh2.load_gen.load(Ordering::SeqCst) != gen { return; }
+        match probe {
             Ok(p) if p.got >= 8 * 1024 && !looks_like_trial(&p, item.duration) => {
                 log_line(&format!(
                     "play 失败 idx={index} 同曲换源成功（{}/{}B）",
@@ -5556,7 +5571,8 @@ fn relay_dir(
      * 一步跨 1、2、3、4 首，中间六首既没取链也没出声）。现在只认 `relay_target`，
      * 每次失败只往前挪一首。
      */
-    let engine_cur = sh.index.load(Ordering::SeqCst);
+    let ticket = sh.recovery_ticket();
+    let engine_cur = ticket.index;
     let pending = sh.relay_target.load(Ordering::SeqCst);
     let cur = if pending != usize::MAX { pending } else { engine_cur };
     if cur == usize::MAX {
@@ -5568,7 +5584,6 @@ fn relay_dir(
     };
     let mut from = cur;
     let mut tries = tries;
-    let ticket = sh.recovery_ticket();
     let (scripts, cookies, item, ready, local, raw) = loop {
         let Ok(chain) = sh.chain.lock() else { return false };
         /*
@@ -5601,16 +5616,7 @@ fn relay_dir(
         // 锁屏时没有前端消费 ended。缺原料也先查预取和磁盘，再按实际队列顺序
         // 找后续可用项。重试同曲、手动换曲和断网等待都保留原有目标。
         let ready = ready_src(sh, item.index);
-        let local = if ready.is_none() {
-            item.path.clone()
-                .filter(|p| !p.is_empty() && std::path::Path::new(p).is_file())
-                .or_else(|| {
-                    if item.id.is_empty() { return None; }
-                    APP.get().and_then(|app| crate::cache_lookup_any(app, &item.id))
-                })
-        } else {
-            None
-        };
+        let local = if ready.is_none() { relay_recovery::local_file(&item) } else { None };
         let raw = if can_resolve && ready.is_none() && local.is_none() {
             raw_for(&item)
         } else {
@@ -5654,7 +5660,12 @@ fn relay_dir(
      * 放在**找到目标之后**才自增：表里没有下一项时什么也不该作废（那一轮
      * relay 还得让它跑完）。
      */
-    sh.load_gen.fetch_add(1, Ordering::SeqCst);
+    let gen = ticket.load.wrapping_add(1);
+    if sh.recovery_ticket() != ticket || sh.load_gen.compare_exchange(
+        ticket.load, gen, Ordering::SeqCst, Ordering::SeqCst,
+    ).is_err() {
+        return false;
+    }
 
     /*
      * **手里已有这首的地址就直接换：不再现场取链。**
@@ -5806,7 +5817,6 @@ fn relay_dir(
 
     let sh2 = sh.clone();
     let tx2 = tx.clone();
-    let gen = sh.load_gen.load(Ordering::SeqCst);
     sh.relay_inflight.fetch_add(1, Ordering::SeqCst);
     std::thread::spawn(move || {
         /* 线程退出（含提前 return / panic）自动把在飞计数减回去 */
@@ -5844,7 +5854,9 @@ fn relay_dir(
                  * 探活只要 16KB / 4 秒，探不过就按失败处理（往后跳一首），
                  * 比卡在一首废歌上强。
                  */
-                match probe_audio_retry(&url, 2) {
+                let probe = probe_audio_retry(&url, 2, &item);
+                if sh2.load_gen.load(Ordering::SeqCst) != gen { return; }
+                match probe {
                     Ok(p) if p.got >= 8 * 1024 => {
                         /*
                          * 试听片段挡在这里：探活读出的真实时长远短于队列声明的
@@ -5954,13 +5966,7 @@ fn relay_dir(
                         );
                     }
                     Err(e) => {
-                        /*
-                         * 这条日志一定要带地址：33 次失败里绝大多数是
-                         * 「直链返回的不是音频（text/html）」，而以前日志里
-                         * 看不到是哪条地址——分不清是平台回了一页 404 HTML
-                         * （网易那条免登录直链对会员歌就这样），还是 CDN 挂了。
-                         */
-                        log_line(&format!("relay 探活失败 idx={} {e} url={url}", item.index));
+                        log_line(&format!("relay 探活失败 idx={}", item.index));
                         /*
                          * **不是音频 ≠ 这首歌没有。**同一个源给的这条地址对会员歌
                          * 只会回一页 HTML，换别的源往往拿得到整曲——先换源重取，
@@ -6102,7 +6108,7 @@ fn try_pending_relay(sh: &Arc<Shared>, tx: &Sender<Cmd>, require_bg: bool) -> bo
     }
 }
 
-/// 一次 relay 失败之后的统一收尾：跳过一首再试 → 全废才置 `ended` + 自愈重试。
+/// 接歌失败时有限换歌，全失败后保留目标并等待恢复，不重复发曲终事件。
 ///
 /// 抽出来是因为「取链失败」和「取到了但探活不过」走的是同一条退路，
 /// 早先只有前者会往后跳，后者会拿着一条废链硬播。
@@ -6157,17 +6163,7 @@ fn relay_fail(
         crate::srchost::net_storm_recent(90_000),
         crate::srchost::net_alive_recent(30_000),
     ) || (streak >= 2 && stream_bad && relay_net_fail(err));
-    /*
-     * 源失效（轻量源硬结论 + 聚合源超时/断网/冷却）时的取舍（2026-12-21 二次定案）：
-     *
-     * 用户的核心要求是「音源随时可能失效，但不能影响播放、该切下一首就切」。
-     * 所以只要不是设备断网，单首取链失败仍然先换下一首；但连换 `RELAY_SKIP_MAX`
-     * 首都失败后，说明不是某一首歌的问题而是源簇此刻整体不可用，此时**停在
-     * 第 4 首上自愈重试**（不再每轮继续吃歌单）。这样：
-     *   · 个别歌没资源：最多换 4 首就能找到能放的；
-     *   · 全源抽风：只损失 3 首，不会重演一次异常吃掉 18 首；
-     *   · 源恢复后：30 秒一轮重试当前曲，自动续上，不永久停播。
-     */
+    // 断网原地等。自动接歌试满后固定重试目标，期间只接范围内已有可播音频的后续项。
     if net_storm {
         log_line(&format!(
             "relay 连续 {streak} 首没出声（{err}）：按断网处理，停在原地不往后跳"
@@ -6205,14 +6201,13 @@ fn relay_fail(
             }
         } else {
             log_line(&format!(
-                "relay 已连续试废 {} 首（{err}）：停在 idx={failed} 自愈重试等源恢复，不再继续吃歌单",
-                tries + 1
+                "relay 等源 idx={failed} 已重试 {} 轮", sh.relay_rounds.load(Ordering::SeqCst)
             ));
         }
     }
     /*
      * 走到这里 = 断网，或本轮已经跳满预算。**当前曲目保留为 relay_target**，
-     * 接下来 `relay_retry_later(..., true)` 重试的就是这一首，不再继续往后吃歌单。
+     * 接下来的重试以这一首为基准。
      *
      * **这里绝不能置 `ended=true`**：前端看到 ended 会从引擎旧下标（如 194
      * 《孤城》）自动 advance 到 195，自己用 WebView 取链并起播——于是卡片
@@ -6221,6 +6216,7 @@ fn relay_fail(
      * `relay_target`、`relayed` 全部是这一首，前端 `syncNativeIndexRef`
      * 通过 `relayed` 把队列也对齐过来，不再是「旧 index + 新目标」的三方分家。
      */
+    if sh.load_gen.load(Ordering::SeqCst) != gen { return; }
     crate::resume::mark_net_wait(net_storm);
     crate::resume::mark_stalled(!net_storm);
     crate::smtc::clear_pending();
@@ -6232,10 +6228,7 @@ fn relay_fail(
     };
     if let Some(it) = settle_relay_terminal(&sh, &tx, target) {
         card_for(&it);
-        log_line(&format!(
-            "relay 终态停在 idx={} \"{}\"（卡片/对齐/自愈目标一致，不置 ended）",
-            it.index, it.title
-        ));
+        log_line(&format!("relay 等待恢复 idx={}", it.index));
     }
     /*
      * 这时候手里一首能播的都没有。**保活还得续上**：`relay_retry_later` 要等网
@@ -6249,7 +6242,7 @@ fn relay_fail(
      * 或者聚合音源站整体抽风几分钟，用户以为播放器挂了。这里挂一个有限次数的
      * 自愈重试：网/源回来了就接着放刚试废的这一首。
      */
-    relay_retry_later(sh.clone(), tx.clone(), true);
+    relay_recovery::after_failure(sh, tx, RelayStep { gen, tries, dir, announce }, net_storm);
 }
 
 /// relay 全失败后的终态对齐（纯状态 + 停止指令，不碰卡片/宿主）。
@@ -6283,174 +6276,6 @@ fn settle_relay_terminal(
         *sh.duration.lock().unwrap_or_else(|e| e.into_inner()) = hit.duration;
     }
     Some(hit)
-}
-
-/// 后台取链全失败之后的自愈重试。
-///
-/// 后台没人接手时 `ended` 就是永久静音。断网几十秒（地铁 / 电梯 / 切飞行模式）
-/// 回来之后，用户不会去点播放——他以为播放器本来就该接着放。
-/// 这里每隔一段时间再试一轮，接上了就继续；试满次数才真放弃。
-///
-/// 只在 `ended` 没被消费、当前也没有在播的时候试：用户自己点了别的歌
-/// （`load_gen` 变了 / 在播了）就不该再插一脚。
-/// `same` = 重试**当前这一首**（断网 / 混合失败聚合源没答上来），
-/// 而不是往后挪一首。
-fn relay_retry_later(sh: Arc<Shared>, tx: Sender<Cmd>, same: bool) {
-    /* 已经有一轮在跑了：别叠成一堆线程对着同一个平台猛打 */
-    if sh.relay_retrying.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    /*
-     * **跨轮次持久预算。**
-     *
-     * `relay_retrying` 是「此刻有没有线程在跑」，每轮结束都会复位；拿它当
-     * 总预算等于没有预算：`relay_dir` 一起取链线程就返回 true，下面循环立刻
-     * break，取链失败后再排下一轮，6×15s / 12×30s 永远试不完（2026-12-18
-     * 日志里的无限循环就是它）。`relay_rounds` 只在真正出声 / 用户重新点歌 /
-     * 换队列时清零，试满就**明确终态**：留 `ended` + 快照标记等系统回收后
-     * restore 自动续播，不在后台空转打平台。
-     */
-    let max_rounds = if same { RELAY_NET_RETRY_MAX } else { RELAY_RETRY_MAX };
-    let round = sh.relay_rounds.fetch_add(1, Ordering::SeqCst) + 1;
-    if round > max_rounds {
-        sh.relay_retrying.store(false, Ordering::SeqCst);
-        sh.relay_waiting.store(false, Ordering::SeqCst);
-        /*
-         * 保留挂起目标与卡片/relayed 的对齐：用户回前台点播放（resume）或
-         * 系统 restore 看到的仍是同一首自愈目标，不会被悄悄放回旧 index。
-         * 不再在后台空转打平台，等用户明确意图再重试。
-         */
-        log_line(&format!(
-            "relay 自愈重试已满 {max_rounds} 轮：停止后台重试，等回前台/用户点播放（same={same}）"
-        ));
-        return;
-    }
-    /* 还在等源：中断让路（hold=false）后系统归还音频时要靠这个标记续保活 */
-    sh.relay_waiting.store(true, Ordering::SeqCst);
-    /*
-     * 记下排这一轮时的「代次」。等待期间只要有人接手了（前端醒来加载并播放：
-     * `Cmd::Play` 会清掉 `ended` 并抬 `load_gen`），这轮自愈就必须作废——
-     * 否则它会按「当前没在播」继续往后接歌，甚至把用户刚暂停的歌顶掉。
-     *
-     * 2026-12-16 13:19 实锤：13:19:41 relay 全废排了 15 秒后的自愈；13:19:47 前端
-     * 醒来加载《朵》并播放，13:19:54 用户按暂停，13:19:55 切后台；13:19:56 自愈
-     * 线程只看 `playing=false` 就把 idx=48《此生过半》当下一首接上并自动出声。
-     */
-    let gen0 = sh.load_gen.load(Ordering::SeqCst);
-    /* 断网重试的这一首目标：循环内每轮重新放回去（relay_dir 没接住时会被清掉） */
-    let same_target = if same {
-        sh.relay_target.load(Ordering::SeqCst)
-    } else {
-        usize::MAX
-    };
-    /*
-     * 断网等待（`same=true`）要配得上「网断了」：15s×6=90 秒只够电梯门
-     * 一开一关，地铁过隧道、进地下车库几分钟很平常（2026-12-14 实测断了
-     * 约 20 分钟）——旧预算试满之后彻底沉默，用户打开 App 才续上。
-     * 断网轮拉长到 30s×12=6 分钟。
-     *
-     * **每轮续静默保活**：iOS 一旦没有音频输出就把进程挂起，这个重试线程
-     * 跟着冻死，「等网」就是空话。30s 续一次远短于 HOLD_MS(240s)，到点
-     * 收手的 tick 永远等不到，进程就一直活着。用户中途按了暂停则不续
-     * （他已经不需要「自动接上」了），保活到点自然收手，别空转耗电。
-     * 非断网（真没歌）维持旧预算：6×15s 试满就收。
-     */
-    let (tries, gap) = if same {
-        (RELAY_NET_RETRY_MAX, RELAY_NET_RETRY_SECS)
-    } else {
-        (RELAY_RETRY_MAX, RELAY_RETRY_SECS)
-    };
-    std::thread::spawn(move || {
-        /* 只有「交棒给 relay_dir 的新一轮取链」才算等待继续；其余出口都把标记收掉 */
-        let mut handed_off = false;
-        for _ in 0..tries {
-            std::thread::sleep(Duration::from_secs(gap));
-            if sh.playing.load(Ordering::SeqCst) {
-                break; /* 已经放起来了（可能是前端醒来接的） */
-            }
-            if sh.index.load(Ordering::SeqCst) == usize::MAX {
-                break; /* 用户停掉了 / 队列被清空 */
-            }
-            /*
-             * 自愈只服务「后台等源还没人接手」这一个状态。期间任何人接手过
-             * 都不该再插一脚：
-             *   · `relay_waiting` 被清（`Cmd::Play` / `Stop` / 用户暂停）或
-             *     `load_gen` 变了 → 前端已经醒来加载 / 换了别的歌；
-             *   · `pause_at` 有值 → 用户按过暂停（他说了别放）。
-             *    注意：系统打断的让路暂停（hold=false）不再写它，不会误杀这里。
-             *
-             * **不能拿 `ended` 当判据**：iOS 后台广播线程每 250ms 调
-             * `p.snapshot()`，即使 WebView 冻着也会把 `ended` 一拍消费掉
-             * （日志里第二轮自愈从不出现、只留下 15 秒后继续静音）。
-             * `relay_waiting` 只有 Play / Stop / 用户暂停 / 重试结束才会清。
-             */
-            if !sh.relay_waiting.load(Ordering::SeqCst)
-                || sh.load_gen.load(Ordering::SeqCst) != gen0
-                || sh
-                    .pause_at
-                    .lock()
-                    .map(|g| g.is_some())
-                    .unwrap_or(true)
-            {
-                break;
-            }
-            #[cfg(target_os = "ios")]
-            if sh.want_play.load(Ordering::SeqCst)
-                && sh.pause_hold_until.load(Ordering::SeqCst) == 0
-            {
-                sh.hold_until.store(now_ms() + HOLD_MS, Ordering::SeqCst);
-            }
-            /*
-             * `same` = 排这一轮的时候判出来是断网（见 `relay_fail` 的
-             * `net_storm`）。断网就只重试当前这首，别每 15 秒吃掉一首。
-             *
-             * 非断网：从**上一轮停下的游标**往后接（`relay_cursor`），
-             * 不能退回 `engine_cur`——那正是 17→18→19→20→17 死循环的根。
-             */
-            if same {
-                sh.relay_target.store(same_target, Ordering::SeqCst);
-            } else {
-                let c = sh.relay_cursor.load(Ordering::SeqCst);
-                let eng = sh.index.load(Ordering::SeqCst);
-                if c != usize::MAX && c >= eng {
-                    /* 让 relay_dir 把 c 当「刚试废的那首」，一步走到 c+1 */
-                    sh.relay_target.store(c, Ordering::SeqCst);
-                }
-            }
-            /*
-             * 自愈重试要给熔断中的源恢复机会，但**不能每轮都全量放出来**：
-             * 2026-12-21 日志里杰翔/星澜两个死源每 15 秒被 `reset_all()` 重新放出、
-             * 每轮稳定烧满 12 秒；星海一旦也被熔断，下一轮又得重新陪跑。
-             * 按时间节流到最多 60 秒清一次，既能等过源簇抖动的恢复窗口，
-             * 又不让死源每轮都重新烧预算。
-             */
-            let now = now_ms();
-            let last_clear = sh.health_clear_at.load(Ordering::SeqCst);
-            if last_clear == 0 || now.saturating_sub(last_clear) >= HEALTH_CLEAR_GAP_MS {
-                sh.health_clear_at.store(now, Ordering::SeqCst);
-                crate::srchost::clear_health_cooldown();
-            }
-            /*
-             * 重试轮每次只试下一首（`tries = RELAY_SKIP_MAX` 让失败后不再连跳 3 首）：
-             * 首轮已经试过 4 首，后面按 15 秒一轮慢慢探，源回来了马上接上，
-             * 避免后台一次吃掉几十首歌。
-             */
-            if relay_dir(&sh, &tx, RELAY_SKIP_MAX, Dir::Next, false, same) {
-                handed_off = true;
-                break; /* 安排上了（本地文件或新一轮取链） */
-            }
-            /*
-             * 没安排上（链里没有下一项 / 挂起目标不在表里）：清掉占位，
-             * 别让一个没人接的目标长期挡住 tick 写断点和 Resume。
-             * `same` 的目标下一轮开头会按 `same_target` 放回去再试。
-             */
-            sh.relay_target.store(usize::MAX, Ordering::SeqCst);
-        }
-        sh.relay_retrying.store(false, Ordering::SeqCst);
-        if !handed_off {
-            sh.relay_waiting.store(false, Ordering::SeqCst);
-        }
-    });
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6655,7 +6480,7 @@ fn spawn_ahead(sh: &Arc<Shared>, tx: &Sender<Cmd>) {
              * **下一轮再来**（网络抖动几十秒就过去）；试听片段是这首歌的
              * 固有属性，重试也不会变，直接放弃。
              */
-            let dur = match probe_audio_retry(&url, 2) {
+            let dur = match probe_audio_retry(&url, 2, &item) {
                 Ok(p) if p.got >= 8 * 1024 => {
                     /*
                      * 试听片段不进预告表（后台曲终直接接它、没人再校正）；
@@ -7075,12 +6900,56 @@ mod tests {
         let read = source.clock.reader();
         for _ in 0..800 { assert_eq!(source.next(), Some(0.0)); }
         assert_eq!(f64::from_bits(read.load(Ordering::Relaxed)), 0.1);
-        for _ in 0..=PF_HOLD { assert!(source.next().is_some()); }
+        for _ in 0..PF_HOLD { assert!(source.next().is_some()); }
         assert!(source.starve_since.is_some());
         assert_eq!(f64::from_bits(read.load(Ordering::Relaxed)), 0.1);
         tx.send((0, vec![0.25; 800])).unwrap();
         for _ in 0..800 { assert!(source.next().is_some()); }
         assert_eq!(f64::from_bits(read.load(Ordering::Relaxed)), 0.2);
+    }
+
+    #[test]
+    fn underrun_keeps_stereo_frames_aligned() {
+        let (tx, rx) = mpsc::sync_channel(2);
+        let (cmd, _commands) = mpsc::channel();
+        let mut source = PrefetchSource {
+            rx, cmd, clock: MediaClock::new(44_100, 2), epoch: 0, queue: VecDeque::new(),
+            cur: Vec::new(), idx: 0, sample_rate: 44_100, channels: 2, total: None,
+            starve_since: None, hold: 0, ramp: 1.0, ramp_step: 1.0, last: 0.0,
+        };
+        for _ in 0..3 {
+            assert_eq!(source.next(), Some(0.0));
+            assert_eq!((source.hold + 1) % 2, 0);
+            tx.send((0, vec![0.25, -0.25])).unwrap();
+            for _ in 0..source.hold { source.next().unwrap(); }
+            assert_eq!(source.next(), Some(0.25));
+            assert_eq!(source.next(), Some(-0.25));
+            source.last = 0.0;
+        }
+    }
+
+    #[test]
+    fn background_probe_rejects_different_editions_before_reuse() {
+        let mut target = item(5);
+        target.title = "牡丹亭".into();
+        target.artist = "测试歌手".into();
+        target.duration = 180.0;
+        let mut probe = crate::net::ProbeAudio {
+            status: 206, got: 16384, total: 3_000_000, content_type: "audio/mpeg".into(),
+            duration: 180.8, title: String::new(), artist: String::new(),
+        };
+        assert!(check_probe_track(&probe, &target).is_ok());
+        for title in ["牡丹亭 (EDM)", "牡丹亭（电音版）", "牡丹亭 (Club Mix)", "别的歌"] {
+            probe.title = title.into();
+            assert!(check_probe_track(&probe, &target).is_err(), "{title}");
+        }
+        probe.title = target.title.clone();
+        probe.artist = "DJ 测试".into();
+        assert!(check_probe_track(&probe, &target).is_err());
+        target.artist = probe.artist.clone();
+        assert!(check_probe_track(&probe, &target).is_ok());
+        probe.duration = 215.0;
+        assert!(check_probe_track(&probe, &target).is_err());
     }
 
     fn item(index: usize) -> ChainItem {
@@ -7845,6 +7714,214 @@ mod tests {
         for wav in files { let _ = std::fs::remove_file(wav); }
         println!("native order: {order:?}");
         assert_eq!(order, [3, 4, 2, 3]);
+    }
+
+    fn exhausted_relay(p: &Player, failed: usize, manual: bool, offline: bool) {
+        let sh = &p.shared;
+        settle_relay_terminal(sh, &p.tx, failed).unwrap();
+        let step = RelayStep {
+            gen: sh.load_gen.load(Ordering::SeqCst), tries: RELAY_SKIP_MAX,
+            dir: Dir::Next, announce: manual,
+        };
+        relay_recovery::after_failure(sh.clone(), p.tx.clone(), step, offline);
+    }
+
+    #[test]
+    fn background_relay_uses_late_prefetch_after_four_misses() {
+        // 两次曲终都已无预取，回前台补表的 base 是失败目标，并非引擎的旧下标。
+        for (cur, failed, next, len) in [(24, 28, 29, 30), (9, 13, 14, 31)] {
+            let (p, rx) = bare_player();
+            let sh = &p.shared;
+            sh.index.store(cur, Ordering::SeqCst);
+            sh.want_play.store(true, Ordering::SeqCst);
+            p.set_chain(chain_payload((0..len).map(item).collect()));
+            exhausted_relay(&p, failed, false, false);
+            assert_eq!(sh.relayed.load(Ordering::SeqCst), failed as i64);
+            assert!(!sh.ended.load(Ordering::SeqCst));
+            let mut ready = pf(next);
+            ready.id = item(next).id;
+            p.set_prefetch(vec![ready], Some(failed), 0);
+            let cmd = rx.recv_timeout(Duration::from_secs(2)).expect("补表后应接歌");
+            let Cmd::Play { index, autoplay: true, continuation: Some(ticket), .. } = cmd else {
+                panic!("应收到可取消的播放指令")
+            };
+            assert_eq!(index, next);
+            assert!(sh.can_recover(ticket));
+            assert!(sh.prefetch.lock().unwrap().is_empty());
+            assert_eq!(sh.relayed.load(Ordering::SeqCst), next as i64);
+            assert!(rx.try_recv().is_err());
+            p.pause();
+            assert!(!sh.can_recover(ticket));
+            p.stop();
+        }
+    }
+
+    #[test]
+    fn background_relay_ignores_unrelated_or_expired_prefetch() {
+        let (p, rx) = bare_player();
+        let sh = &p.shared;
+        sh.index.store(9, Ordering::SeqCst);
+        sh.want_play.store(true, Ordering::SeqCst);
+        p.set_chain(chain_payload((9..=16).map(item).collect()));
+        exhausted_relay(&p, 13, false, false);
+        let mut ready = pf(14);
+        ready.id = item(14).id;
+        let mut expired = ready.clone();
+        expired.at = Instant::now() - PF_URL_TTL;
+        let mut distant = pf(16);
+        distant.id = item(16).id;
+        for (head, base) in [(pf(14), 13), (ready.clone(), 9), (distant, 13), (expired, 13)] {
+            p.set_prefetch(vec![head], Some(base), 0);
+            assert!(rx.recv_timeout(Duration::from_millis(40)).is_err());
+            assert_eq!(sh.relay_target.load(Ordering::SeqCst), 13);
+        }
+        p.set_prefetch(vec![ready], Some(13), 0);
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Cmd::Play { index: 14, .. })));
+        p.stop();
+    }
+
+    #[test]
+    fn background_relay_keeps_manual_and_offline_targets() {
+        for (manual, offline) in [(true, false), (false, true)] {
+            let (p, rx) = bare_player();
+            p.shared.index.store(9, Ordering::SeqCst);
+            p.shared.want_play.store(true, Ordering::SeqCst);
+            p.set_chain(chain_payload((9..=15).map(item).collect()));
+            exhausted_relay(&p, 13, manual, offline);
+            let mut ready = pf(14);
+            ready.id = item(14).id;
+            p.set_prefetch(vec![ready], Some(13), 0);
+            assert_eq!(p.shared.relay_cursor.load(Ordering::SeqCst), usize::MAX);
+            assert!(rx.recv_timeout(Duration::from_millis(60)).is_err());
+            assert_eq!(p.peek().relayed, 13);
+            p.stop();
+        }
+    }
+
+    #[test]
+    fn background_relay_does_not_revive_cancelled_targets() {
+        for cause in ["pause", "stop", "sleep", "interruption", "replace", "pending"] {
+            let (p, rx) = bare_player();
+            let sh = &p.shared;
+            sh.index.store(9, Ordering::SeqCst);
+            sh.want_play.store(true, Ordering::SeqCst);
+            p.set_chain(chain_payload((9..=15).map(item).collect()));
+            exhausted_relay(&p, 13, false, false);
+            match cause {
+                "pause" => p.pause(),
+                "stop" => p.stop(),
+                "sleep" => sh.sleep_stopped.store(true, Ordering::SeqCst),
+                "interruption" => p.pause_now(),
+                "replace" => {
+                    let mut other = item(13);
+                    other.id = "other".into();
+                    p.set_chain(chain_payload(vec![other, item(14)]));
+                    assert_eq!(sh.relay_target.load(Ordering::SeqCst), usize::MAX);
+                }
+                _ => p.set_pending_target(12, 5, true, item(12).id),
+            }
+            let mut ready = pf(14);
+            ready.id = item(14).id;
+            p.set_prefetch(vec![ready], Some(13), 0);
+            std::thread::sleep(Duration::from_millis(40));
+            assert!(!rx.try_iter().any(|cmd| matches!(cmd, Cmd::Play { .. })), "{cause}");
+            p.stop();
+        }
+    }
+
+    #[test]
+    #[ignore = "独立音频输出测试。模拟连续取链失败，仅播放临时静音 WAV"]
+    fn background_relay_recovers_without_webview_after_four_misses() {
+        let p = Player::new().unwrap();
+        p.set_background(true);
+        let wav = std::env::temp_dir().join(format!("sy-relay-{}.wav", std::process::id()));
+        crate::db::tests::write_test_wav(&wav, 44_100, 2);
+        let items = (9..=16).map(|i| {
+            let mut it = item(i);
+            it.raw = None;
+            it.duration = 2.0;
+            if i >= 15 { it.path = Some(wav.to_string_lossy().into_owned()); }
+            it
+        }).collect();
+        p.set_chain(chain_payload(items));
+        let sh = &p.shared;
+        sh.index.store(9, Ordering::SeqCst);
+        sh.want_play.store(true, Ordering::SeqCst);
+        sh.relay_target.store(13, Ordering::SeqCst);
+        relay_fail(sh.clone(), p.tx.clone(), 0, RELAY_SKIP_MAX, Dir::Next, false, "未找到可播链接");
+        let mut order = vec![];
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(100));
+            let state = p.peek();
+            if state.playing && state.position > 0.25 && order.last() != Some(&state.index) {
+                order.push(state.index);
+                if order.len() == 2 { break; }
+            }
+        }
+        p.stop();
+        let _ = std::fs::remove_file(wav);
+        println!("native recovery: {order:?}");
+        assert_eq!(order, [15, 16]);
+    }
+
+    #[test]
+    #[ignore = "独立运行，使用本机回环 HTTP 和静音 WAV，模拟后台取链"]
+    fn background_relay_rejects_html_and_plays_next_stream_after_wrap() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let path = std::env::temp_dir().join(format!("sy-relay-http-{}.wav", std::process::id()));
+        crate::db::tests::write_test_wav(&path, 44_100, 2);
+        let wav = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let (sent, requests) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(3) {
+                let mut stream = stream.unwrap();
+                let mut buf = [0; 2048];
+                let n = stream.read(&mut buf).unwrap();
+                let first = buf[..n].starts_with(b"GET /m29 ");
+                let (mime, body): (_, &[u8]) = if first {
+                    ("text/html", b"<html>unavailable</html>")
+                } else {
+                    assert!(buf[..n].starts_with(b"GET /m0 "));
+                    ("audio/wav", &wav)
+                };
+                sent.send(mime).unwrap();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                let _ = stream.write_all(body);
+            }
+        });
+        let p = Player::new().unwrap();
+        p.set_background(true);
+        p.set_host(Arc::new(crate::srchost::ScriptHost::new()));
+        let mut chain = chain_payload((0..30).map(item).collect());
+        chain.items[0].duration = 2.0;
+        chain.scripts.push(crate::srchost::ChainSource {
+            name: "loopback".into(),
+            code: format!(r#"
+                lx.on('request', p => Promise.resolve('http://{addr}/' + p.info.musicInfo.songmid))
+                lx.send('inited', {{sources: {{tx: {{qualitys: ['320k']}}}}}})
+            "#),
+        });
+        p.set_chain(chain);
+        p.shared.index.store(24, Ordering::SeqCst);
+        p.shared.want_play.store(true, Ordering::SeqCst);
+        crate::srchost::HTTP_OK_AT.store(now_ms(), Ordering::SeqCst);
+        exhausted_relay(&p, 28, false, false);
+        let mut played = false;
+        for _ in 0..80 {
+            std::thread::sleep(Duration::from_millis(100));
+            let s = p.peek();
+            if s.playing && s.index == 0 && s.position > 0.25 {
+                played = true;
+                break;
+            }
+        }
+        p.stop();
+        assert_eq!(requests.try_iter().collect::<Vec<_>>(), ["text/html", "audio/wav", "audio/wav"]);
+        assert!(played);
     }
 
     #[test]
